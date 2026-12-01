@@ -226,12 +226,12 @@ struct TodayBriefProjection: Sendable {
         return cards[min(index, cards.count - 1)].section
     }
 
-    fileprivate func activityQuery(for card: Card) -> TodayActivityQuery? {
+    fileprivate func activityQuery(for card: Card, serverURL: URL) -> TodayActivityQuery? {
         let posts = card.activityPostIDs.compactMap { sources[$0]?.post }
         guard posts.count == card.activityPostIDs.count,
               let first = posts.first, let source = TodayActivitySource(post: first),
               posts.allSatisfy({ TodayActivitySource(post: $0) == source }) else { return nil }
-        return TodayActivityQuery(source: source, reportReferences: activityReportReferences)
+        return TodayActivityQuery(source: source, reportReferences: activityReportReferences, serverURL: serverURL)
     }
 
     var avatarURLs: [URL] {
@@ -669,9 +669,12 @@ private struct TodayBriefDeck: View {
         let card = brief.cards[selection]
         let cardHeight = summaryHeights[card.id] ?? min(350, maximumHeight)
         let stock = card.stock
-        let activityQuery = brief.activityQuery(for: card)
-        let activeActivityQuery = rootTabIsActive && scenePhase == .active ? activityQuery : nil
-        let stockSymbols = rootTabIsActive && scenePhase == .active ? brief.stockSymbols : []
+        let serverURL = ServerConfiguration.currentURL
+        let activityQuery = brief.activityQuery(for: card, serverURL: serverURL)
+        let isActive = rootTabIsActive && scenePhase == .active
+        let activeServerURL = isActive ? serverURL : nil
+        let activeActivityQuery = isActive ? activityQuery : nil
+        let stockSymbols = isActive ? brief.stockSymbols : []
         let visibleStockSymbol = !stockSymbols.isEmpty && !showsOriginals ? stock?.symbol : nil
         ZStack(alignment: .top) {
             if showsOriginals {
@@ -702,9 +705,13 @@ private struct TodayBriefDeck: View {
         .contentShape(Rectangle())
         .simultaneousGesture(swipeGesture(cardWidth: cardWidth))
         .marketInstrumentDetailSheet(item: $presentedStock, store: marketStore)
+        .task(id: activeServerURL) {
+            guard let activeServerURL else { return }
+            await activityStore.observeRealtime(baseURL: activeServerURL)
+        }
         .task(id: activeActivityQuery) {
             guard let activeActivityQuery else { return }
-            await activityStore.observe(query: activeActivityQuery, client: APIClient(baseURL: ServerConfiguration.currentURL))
+            await activityStore.observe(query: activeActivityQuery)
         }
         .task(id: visibleStockSymbol, priority: .utility) {
             guard let visibleStockSymbol else { return }
