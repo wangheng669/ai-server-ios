@@ -12,8 +12,34 @@ permissions:
   contents: write
 
 jobs:
+  linux_preflight:
+    name: Linux preflight
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    outputs:
+      started_epoch: ${{ steps.preflight.outputs.started_epoch }}
+      duration_seconds: ${{ steps.preflight.outputs.duration_seconds }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check task changes
+        id: preflight
+        env:
+          IOS_PREFLIGHT_SKIP_FETCH: 'true'
+        run: |
+          started_epoch=$(date +%s)
+          ./ci/linux-preflight.sh origin/main
+          finished_epoch=$(date +%s)
+          echo "started_epoch=$started_epoch" >> "$GITHUB_OUTPUT"
+          echo "duration_seconds=$((finished_epoch - started_epoch))" >> "$GITHUB_OUTPUT"
+
   merge:
     name: Prepare, integrate, build, and install on selected central Mac
+    needs: linux_preflight
     concurrency:
       group: ai-merge-to-main
       cancel-in-progress: false
@@ -24,6 +50,8 @@ jobs:
       - ios-hackintosh
     env:
       IOS_DEVICE_INSTALL_ENABLED: ${{ vars.IOS_DEVICE_INSTALL_ENABLED }}
+      IOS_PREFLIGHT_SECONDS: ${{ needs.linux_preflight.outputs.duration_seconds }}
+      IOS_WORKFLOW_STARTED_EPOCH: ${{ needs.linux_preflight.outputs.started_epoch }}
     timeout-minutes: 60
     steps:
       - name: Reuse local repository and check out task commit
@@ -69,7 +97,7 @@ jobs:
           git fetch --no-tags --prune --depth=64 origin "$GITHUB_SHA"
           git checkout --detach --force "$GITHUB_SHA"
 
-      - name: Run preflight and warm device build cache
+      - name: Prepare and warm device build cache
         id: central_prepare
         env:
           DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer

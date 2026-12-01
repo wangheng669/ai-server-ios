@@ -1,5 +1,6 @@
 self-hosted-runner:
   labels:
+    - ios-hackintosh
     - office-builder
     - home-installer
     - mac-x-preflight

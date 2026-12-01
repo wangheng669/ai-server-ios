@@ -157,6 +157,11 @@ actor FeedPresentationPrewarmer {
 
 @MainActor
 final class NewsFeedViewModel: ObservableObject {
+    enum SelectedFeedFailure {
+        case firstPage
+        case nextPage
+    }
+
     @Published private(set) var posts: [Post] = []
     @Published private(set) var isLoading = false
     @Published private(set) var isLoadingMore = false
@@ -170,12 +175,14 @@ final class NewsFeedViewModel: ObservableObject {
     @Published private(set) var selectedRSSPosts: [Post] = []
     @Published private(set) var isLoadingRSSSelection = false
     @Published private(set) var isLoadingMoreRSSSelection = false
-    @Published private(set) var canLoadMoreRSSSelection = true
+    @Published private(set) var canLoadMoreRSSSelection = false
+    @Published private var rssSelectionFailure: SelectedFeedFailure?
     @Published private(set) var selectedWeChatFeedID: Int?
     @Published private(set) var selectedWeChatPosts: [Post] = []
     @Published private(set) var isLoadingWeChatSelection = false
     @Published private(set) var isLoadingMoreWeChatSelection = false
-    @Published private(set) var canLoadMoreWeChatSelection = true
+    @Published private(set) var canLoadMoreWeChatSelection = false
+    @Published private var weChatSelectionFailure: SelectedFeedFailure?
     @Published private(set) var selectedFlashCategory: String?
     @Published private(set) var selectedYouTubePerson: String?
     @Published private(set) var xFeedUsers: [XFeedUser] = []
@@ -420,14 +427,43 @@ final class NewsFeedViewModel: ObservableObject {
         await task.value
     }
 
+    func selectedFeedFailure(for source: FeedSource) -> SelectedFeedFailure? {
+        switch source {
+        case .rss: rssSelectionFailure
+        case .wechat: weChatSelectionFailure
+        default: nil
+        }
+    }
+
+    func retrySelectedFeed(_ source: FeedSource) async {
+        guard self.source == source, !Task.isCancelled else { return }
+        switch (source, selectedFeedFailure(for: source)) {
+        case (.rss, .firstPage?):
+            guard let feedID = selectedRSSFeedID, !isLoadingRSSSelection else { return }
+            await selectRSSFeed(feedID)
+        case (.wechat, .firstPage?):
+            guard let feedID = selectedWeChatFeedID, !isLoadingWeChatSelection else { return }
+            await selectWeChatFeed(feedID)
+        case (.rss, .nextPage?):
+            guard let last = selectedRSSPosts.last else { return }
+            await loadMoreSelectedRSSIfNeeded(current: last)
+        case (.wechat, .nextPage?):
+            guard let last = selectedWeChatPosts.last else { return }
+            await loadMoreSelectedWeChatIfNeeded(current: last)
+        default:
+            break
+        }
+    }
+
     func selectRSSFeed(_ feedID: Int?) async {
         let generation = UUID()
         rssSelectionGeneration = generation
         isLoadingMoreRSSSelection = false
+        rssSelectionFailure = nil
+        if selectedRSSFeedID != feedID { selectedRSSPosts = [] }
         selectedRSSFeedID = feedID
-        selectedRSSPosts = []
         selectedRSSPage = 1
-        canLoadMoreRSSSelection = true
+        canLoadMoreRSSSelection = false
         guard let feedID else {
             isLoadingRSSSelection = false
             return
@@ -437,7 +473,8 @@ final class NewsFeedViewModel: ObservableObject {
         do {
             let key = "\(serverURL.absoluteString)|rss-account|\(feedID)"
             async let fresh = fetchRSSFeedPosts(feedID, 1, selectedRSSPageSize)
-            if let saved = await DisplaySnapshotCache.pages.load([Post].self, key: key, maximumAge: 86400),
+            if selectedRSSPosts.isEmpty,
+               let saved = await DisplaySnapshotCache.pages.load([Post].self, key: key, maximumAge: 86400),
                !Task.isCancelled, rssSelectionGeneration == generation {
                 selectedRSSPosts = saved.value
             }
@@ -447,19 +484,19 @@ final class NewsFeedViewModel: ObservableObject {
             await DisplaySnapshotCache.pages.save(result, key: key, at: Date())
             guard !Task.isCancelled, rssSelectionGeneration == generation else { return }
             canLoadMoreRSSSelection = !result.isEmpty
-            errorMessage = nil
             schedulePresentationPrewarm(for: result)
             scheduleNewYorkTimesPrefetch(for: result)
         } catch is CancellationError {
             return
         } catch {
             guard !Task.isCancelled, rssSelectionGeneration == generation else { return }
-            errorMessage = NetworkErrorPresentation.message(for: error)
+            rssSelectionFailure = .firstPage
         }
     }
 
     func loadMoreSelectedRSSIfNeeded(current post: Post) async {
-        guard let feedID = selectedRSSFeedID,
+        guard !Task.isCancelled,
+              let feedID = selectedRSSFeedID,
               post.id == selectedRSSPosts.last?.id,
               canLoadMoreRSSSelection,
               !isLoadingRSSSelection,
@@ -475,14 +512,14 @@ final class NewsFeedViewModel: ObservableObject {
             selectedRSSPosts += result.filter { existingIDs.insert($0.id).inserted }
             selectedRSSPage = nextPage
             canLoadMoreRSSSelection = !result.isEmpty
-            errorMessage = nil
+            rssSelectionFailure = nil
             schedulePresentationPrewarm(for: result)
             scheduleNewYorkTimesPrefetch(for: result)
         } catch is CancellationError {
             return
         } catch {
             guard !Task.isCancelled, rssSelectionGeneration == generation else { return }
-            errorMessage = NetworkErrorPresentation.message(for: error)
+            rssSelectionFailure = .nextPage
         }
     }
 
@@ -490,10 +527,11 @@ final class NewsFeedViewModel: ObservableObject {
         let generation = UUID()
         weChatSelectionGeneration = generation
         isLoadingMoreWeChatSelection = false
+        weChatSelectionFailure = nil
+        if selectedWeChatFeedID != feedID { selectedWeChatPosts = [] }
         selectedWeChatFeedID = feedID
-        selectedWeChatPosts = []
         selectedWeChatPage = 1
-        canLoadMoreWeChatSelection = true
+        canLoadMoreWeChatSelection = false
         guard let feedID else {
             isLoadingWeChatSelection = false
             return
@@ -503,7 +541,8 @@ final class NewsFeedViewModel: ObservableObject {
         do {
             let key = "\(serverURL.absoluteString)|weChat-account|\(feedID)"
             async let fresh = fetchWeChatFeedPosts(feedID, 1, selectedWeChatPageSize)
-            if let saved = await DisplaySnapshotCache.pages.load([Post].self, key: key, maximumAge: 86400),
+            if selectedWeChatPosts.isEmpty,
+               let saved = await DisplaySnapshotCache.pages.load([Post].self, key: key, maximumAge: 86400),
                !Task.isCancelled, weChatSelectionGeneration == generation {
                 selectedWeChatPosts = saved.value
             }
@@ -513,18 +552,18 @@ final class NewsFeedViewModel: ObservableObject {
             await DisplaySnapshotCache.pages.save(result, key: key, at: Date())
             guard !Task.isCancelled, weChatSelectionGeneration == generation else { return }
             canLoadMoreWeChatSelection = !result.isEmpty
-            errorMessage = nil
             schedulePresentationPrewarm(for: result)
         } catch is CancellationError {
             return
         } catch {
             guard !Task.isCancelled, weChatSelectionGeneration == generation else { return }
-            errorMessage = NetworkErrorPresentation.message(for: error)
+            weChatSelectionFailure = .firstPage
         }
     }
 
     func loadMoreSelectedWeChatIfNeeded(current post: Post) async {
-        guard let feedID = selectedWeChatFeedID,
+        guard !Task.isCancelled,
+              let feedID = selectedWeChatFeedID,
               post.id == selectedWeChatPosts.last?.id,
               canLoadMoreWeChatSelection,
               !isLoadingWeChatSelection,
@@ -540,13 +579,13 @@ final class NewsFeedViewModel: ObservableObject {
             selectedWeChatPosts += result.filter { existingIDs.insert($0.id).inserted }
             selectedWeChatPage = nextPage
             canLoadMoreWeChatSelection = !result.isEmpty
-            errorMessage = nil
+            weChatSelectionFailure = nil
             schedulePresentationPrewarm(for: result)
         } catch is CancellationError {
             return
         } catch {
             guard !Task.isCancelled, weChatSelectionGeneration == generation else { return }
-            errorMessage = NetworkErrorPresentation.message(for: error)
+            weChatSelectionFailure = .nextPage
         }
     }
 

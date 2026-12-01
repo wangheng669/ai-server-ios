@@ -101,18 +101,23 @@ struct TodayActivityReportReferences: Equatable, Sendable {
 struct TodayActivityQuery: Equatable {
     let source: TodayActivitySource
     let reportReferences: TodayActivityReportReferences
+    let serverURL: URL
 }
 
-private struct TodayActivitySnapshot: Equatable {
+private struct TodayActivitySnapshot {
     let query: TodayActivityQuery
     let dayStart: Date
-    var items: [TodayActivityItem] = []
+    let updatedAt: Date
+    let items: [TodayActivityItem]
     var refreshFailed = false
 }
 
 @MainActor @Observable
 final class TodayActivityStore {
-    private var snapshot: TodayActivitySnapshot?
+    @ObservationIgnored private var observation: (
+        id: UUID, query: TodayActivityQuery, trigger: AsyncStream<Void>.Continuation
+    )?
+    private var snapshots: [TodayActivitySource: TodayActivitySnapshot] = [:]
 
     func items(for query: TodayActivityQuery?) -> [TodayActivityItem] {
         current(for: query)?.items ?? []
@@ -123,19 +128,41 @@ final class TodayActivityStore {
     }
 
     private func current(for query: TodayActivityQuery?) -> TodayActivitySnapshot? {
-        guard let snapshot, snapshot.query == query,
+        guard let query, let snapshot = snapshots[query.source], snapshot.query == query,
               snapshot.dayStart == TodayBriefDate.shanghaiCalendar.startOfDay(for: .now) else { return nil }
         return snapshot
     }
 
-    func observe(query: TodayActivityQuery, client: APIClient) async {
-        let (updates, trigger) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        let realtime = RealtimeFeedClient(baseURL: client.baseURL)
-        realtime.onEvent = { event in
-            if query.source.shouldRefresh(for: event) { trigger.yield() }
-        }
+    func observeRealtime(baseURL: URL) async {
+        let (events, continuation) = AsyncStream<RealtimeFeedClient.Event>.makeStream(bufferingPolicy: .bufferingNewest(32))
+        let realtime = RealtimeFeedClient(baseURL: baseURL)
+        realtime.onEvent = { continuation.yield($0) }
         realtime.start()
-        trigger.yield()
+        defer {
+            realtime.stop()
+            continuation.finish()
+        }
+
+        for await event in events {
+            guard !Task.isCancelled else { return }
+            if let observation, observation.query.serverURL == baseURL,
+               observation.query.source.shouldRefresh(for: event) {
+                observation.trigger.yield()
+            }
+        }
+    }
+
+    func observe(query: TodayActivityQuery) async {
+        guard !Task.isCancelled else { return }
+        let (updates, trigger) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let id = UUID()
+        observation = (id, query, trigger)
+        let client = APIClient(baseURL: query.serverURL)
+
+        let needsInitialRefresh = current(for: query).map {
+            $0.refreshFailed || Date.now.timeIntervalSince($0.updatedAt) >= 10
+        } ?? true
+        if needsInitialRefresh { trigger.yield() }
         let periodic = Task {
             while !Task.isCancelled {
                 let now = Date.now
@@ -143,37 +170,50 @@ final class TodayActivityStore {
                 let seconds = endOfDay.map { min(30, $0.timeIntervalSince(now)) } ?? 30
                 do { try await Task.sleep(for: .seconds(seconds)) }
                 catch { return }
-                guard !Task.isCancelled else { return }
-                if let snapshot, snapshot.query == query, current(for: query) == nil {
-                    self.snapshot = nil
+                guard !Task.isCancelled, observation?.id == id else { return }
+                if let snapshot = snapshots[query.source], snapshot.query == query, current(for: query) == nil {
+                    snapshots[query.source] = nil
                 }
                 trigger.yield()
             }
         }
         defer {
             periodic.cancel()
-            realtime.stop()
             trigger.finish()
+            if observation?.id == id { observation = nil }
         }
 
         for await _ in updates {
-            guard !Task.isCancelled,
+            guard !Task.isCancelled, observation?.id == id,
                   let day = TodayBriefDate.shanghaiCalendar.dateInterval(of: .day, for: .now) else { return }
-            if current(for: query) == nil {
-                snapshot = TodayActivitySnapshot(query: query, dayStart: day.start)
-            }
             do {
                 let items = try await Self.fetchToday(query: query, day: day, client: client)
-                guard !Task.isCancelled else { return }
-                guard current(for: query)?.dayStart == day.start else { continue }
-                let updated = TodayActivitySnapshot(query: query, dayStart: day.start, items: items)
-                if snapshot != updated { snapshot = updated }
+                guard !Task.isCancelled, observation?.id == id else { return }
+                let now = Date.now
+                guard now >= day.start, now < day.end else { continue }
+                save(TodayActivitySnapshot(query: query, dayStart: day.start, updatedAt: now, items: items))
             } catch {
-                guard !Task.isCancelled else { return }
-                if let current = current(for: query), current.dayStart == day.start, !current.refreshFailed {
-                    snapshot?.refreshFailed = true
+                guard !Task.isCancelled, observation?.id == id else { return }
+                let now = Date.now
+                guard now >= day.start, now < day.end else { continue }
+                if var cached = current(for: query) {
+                    if !cached.refreshFailed {
+                        cached.refreshFailed = true
+                        save(cached)
+                    }
+                } else {
+                    save(TodayActivitySnapshot(
+                        query: query, dayStart: day.start, updatedAt: now, items: [], refreshFailed: true
+                    ))
                 }
             }
+        }
+    }
+
+    private func save(_ snapshot: TodayActivitySnapshot) {
+        snapshots[snapshot.query.source] = snapshot
+        if snapshots.count > 24, let oldest = snapshots.min(by: { $0.value.updatedAt < $1.value.updatedAt }) {
+            snapshots.removeValue(forKey: oldest.key)
         }
     }
 

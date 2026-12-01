@@ -1043,6 +1043,9 @@ struct NewsFeedView: View {
             weiboPage
         } else {
             let posts = model.posts(for: source)
+            let hasSelectedFeed = (source == .rss && model.selectedRSSFeedID != nil)
+                || (source == .wechat && model.selectedWeChatFeedID != nil)
+            let showsFeedList = !posts.isEmpty || hasSelectedFeed
             ZStack {
                 Group {
                     if source == .x {
@@ -1059,10 +1062,10 @@ struct NewsFeedView: View {
                         feedList(for: source, posts: posts)
                     }
                 }
-                .opacity(posts.isEmpty ? 0 : 1)
-                .allowsHitTesting(!posts.isEmpty)
+                .opacity(showsFeedList ? 1 : 0)
+                .allowsHitTesting(showsFeedList)
 
-                if posts.isEmpty {
+                if !showsFeedList {
                     feedStatus(for: source)
                 }
             }
@@ -1444,18 +1447,26 @@ struct NewsFeedView: View {
             virtualizedFeedList(source: source, posts: posts)
         } else {
             let isActive = rootTabIsActive && model.source == source
-            let canPaginate = isActive && !model.isLoading && !model.isSwitchingSource
             let visiblePosts = visiblePosts(for: source, posts: posts)
             let isSelectedRSSPage = source == .rss && model.selectedRSSFeedID != nil
             let isSelectedWeChatPage = source == .wechat && model.selectedWeChatFeedID != nil
+            let hasSelectedFeed = isSelectedRSSPage || isSelectedWeChatPage
+            let selectedFailure = hasSelectedFeed ? model.selectedFeedFailure(for: source) : nil
+            let hasLoadError = hasSelectedFeed ? selectedFailure != nil : model.errorMessage != nil
+            let isLoadingSelection = (isSelectedRSSPage && model.isLoadingRSSSelection)
+                || (isSelectedWeChatPage && model.isLoadingWeChatSelection)
+            let isLoadingMoreSelection = (isSelectedRSSPage && model.isLoadingMoreRSSSelection)
+                || (isSelectedWeChatPage && model.isLoadingMoreWeChatSelection)
+            let canPaginate = isActive && !model.isLoading && !model.isSwitchingSource
+                && !isLoadingSelection && selectedFailure == nil
             let usesFilteredPagination = source == .flash || source == .bilibili
                 || (source == .rss && !isSelectedRSSPage)
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         Color.clear.frame(height: topInset).id("feed-top")
-                        if source == .rss {
-                            if model.isLoadingRSSSelection && model.selectedRSSPosts.isEmpty {
+                        if hasSelectedFeed, visiblePosts.isEmpty {
+                            if isLoadingSelection {
                                 HStack(spacing: 8) {
                                     ProgressView().controlSize(.small)
                                     Text("正在加载该来源")
@@ -1464,18 +1475,8 @@ struct NewsFeedView: View {
                                 }
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 22)
-                            }
-                        }
-                        if source == .wechat {
-                            if model.isLoadingWeChatSelection && model.selectedWeChatPosts.isEmpty {
-                                HStack(spacing: 8) {
-                                    ProgressView().controlSize(.small)
-                                    Text("正在加载该来源")
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 22)
+                            } else if selectedFailure == nil {
+                                ContentUnavailableView("该来源暂时没有新内容", systemImage: "tray")
                             }
                         }
                         if source == .flash {
@@ -1544,7 +1545,7 @@ struct NewsFeedView: View {
                         }
                         if visiblePosts.isEmpty,
                            !posts.isEmpty,
-                           !isSelectedRSSPage,
+                           !hasSelectedFeed,
                            let rawTail = posts.last {
                             Color.clear
                                 .frame(height: 1)
@@ -1553,28 +1554,21 @@ struct NewsFeedView: View {
                                     await model.loadMoreIfNeeded(current: rawTail)
                                 }
                         }
-                        if isActive && (model.isLoadingMore
-                            || (isSelectedRSSPage && model.isLoadingMoreRSSSelection)
-                            || (isSelectedWeChatPage && model.isLoadingMoreWeChatSelection)) {
+                        if isActive && (hasSelectedFeed ? isLoadingMoreSelection : model.isLoadingMore) {
                             ProgressView().padding(20)
                         }
-                        if isActive, model.errorMessage != nil {
+                        if isActive, hasLoadError {
                             Button("加载失败，点按重试") {
-                                if source == .rss,
-                                   model.selectedRSSFeedID != nil,
-                                   let last = model.selectedRSSPosts.last {
-                                    Task { await model.loadMoreSelectedRSSIfNeeded(current: last) }
-                                } else if source == .wechat,
-                                          model.selectedWeChatFeedID != nil,
-                                          let last = model.selectedWeChatPosts.last {
-                                    Task { await model.loadMoreSelectedWeChatIfNeeded(current: last) }
+                                if hasSelectedFeed {
+                                    Task { await model.retrySelectedFeed(source) }
                                 } else if !model.hasLoadedFirstPage(for: source) {
                                     Task { await model.refresh() }
                                 } else if let last = model.posts.last {
                                     Task { await model.loadMoreIfNeeded(current: last) }
                                 }
                             }
-                                .font(.footnote).padding(16)
+                            .disabled(isLoadingMoreSelection)
+                            .font(.footnote).padding(16)
                         }
                         Color.clear.frame(height: 55)
                     }
