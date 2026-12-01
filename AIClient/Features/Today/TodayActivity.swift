@@ -280,6 +280,8 @@ private struct TodayActivitySummary: View {
             Text(xueqiuSummary)
         } else if item.post.xBodyContainsOnlyLinks {
             linkPreview
+        } else if item.post.xBodyHasNoLanguageText {
+            Text(item.originalSummary)
         } else {
             translatedSummary
         }
