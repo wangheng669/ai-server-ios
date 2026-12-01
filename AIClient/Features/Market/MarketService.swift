@@ -117,6 +117,11 @@ struct MarketService: Sendable {
         return try await request(url, as: XiaohongshuMoodResponse.self, bypassCache: true).data
     }
 
+    func xiaohongshuNote(id: String) async throws -> XiaohongshuNoteDetail {
+        let url = baseURL.appending(path: "api/ios/v1/market/dashboard/xiaohongshu-mood/notes").appending(path: id)
+        return try await request(url, as: XiaohongshuNoteResponse.self).data
+    }
+
     func prewarmInvestorMoodVideos(_ items: [InvestorMoodItem]) async {
         await runWithLimitedConcurrency(
             Array(items.prefix(6)),
@@ -143,6 +148,7 @@ struct MarketService: Sendable {
             bypassCache: true
         ).data
         guard history.dataContract == MarketCompanyValuationHistory.dataContractV2,
+              history.symbol == symbol,
               history.frequency == MarketCompanyValuationHistory.dailyFrequency,
               history.method == MarketCompanyValuationHistory.dailyMethod else {
             throw MarketServiceError.invalidResponse

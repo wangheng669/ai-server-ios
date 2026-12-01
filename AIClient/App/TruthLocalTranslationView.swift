@@ -55,7 +55,6 @@ final class FeedTranslationCache {
     private var persistTask: Task<Void, Never>?
     private var hasUnsavedEntries = false
     private var availabilityByLanguage: [String: LanguageStatus] = [:]
-    private var automaticallyRequestedLanguages = Set<String>()
     @Observable final class LanguageState { var revision = 0 }
     let languageState = LanguageState()
 
@@ -226,17 +225,8 @@ final class FeedTranslationCache {
         return status
     }
 
-    func canRequestDownloadAutomatically(for language: String) -> Bool {
-        !automaticallyRequestedLanguages.contains(language)
-    }
-
-    func beginAutomaticDownload(for language: String) -> Bool {
-        automaticallyRequestedLanguages.insert(language).inserted
-    }
-
-    func languageWasInstalled(_ language: String) {
-        let requestedDownload = automaticallyRequestedLanguages.remove(language) != nil
-        guard requestedDownload || availabilityByLanguage[language]?.value != .installed else { return }
+    func languageWasInstalled(_ language: String, refreshWaitingViews: Bool) {
+        guard refreshWaitingViews || availabilityByLanguage[language]?.value != .installed else { return }
         availabilityByLanguage[language] = LanguageStatus(value: .installed, checkedAt: Date())
         languageState.revision += 1
     }
@@ -361,21 +351,43 @@ final class FeedTranslationCache {
     }
 }
 
+enum TruthPostBody {
+    case noText
+    case text(String)
+    case needsTranslation(String)
+}
+
+extension Post {
+    var truthPostBody: TruthPostBody {
+        guard !isTruthMediaPlaceholder, let original = truthOriginalBody else { return .noText }
+        let referencesOnly = original.wholeMatch(
+            of: #/(?i:(?:RT:?\s+)?(?:https?:\/\/\S+|@[a-z0-9_.]+)(?:\s+(?:https?:\/\/\S+|@[a-z0-9_.]+))*)/#
+        ) != nil
+        guard !referencesOnly, LocalTranslatedText.sourceLanguage(original) != nil else {
+            return .text(original)
+        }
+        if let chinese = LocalTranslatedText.validTranslation(truthChineseContent ?? "", original: original) {
+            return .text(chinese)
+        }
+        return .needsTranslation(original)
+    }
+}
+
 struct TruthLocalTranslationView: View {
     let post: Post
     var openOriginal: (() -> Void)?
     var showsOriginalText = false
 
     var body: some View {
-        if post.isTruthMediaPlaceholder {
+        switch post.truthPostBody {
+        case .noText:
             FeedTranslationText(text: Text("此帖没有正文"), openOriginal: openOriginal)
                 .foregroundStyle(.secondary)
-        } else if let chinese = LocalTranslatedText.chineseText(post.truthChineseContent)
-                    ?? LocalTranslatedText.chineseText(post.originalDisplayContent) {
-            FeedTranslationText(text: Text(chinese), openOriginal: openOriginal)
-        } else {
+        case .text(let text):
+            FeedTranslationText(text: Text(text), openOriginal: openOriginal)
+        case .needsTranslation(let original):
             LocalTranslatedText(
-                original: post.originalDisplayContent, detail: true,
+                original: original, detail: true,
                 translationOnly: !showsOriginalText, field: .body, openOriginal: openOriginal,
                 preservesOriginal: showsOriginalText
             )
@@ -652,7 +664,7 @@ private struct FeedDeviceTranslatedText: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var configuration: TranslationSession.Configuration?
     @State private var phase = Phase.preparing
-    @State private var automaticallyDownloading = false
+    @State private var requestedDownload = false
 
     private let cache = FeedTranslationCache.shared
     private var source: Locale.Language { Locale.Language(identifier: sourceIdentifier) }
@@ -694,7 +706,7 @@ private struct FeedDeviceTranslatedText: View {
 
             if detail {
                 if display.text == nil, phase == .needsDownload {
-                    Button("下载翻译语言包") { start() }
+                    Button("下载翻译语言包") { start(requestingDownload: true) }
                     .font(.callout)
                     .accessibilityIdentifier("feed-translation-enable")
                 } else if display.text == nil, phase == .failed {
@@ -724,29 +736,37 @@ private struct FeedDeviceTranslatedText: View {
             }
         }
         .translationTask(configuration) { session in
+            let allowDownload = requestedDownload
+            requestedDownload = false
             do {
                 try await cache.acquire()
                 defer { cache.release() }
                 guard display.text == nil, scenePhase != .background else { return }
-                if automaticallyDownloading, await cache.availability(for: sourceIdentifier) == .supported {
-                    try Task.checkCancellation()
-                    guard display.text == nil else { return }
-                    guard cache.beginAutomaticDownload(for: sourceIdentifier) else {
-                        phase = .needsDownload
-                        return
-                    }
+                // This session can prompt for downloads. Recheck after waiting for the translation lock.
+                let status = await cache.availability(for: sourceIdentifier, refresh: true)
+                try Task.checkCancellation()
+                guard display.text == nil, scenePhase != .background else { return }
+                switch status {
+                case .installed:
+                    break
+                case .supported where allowDownload:
+                    break
+                case .supported:
+                    phase = .needsDownload
+                    return
+                default:
+                    phase = .unavailable
+                    return
                 }
                 let response = try await session.translate(original)
                 try Task.checkCancellation()
-                cache.languageWasInstalled(sourceIdentifier)
+                cache.languageWasInstalled(sourceIdentifier, refreshWaitingViews: status == .supported)
                 guard let result = LocalTranslatedText.validTranslation(response.targetText, original: original) else {
                     cache.failed(key)
                     phase = .failed
                     return
                 }
                 cache.save(result, key: key)
-            } catch is CancellationError {
-                return
             } catch {
                 guard !Task.isCancelled, display.text == nil else { return }
                 let status = await cache.availability(for: sourceIdentifier, refresh: true)
@@ -769,8 +789,8 @@ private struct FeedDeviceTranslatedText: View {
         }
     }
 
-    private func start(automaticallyDownloading: Bool = false) {
-        self.automaticallyDownloading = automaticallyDownloading
+    private func start(requestingDownload: Bool = false) {
+        requestedDownload = requestingDownload
         phase = .translating
         if configuration != nil { configuration?.invalidate() }
         else { configuration = .init(source: source, target: target) }
@@ -779,17 +799,13 @@ private struct FeedDeviceTranslatedText: View {
     private func prepare() async {
         guard scenePhase == .active, display.text == nil, !original.isEmpty, phase != .translating else { return }
         guard cache.canAttempt(key) else { phase = .failed; return }
-        let status = await cache.availability(for: sourceIdentifier, refresh: phase == .needsDownload)
+        let status = await cache.availability(for: sourceIdentifier, refresh: detail || phase == .needsDownload)
         guard !Task.isCancelled, scenePhase == .active, display.text == nil, phase != .translating else { return }
         switch status {
         case .installed:
             start()
         case .supported:
-            if detail, cache.canRequestDownloadAutomatically(for: sourceIdentifier) {
-                start(automaticallyDownloading: true)
-            } else {
-                phase = .needsDownload
-            }
+            phase = .needsDownload
         case .unsupported: phase = .unavailable
         @unknown default: phase = .unavailable
         }
