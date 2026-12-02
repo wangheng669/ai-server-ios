@@ -41,6 +41,7 @@ final class MarketStore {
     private var constituentRetryTasks: [String: Task<Void, Never>] = [:]
     private var chartRetryTasks: [ChartKey: Task<Void, Never>] = [:]
     private var chartRetryAttempts: [ChartKey: Int] = [:]
+    @ObservationIgnored private var chartRetryConsumers: [ChartKey: Int] = [:]
     private var loadingConstituentSymbols: Set<String> = []
     private var loadingCompanyLogoSymbols: Set<String> = []
     private var companyLogoCacheSaveTask: Task<Void, Never>?
@@ -177,7 +178,7 @@ final class MarketStore {
     }
 
     func preloadStockCharts(symbol: String, ranges: [MarketRange]) async {
-        await runWithLimitedConcurrency(ranges, maximumConcurrentRequests: ranges.count) { range in
+        await runWithLimitedConcurrency(ranges, maximumConcurrentRequests: 2) { range in
             await self.loadChart(symbol: symbol, range: range)
         }
     }
@@ -203,9 +204,49 @@ final class MarketStore {
         chartLoadTasks[ChartKey(symbol: symbol, range: range)] != nil
     }
 
+    func updateChartRetryConsumers(from previous: Set<ChartKey>, to current: Set<ChartKey>) {
+        for key in previous.subtracting(current) {
+            let remaining = (chartRetryConsumers[key] ?? 1) - 1
+            if remaining > 0 {
+                chartRetryConsumers[key] = remaining
+            } else {
+                chartRetryConsumers[key] = nil
+                chartRetryTasks[key]?.cancel()
+                chartRetryTasks[key] = nil
+                chartRetryAttempts[key] = nil
+            }
+        }
+        for key in current.subtracting(previous) {
+            chartRetryConsumers[key, default: 0] += 1
+            if chartRetryConsumers[key] == 1, chartLoadTasks[key] == nil, chartErrors[key] == nil,
+               let snapshot = chartSnapshots[key], !snapshot.isRestored, marketChartNeedsRetry(snapshot.chart) {
+                scheduleChartRetry(for: key)
+            }
+        }
+    }
+
+    func canRetryIncompleteChart(symbol: String, range: MarketRange) -> Bool {
+        let key = ChartKey(symbol: symbol, range: range)
+        guard chartLoadTasks[key] == nil, chartRetryTasks[key] == nil, chartErrors[key] == nil,
+              let snapshot = chartSnapshots[key], !snapshot.isRestored else { return false }
+        return marketChartNeedsRetry(snapshot.chart)
+    }
+
+    func retryChart(symbol: String, range: MarketRange) async {
+        let key = ChartKey(symbol: symbol, range: range)
+        chartRetryTasks[key]?.cancel()
+        chartRetryTasks[key] = nil
+        chartRetryAttempts[key] = nil
+        await loadChart(symbol: symbol, range: range, force: true)
+    }
+
     private func fetchChart(for key: ChartKey, force: Bool) async {
         chartErrors[key] = nil
-        defer { chartLoadTasks[key] = nil }
+        var needsRetry = false
+        defer {
+            chartLoadTasks[key] = nil
+            if needsRetry { scheduleChartRetry(for: key) }
+        }
         let cacheKey = "\(service.baseURL.absoluteString)|\(key.symbol)|\(key.range.apiRange)|\(key.range.apiInterval)"
         async let response = service.chart(symbol: key.symbol, range: key.range, refresh: force)
         do {
@@ -224,9 +265,8 @@ final class MarketStore {
             let loadedAt = Date()
             rememberChart(MarketChartSnapshot(chart: value, artifacts: artifacts,
                                               loadedAt: loadedAt, isRestored: false), for: key)
-            if marketChartNeedsRetry(value) {
-                scheduleChartRetry(symbol: key.symbol, range: key.range, key: key)
-            } else {
+            needsRetry = marketChartNeedsRetry(value)
+            if !needsRetry {
                 chartRetryTasks[key]?.cancel()
                 chartRetryTasks[key] = nil
                 chartRetryAttempts[key] = nil
@@ -253,8 +293,8 @@ final class MarketStore {
         }
     }
 
-    private func scheduleChartRetry(symbol: String, range: MarketRange, key: ChartKey) {
-        guard chartRetryTasks[key] == nil else { return }
+    private func scheduleChartRetry(for key: ChartKey) {
+        guard chartRetryConsumers[key] != nil, chartRetryTasks[key] == nil else { return }
         let attempt = chartRetryAttempts[key, default: 0]
         guard attempt < 3 else { return }
         chartRetryAttempts[key] = attempt + 1
@@ -264,7 +304,7 @@ final class MarketStore {
             catch { return }
             guard !Task.isCancelled else { return }
             self?.chartRetryTasks[key] = nil
-            await self?.loadChart(symbol: symbol, range: range, force: true)
+            await self?.loadChart(symbol: key.symbol, range: key.range, force: true)
         }
     }
 

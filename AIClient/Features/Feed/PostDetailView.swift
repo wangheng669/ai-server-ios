@@ -69,6 +69,7 @@ struct PostDetailView: View {
     @State private var xComments: [XComment] = []
     @State private var isLoadingXComments = false
     @State private var xCommentsError: String?
+    @State private var xCommentsAttempt = 0
     @State private var xTranslations: [String: String] = [:]
     @State private var loadingXTranslationIDs: Set<String> = []
     @State private var weiboComments: [WeiboComment] = []
@@ -216,7 +217,7 @@ struct PostDetailView: View {
                 }
             }
         }
-        .task {
+        .task(id: xCommentsAttempt) {
             if post.sourceName == "X" {
                 await loadXComments()
             } else if post.isWeiboRSS {
@@ -232,16 +233,19 @@ struct PostDetailView: View {
         }
         .task {
             guard !post.isNewYorkTimes else { return }
-            await loadDetail()
+            let client = APIClient(baseURL: ServerConfiguration.currentURL)
+            let requestedStoredDetail = await loadStoredDetailIfNeeded(using: client)
+            guard !Task.isCancelled else { return }
+            async let contextUpdates: Void = refreshServerContextsIfNeeded(using: client, afterStoredLookup: requestedStoredDetail)
+            await loadSourceDetail(using: client)
             guard !Task.isCancelled else { return }
             hasFinishedLoadingDetail = true
             if post.isBilibili {
                 await loadBilibiliSubtitles()
+                guard !Task.isCancelled else { return }
                 await loadBilibiliSummary()
             }
-        }
-        .task(id: "\(post.id)-\(post.needsXServerContextRefresh)") {
-            await refreshServerContextsIfNeeded()
+            await contextUpdates
         }
         .task(id: readerInput, priority: .userInitiated) {
             guard let readerInput else { return }
@@ -249,15 +253,14 @@ struct PostDetailView: View {
             let articleImage = leadImage.map(MediaURL.articleImage)
             let size = RSSArticleImage.decodingSize(isWeChat: isWeChatArticle)
             async let preparedImage = ImageLoader.load(articleImage, targetSize: size)
-            let blocks = await Task.detached(priority: .userInitiated) {
-                readerInput.post.rssArticleBlocks(overridingContent: readerInput.originalHTML)
-            }.value
+            let blocks = await readerInput.parsedBlocks()
             guard !Task.isCancelled else { return }
             storedRSSArticleBlocks = blocks
             storedRSSArticleInput = readerInput
             _ = await preparedImage
         }
-        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime)) { notification in
+        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime)
+            .receive(on: DispatchQueue.main)) { notification in
             guard let failedItem = notification.object as? AVPlayerItem, failedItem === player?.currentItem else { return }
             player = nil
             videoPlaybackFailed = true
@@ -594,6 +597,12 @@ struct PostDetailView: View {
     private struct RSSReaderInput: Equatable {
         let post: Post
         let originalHTML: String?
+
+        nonisolated func parsedBlocks() async -> [RSSArticleBlock] {
+            guard !Task.isCancelled else { return [] }
+            let blocks = post.rssArticleBlocks(overridingContent: originalHTML)
+            return post.sourceName == "知乎" ? blocks : RSSReaderParagraphFormatter.format(blocks)
+        }
     }
 
     private var hasParsedCurrentArticle: Bool {
@@ -623,16 +632,16 @@ struct PostDetailView: View {
         switch block {
         case .paragraph(let text, let emojis):
             if emojis.isEmpty {
-                LocalTranslatedText(original: rssReaderParagraphText(text), detail: true, enabled: !isWeChat)
+                LocalTranslatedText(original: text, detail: true, enabled: !isWeChat)
                     .font(.system(size: isWeChat ? 17 : 18))
                     .foregroundStyle(isWeChat ? Color(uiColor: .label).opacity(0.9) : .primary)
                     .lineSpacing(isWeChat ? 8 : 8)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                LocalTranslatedText(original: rssReaderParagraphText(text), detail: true, enabled: !isWeChat, translationOnly: true)
+                LocalTranslatedText(original: text, detail: true, enabled: !isWeChat, translationOnly: true)
                 InlineEmojiText(
-                    text: rssReaderParagraphText(text),
+                    text: text,
                     emojis: emojis,
                     fontSize: isWeChat ? 17 : 18,
                     lineSpacing: 8
@@ -650,10 +659,6 @@ struct PostDetailView: View {
                 urls: [MediaURL.articleImage(url)], initialIndex: 0, preview: preview
             )
         }
-    }
-
-    private func rssReaderParagraphText(_ text: String) -> String {
-        RSSReaderParagraphFormatter.text(text)
     }
 
     private var weiboDetail: some View {
@@ -1456,8 +1461,8 @@ struct PostDetailView: View {
     private var zhihuArticleBody: some View {
         LazyVStack(alignment: .leading, spacing: 20) {
             if let blocks = storedRSSArticleBlocks {
-                ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                    switch block {
+                ForEach(blocks.indices, id: \.self) { index in
+                    switch blocks[index] {
                     case .paragraph(let text, _):
                         Text(text).font(.system(size: 16)).lineSpacing(7).textSelection(.enabled)
                     case .image(let url, let dimensions):
@@ -1474,30 +1479,26 @@ struct PostDetailView: View {
 
     private var zhihuBottomBar: some View {
         HStack(spacing: 0) {
-            zhihuAction("hand.thumbsup", "赞同 \(post.zhihuAnswerVoteupCount)", tint: .blue)
+            Label("赞同 \(post.zhihuAnswerVoteupCount)", systemImage: "hand.thumbsup")
+                .foregroundStyle(.blue)
+                .frame(maxWidth: .infinity)
             Divider().frame(height: 24)
-            zhihuAction("bubble", "\(post.zhihuAnswerCommentCount)")
-            Divider().frame(height: 24)
-            zhihuAction("bookmark", "收藏")
+            Label("\(post.zhihuAnswerCommentCount)", systemImage: "bubble")
+                .accessibilityLabel("评论 \(post.zhihuAnswerCommentCount) 条")
+                .frame(maxWidth: .infinity)
             Divider().frame(height: 24)
             Button { openOriginal() } label: {
                 Label("原文", systemImage: "doc.text.magnifyingglass")
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
             }
+            .disabled(post.linkURL == nil)
         }
         .font(.system(size: 13))
         .foregroundStyle(.secondary)
         .frame(height: 52)
         .background(.regularMaterial)
         .overlay(alignment: .top) { Divider() }
-    }
-
-    private func zhihuAction(_ icon: String, _ title: String, tint: Color? = nil) -> some View {
-        Button {} label: {
-            Label(title, systemImage: icon)
-                .frame(maxWidth: .infinity)
-        }
-        .foregroundStyle(tint ?? .secondary)
     }
 
     private var bilibiliDetail: some View {
@@ -1977,10 +1978,14 @@ struct PostDetailView: View {
         .foregroundStyle(.secondary)
     }
 
-    private func refreshServerContextsIfNeeded() async {
-        guard post.sourceName == "X", !post.isSynthetic else { return }
-        let client = APIClient(baseURL: ServerConfiguration.currentURL)
+    private func refreshServerContextsIfNeeded(using client: APIClient, afterStoredLookup: Bool) async {
+        guard post.sourceName == "X", !post.isSynthetic, post.needsXServerContextRefresh else { return }
         var delay = 5
+        if afterStoredLookup {
+            do { try await Task.sleep(for: .seconds(delay)) }
+            catch { return }
+            delay *= 2
+        }
         while post.needsXServerContextRefresh && !Task.isCancelled {
             do {
                 let fresh = try await client.fetchPost(id: post.id)
@@ -2323,7 +2328,7 @@ struct PostDetailView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
-                Button("重试") { Task { await loadXComments() } }
+                Button("重试") { xCommentsAttempt += 1 }
                     .buttonStyle(.bordered)
             }
             .frame(maxWidth: .infinity)
@@ -2558,22 +2563,13 @@ struct PostDetailView: View {
         return components.url
     }
 
-    private func loadDetail() async {
-        guard !post.isSynthetic else { return }
-        let client = APIClient(baseURL: ServerConfiguration.currentURL)
-
-        // YouTube's list payload already contains everything rendered by this screen.
-        // Avoid fetching the same post again before starting video playback.
-        if post.isYouTube {
-            player?.pause()
-            player = nil
-            return
-        }
-
+    private func loadStoredDetailIfNeeded(using client: APIClient) async -> Bool {
+        guard !post.isSynthetic, !post.isYouTube, !Task.isCancelled else { return false }
         startDetailVideoIfNeeded()
-
-        if loadsStoredDetail, requiresStoredDetail || post.sourceName != "X" || post.needsXStoredDetailRefresh,
-           let detail = try? await client.fetchPost(id: post.id) {
+        guard loadsStoredDetail, requiresStoredDetail || post.sourceName != "X" || post.needsXStoredDetailRefresh else {
+            return false
+        }
+        if let detail = try? await client.fetchPost(id: post.id), !Task.isCancelled {
             let previous = post
             if detail.hasTranslation || !post.hasTranslation {
                 post = detail
@@ -2586,18 +2582,28 @@ struct PostDetailView: View {
                 isLoadingXFullText = false
             }
         }
+        return true
+    }
+
+    private func loadSourceDetail(using client: APIClient) async {
+        guard !post.isSynthetic, !Task.isCancelled else { return }
+        // YouTube opens directly from the list payload.
+        if post.isYouTube {
+            player?.pause()
+            player = nil
+            return
+        }
+
         if post.isQbitAIArticle {
             await loadQbitAIArticle(using: client)
         } else if isGenericRSSDetail, !post.hasStoredRSSReaderBody {
             await loadRSSOriginalArticle(using: client)
         }
-        let replyContextTask: Task<Void, Never>? = if post.sourceName == "X" {
-            Task { await loadXReplyContext(using: client) }
-        } else {
-            nil
-        }
-        if post.sourceName == "X", let tweetID = post.xTweetID {
-            if let liveDetail = try? await client.fetchXTweetDetail(tweetID: tweetID) {
+        if post.sourceName == "X" {
+            async let replyContext: Void = loadXReplyContext(using: client)
+            if let tweetID = post.xTweetID,
+               let liveDetail = try? await client.fetchXTweetDetail(tweetID: tweetID) {
+                guard !Task.isCancelled else { return }
                 XAuthorVerificationStore.shared.recordLive(handle: liveDetail.author?.screenName, verified: liveDetail.author?.verified)
                 xLiveDetail = liveDetail
                 if prefersFullOriginal,
@@ -2608,11 +2614,10 @@ struct PostDetailView: View {
                     showsOriginal = true
                 }
             }
+            guard !Task.isCancelled else { return }
             isLoadingXFullText = false
-        } else if post.sourceName == "X" {
-            isLoadingXFullText = false
+            await replyContext
         }
-        await replyContextTask?.value
         guard !Task.isCancelled else { return }
         if post.isYouTube || post.isBilibili || post.isWeiboRSS {
             player?.pause()
@@ -2635,6 +2640,7 @@ struct PostDetailView: View {
 
     @MainActor
     private func loadXReplyContext(using client: APIClient) async {
+        guard !Task.isCancelled else { return }
         let stored = post.xReplyContext
         let storedNeedsTranslation = stored?.textZH == nil
             && stored?.text.map { !Self.containsHanCharacters($0) } == true
@@ -2693,7 +2699,7 @@ struct PostDetailView: View {
         let article = post
         let blocks = await Task.detached(priority: .userInitiated) {
             QbitAIArticleParser.extractBodyHTML(from: html).map {
-                article.rssArticleBlocks(overridingContent: $0)
+                RSSReaderParagraphFormatter.format(article.rssArticleBlocks(overridingContent: $0))
             }
         }.value
         guard !Task.isCancelled else { return }
@@ -2819,6 +2825,7 @@ struct PostDetailView: View {
         } catch is CancellationError {
             return
         } catch {
+            guard !Task.isCancelled else { return }
             xCommentsError = NetworkErrorPresentation.message(for: error)
         }
     }
@@ -3805,7 +3812,14 @@ struct NativeVideoPlayer: UIViewControllerRepresentable {
 }
 
 enum RSSReaderParagraphFormatter {
-    static func text(_ value: String) -> String {
+    static func format(_ blocks: [RSSArticleBlock]) -> [RSSArticleBlock] {
+        blocks.map { block in
+            guard case let .paragraph(value, emojis) = block else { return block }
+            return .paragraph(text: text(value), emojis: emojis)
+        }
+    }
+
+    private static func text(_ value: String) -> String {
         value
             .replacingOccurrences(
                 of: #"(?m)^\s*\[![^\]]+\]\+?\s*$"#,

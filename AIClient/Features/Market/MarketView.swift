@@ -34,6 +34,37 @@ extension View {
     }
 }
 
+// Offscreen prefetches populate the shared cache. Only visible chart consumers keep delayed repairs alive.
+struct MarketChartRetryInterest: ViewModifier {
+    let store: MarketStore
+    let keys: Set<ChartKey>
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var isVisible = false
+    @State private var registered: Set<ChartKey> = []
+
+    func body(content: Content) -> some View {
+        let activeKeys = scenePhase == .active ? keys : []
+        return content
+            .onAppear {
+                isVisible = true
+                update(activeKeys)
+            }
+            .onChange(of: activeKeys) { _, next in
+                if isVisible { update(next) }
+            }
+            .onDisappear {
+                isVisible = false
+                update([])
+            }
+    }
+
+    private func update(_ next: Set<ChartKey>) {
+        guard registered != next else { return }
+        store.updateChartRetryConsumers(from: registered, to: next)
+        registered = next
+    }
+}
+
 private struct MarketDetailNavigation: View {
     let route: MarketDetailRoute
     let store: MarketStore
@@ -734,6 +765,7 @@ private struct MarketInstrumentDetailView: View {
     let closeLabel: String
     let onClose: () -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.scenePhase) private var scenePhase
     @ScaledMetric(relativeTo: .largeTitle) private var stockPriceSize: CGFloat = 48
     @State private var selectedPeriod: MarketChartPeriod
     @State private var presentedValuation: CompanyValuationHistoryRoute?
@@ -820,7 +852,8 @@ private struct MarketInstrumentDetailView: View {
                             selectedPeriod: $selectedPeriod,
                             symbol: chartSymbol,
                             store: store,
-                            usesStockLayout: stock
+                            usesStockLayout: stock,
+                            isVisible: presentedValuation == nil
                         )
                         .id(chartSymbol)
                     }
@@ -830,8 +863,14 @@ private struct MarketInstrumentDetailView: View {
 
                     if stock, showsStockSessionQuotes, let quote {
                         stockSessions(quote)
+                            .modifier(MarketChartRetryInterest(
+                                store: store, keys: presentedValuation == nil ? [ChartKey(symbol: chartSymbol, range: .day)] : []
+                            ))
                     }
                     keyData
+                        .modifier(MarketChartRetryInterest(
+                            store: store, keys: presentedValuation == nil ? [ChartKey(symbol: chartSymbol, range: .year)] : []
+                        ))
                     if showsCompanyProfile { companyProfile }
                     if isIndex {
                         MarketDetailBreadth(
@@ -905,9 +944,12 @@ private struct MarketInstrumentDetailView: View {
                 await openStockApp(app, links: links)
             }
         }
-        .task(id: isStock ? chartSymbol : nil) {
-            guard isStock else { return }
-            await store.preloadStockCharts(symbol: chartSymbol, ranges: [.day, .week, .year, .fiveYears, .maximum])
+        .task(id: isStock && scenePhase == .active ? chartSymbol : nil) {
+            guard isStock, scenePhase == .active else { return }
+            let firstRange = selectedRange
+            await store.loadChart(symbol: chartSymbol, range: firstRange)
+            let remaining: [MarketRange] = [.day, .week, .year, .fiveYears, .maximum]
+            await store.preloadStockCharts(symbol: chartSymbol, ranges: remaining.filter { $0 != firstRange })
         }
         .task(id: historicalSymbol) {
             if isIndex {
@@ -923,12 +965,12 @@ private struct MarketInstrumentDetailView: View {
             }
             #endif
         }
-        .task(id: isStock ? nil : chartSymbol) {
-            guard !isStock else { return }
+        .task(id: !isStock && scenePhase == .active ? chartSymbol : nil) {
+            guard !isStock, scenePhase == .active else { return }
             await store.loadChart(symbol: chartSymbol, range: .year)
         }
-        .task(id: isStock ? symbol : nil, priority: .utility) {
-            guard isStock else { return }
+        .task(id: isStock && scenePhase == .active ? symbol : nil, priority: .utility) {
+            guard isStock, scenePhase == .active else { return }
             await store.stockQuotes.runUpdates(symbols: [symbol])
         }
         .task(id: standaloneValuationSymbol, priority: .utility) {
@@ -2162,15 +2204,41 @@ private extension MarketMovingAverageSeries {
     }
 }
 
+private struct MarketInspectedPoint: Equatable {
+    let timestamp: Int64
+    let occurrence: Int
+
+    init(index: Int, points: [MarketChartPoint]) {
+        timestamp = points[index].timestamp
+        occurrence = index - Self.lowerBound(of: timestamp, in: points)
+    }
+
+    func index(in points: [MarketChartPoint]) -> Int? {
+        let index = Self.lowerBound(of: timestamp, in: points) + occurrence
+        return points.indices.contains(index) && points[index].timestamp == timestamp ? index : nil
+    }
+
+    private static func lowerBound(of timestamp: Int64, in points: [MarketChartPoint]) -> Int {
+        var low = points.startIndex
+        var high = points.endIndex
+        while low < high {
+            let mid = low + (high - low) / 2
+            if points[mid].timestamp < timestamp { low = mid + 1 } else { high = mid }
+        }
+        return low
+    }
+}
+
 private struct MarketDetailChart: View {
     @Binding var selectedPeriod: MarketChartPeriod
     let symbol: String
     let store: MarketStore
     let usesStockLayout: Bool
+    let isVisible: Bool
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .caption2) private var timelineHeight: CGFloat = 14
-    @State private var selectedPointIndex: Int?
+    @State private var selectedPoint: MarketInspectedPoint?
     @State private var showsChartData = false
     @State private var showsMinutePeriods = false
     @State private var previousPeriod: MarketChartPeriod?
@@ -2204,10 +2272,9 @@ private struct MarketDetailChart: View {
     private var plotFractions: [CGFloat] {
         presentation?.xFractions ?? []
     }
-    private var inspectedPointIndex: Int? {
-        guard !points.isEmpty else { return nil }
-        return min(max(selectedPointIndex ?? points.count - 1, 0), points.count - 1)
-    }
+    private var selectedPointIndex: Int? { selectedPoint?.index(in: points) }
+
+    private var inspectedPointIndex: Int? { selectedPointIndex ?? points.indices.last }
 
     var body: some View {
         VStack(alignment: .leading, spacing: usesStockLayout ? 8 : 7) {
@@ -2226,15 +2293,17 @@ private struct MarketDetailChart: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            if sourceSnapshot?.isRestored == true, currentRender != nil {
-                if store.chartError(symbol: symbol, range: displayedPeriod.sourceRange) != nil {
+            if !values.isEmpty, let snapshot = sourceSnapshot {
+                let range = displayedPeriod.sourceRange
+                if store.chartError(symbol: symbol, range: range) != nil {
                     Button {
-                        Task { await store.loadChart(symbol: symbol, range: displayedPeriod.sourceRange, force: true) }
+                        Task { await store.retryChart(symbol: symbol, range: range) }
                     } label: {
                         Label("上次图表 · 更新失败，重试", systemImage: "arrow.clockwise")
+                            .frame(minHeight: 44)
                     }
                     .font(.caption)
-                } else {
+                } else if snapshot.isRestored {
                     Text("上次图表 · 正在更新")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -2242,9 +2311,16 @@ private struct MarketDetailChart: View {
                 }
             }
             if let coverageMessage {
-                Text(coverageMessage)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                HStack {
+                    Text(coverageMessage)
+                        .foregroundStyle(.secondary)
+                    if displayedPeriod == selectedPeriod,
+                       store.canRetryIncompleteChart(symbol: symbol, range: selectedRange) {
+                        Button("重新获取") { Task { await reloadChart() } }
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                }
+                .font(.caption)
             }
             if !usesStockLayout || !points.isEmpty {
                 DisclosureGroup(isExpanded: $showsChartData) {
@@ -2271,13 +2347,15 @@ private struct MarketDetailChart: View {
         }
         .padding(.horizontal, usesStockLayout ? 0 : 14)
         .padding(.vertical, usesStockLayout ? 0 : 8)
-        .task(id: selectedRange) {
+        .onChange(of: displayedPeriod) { selectedPoint = nil }
+        .modifier(MarketChartRetryInterest(store: store, keys: isVisible ? [ChartKey(symbol: symbol, range: selectedRange)] : []))
+        .task(id: isVisible && scenePhase == .active ? ChartKey(symbol: symbol, range: selectedRange) : nil) {
+            guard isVisible, scenePhase == .active else { return }
             await loadChart(force: false)
             guard selectedPeriod.isIntraday else { return }
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(30)) }
                 catch { return }
-                guard scenePhase == .active else { continue }
                 await loadChart(force: true)
             }
         }
@@ -2288,7 +2366,17 @@ private struct MarketDetailChart: View {
     private var plotPanel: some View {
         VStack(alignment: .leading, spacing: 7) {
             if !usesStockLayout || !points.isEmpty { chartContext }
-            chartPlot
+            if points.isEmpty {
+                chartPlot
+            } else {
+                chartPlot
+                    .accessibilityAdjustableAction(adjustSelectedPoint)
+                    .accessibilityActions {
+                        if selectedPoint != nil {
+                            Button("返回最新行情") { selectedPoint = nil }
+                        }
+                    }
+            }
             Color.clear.frame(height: timelineHeight).overlay {
                 if !points.isEmpty { timeline }
             }
@@ -2321,13 +2409,12 @@ private struct MarketDetailChart: View {
                     Text("正在读取\(selectedPeriod.rawValue)")
                 }
             } else {
-                Text(selectedPointIndex == nil
-                     ? chartWindowLabel
-                     : inspectedPointIndex.map { pointTime(points[$0].timestamp) } ?? "")
+                let index = selectedPointIndex
+                Text(index.map { pointTime(points[$0].timestamp) } ?? chartWindowLabel)
                     .accessibilityIdentifier("market-chart-readout")
                 Spacer(minLength: 0)
-                if selectedPointIndex != nil, let inspectedPointIndex {
-                    Text(formattedPrice(points[inspectedPointIndex].close))
+                if let index {
+                    Text(formattedPrice(points[index].close))
                         .fontWeight(.semibold)
                 } else if usesStockLayout, selectedRange != .day, let change = chart?.periodReturn?.percent, change.isFinite {
                     Text(marketFormattedChangePercent(change))
@@ -2344,11 +2431,12 @@ private struct MarketDetailChart: View {
     }
 
     private var timeline: some View {
-        HStack {
-            ForEach(Array(timelineLabels.enumerated()), id: \.offset) { index, label in
+        let labels = timelineLabels
+        return HStack {
+            ForEach(Array(labels.enumerated()), id: \.offset) { index, label in
                 Text(label).lineLimit(1).minimumScaleFactor(0.8)
                     .accessibilityIdentifier("market-chart-time-\(index)")
-                if index < timelineLabels.count - 1 { Spacer() }
+                if index < labels.count - 1 { Spacer() }
             }
         }
         .font(.caption2)
@@ -2360,7 +2448,7 @@ private struct MarketDetailChart: View {
 
     private func selectPeriod(_ period: MarketChartPeriod) {
         previousPeriod = points.isEmpty ? nil : displayedPeriod
-        selectedPointIndex = nil
+        selectedPoint = nil
         selectedPeriod = period
         showsMinutePeriods = false
     }
@@ -2519,7 +2607,7 @@ private struct MarketDetailChart: View {
                         fillOpacity: usesStockLayout ? 0.10 : 0.18
                     )
                     if let sessionBreak = presentation?.sessionBreak {
-                        MarketSessionBreakMarker(sessionBreak: sessionBreak, points: points, xFractions: plotFractions)
+                        MarketSessionBreakMarker(sessionBreak: sessionBreak, xFractions: plotFractions)
                     }
                 }
                 if !values.isEmpty, (!usesStockLayout || displayedPeriod.sourceRange == .day),
@@ -2530,7 +2618,7 @@ private struct MarketDetailChart: View {
                     ChartReferenceLine(value: intradayVWAP.price, low: presentation?.low, high: presentation?.high,
                                        color: vwapTint, strokeStyle: StrokeStyle(lineWidth: 1.2))
                 }
-                if selectedPointIndex != nil, let inspectedPointIndex {
+                if let inspectedPointIndex = selectedPointIndex {
                     let point = points[inspectedPointIndex]
                     MarketChartPriceOverlay(
                         value: point.close,
@@ -2563,9 +2651,10 @@ private struct MarketDetailChart: View {
                                 let inset = marketLinePlotX(fraction: 0, width: width)
                                 let fraction = (value.location.x - inset) / max(width - inset * 2, 1)
                                 let index = marketNearestChartIndex(fraction: fraction, fractions: plotFractions)
-                                if index != selectedPointIndex { selectedPointIndex = index }
+                                let selection = index.map { MarketInspectedPoint(index: $0, points: points) }
+                                if selection != selectedPoint { selectedPoint = selection }
                             }
-                            .onEnded { _ in selectedPointIndex = nil }
+                            .onEnded { _ in selectedPoint = nil }
                     )
             }
             .allowsHitTesting(!values.isEmpty)
@@ -2574,6 +2663,17 @@ private struct MarketDetailChart: View {
         .accessibilityLabel("行情图表")
         .accessibilityValue(chartAccessibilityValue)
         .accessibilityIdentifier("market-detail-chart")
+    }
+
+    private func adjustSelectedPoint(_ direction: AccessibilityAdjustmentDirection) {
+        guard let current = inspectedPointIndex else { return }
+        let next: Int
+        switch direction {
+        case .decrement: next = max(0, current - 1)
+        case .increment: next = min(points.count - 1, current + 1)
+        @unknown default: return
+        }
+        selectedPoint = MarketInspectedPoint(index: next, points: points)
     }
 
     private func chartReadout(point: MarketChartPoint, index: Int) -> some View {
@@ -2673,6 +2773,11 @@ private struct MarketDetailChart: View {
         let summary = "\(chartDisplayTitle)，\(points.count)个数据点"
         guard let first = points.first, let last = points.last else { return summary }
         let formatter = MarketViewDateFormatters.chartCoverage(timezone: chart?.timezone)
+        if let index = selectedPointIndex {
+            let point = points[index]
+            let date = formatter.string(from: Date(timeIntervalSince1970: Double(point.timestamp) / 1_000))
+            return "\(chartDisplayTitle)，第\(index + 1)个数据点，\(date)，收 \(formattedPrice(point.close))"
+        }
         let start = formatter.string(from: Date(timeIntervalSince1970: Double(first.timestamp) / 1_000))
         let end = formatter.string(from: Date(timeIntervalSince1970: Double(last.timestamp) / 1_000))
         let drawnCount = currentRender?.drawnPointCount ?? 0
@@ -2738,7 +2843,7 @@ private struct MarketDetailChart: View {
         return store.chartError(symbol: symbol, range: selectedRange)
     }
     private func reloadChart() async {
-        await loadChart(force: true)
+        await store.retryChart(symbol: symbol, range: selectedRange)
     }
 
     private func loadChart(force: Bool) async {
@@ -2776,15 +2881,12 @@ private struct MarketDetailChart: View {
 
 private struct MarketSessionBreakMarker: View {
     let sessionBreak: MarketChartSessionBreak
-    let points: [MarketChartPoint]
     let xFractions: [CGFloat]
 
     var body: some View {
         GeometryReader { proxy in
-            let startIndex = points.firstIndex { $0.timestamp == sessionBreak.previousTimestamp } ?? 0
-            let endIndex = points.firstIndex { $0.timestamp == sessionBreak.currentTimestamp } ?? startIndex
-            let start = xFractions.indices.contains(startIndex) ? xFractions[startIndex] : 0
-            let end = xFractions.indices.contains(endIndex) ? xFractions[endIndex] : start
+            let start = xFractions[sessionBreak.previousIndex]
+            let end = xFractions[sessionBreak.currentIndex]
             let x = marketLinePlotX(fraction: (start + end) / 2, width: proxy.size.width)
             ZStack(alignment: .topLeading) {
                 Path { path in
@@ -3096,6 +3198,10 @@ private struct MarketConstituentRow: View {
                 .foregroundStyle(.tertiary)
         }
         .frame(minHeight: 64)
+        .modifier(MarketChartRetryInterest(
+            store: store,
+            keys: item.detailAvailable && store.trendValues(for: quote).count < 2 ? [ChartKey(symbol: quote.symbol, range: .day)] : []
+        ))
         .task(id: quote.symbol) {
             if item.detailAvailable, trend.count < 2 {
                 await store.loadChart(symbol: quote.symbol, range: .day)

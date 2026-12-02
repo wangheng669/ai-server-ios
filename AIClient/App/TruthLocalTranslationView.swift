@@ -78,8 +78,19 @@ final class FeedTranslationCache {
         let checkedAt: Date
     }
     private var failedUntil: [String: Date] = [:]
-    private var translating = false
+    private var translatingOnDevice = false
     private var activeXTranslations = Set<String>()
+
+    private struct TranslationWaiter {
+        enum Reason {
+            case device
+            case remote(tweetID: String, cacheKey: String)
+            case translations(Set<String>)
+        }
+        let reason: Reason
+        let continuation: AsyncStream<Void>.Continuation
+    }
+    private var waiters: [UUID: TranslationWaiter] = [:]
     private var warmingXTranslations = Set<String>()
     private var xDeviceRequests: [String: DeviceRequest] = [:]
     private let xTranslationClock = ContinuousClock()
@@ -138,23 +149,25 @@ final class FeedTranslationCache {
             if nextRequest > now {
                 requestXDeviceTranslation(key: key, sourceLanguage: sourceLanguage)
                 guard nextRequest <= retryDeadline else { throw APIError.invalidResponse }
-                await waitForXTranslations([key], upTo: now.duration(to: nextRequest))
-                try Task.checkCancellation()
-                if let saved = text(key), let value = LocalTranslatedText.validTranslation(saved, original: original) {
-                    return value
-                }
-                try await xTranslationClock.sleep(until: nextRequest)
+                await waitForChange(registerWaiter(.translations([key])), until: nextRequest)
                 continue
             }
             if activeXTranslations.count >= 2 || activeXTranslations.contains(tweetID) {
-                try await Task.sleep(for: .milliseconds(150))
+                await waitForChange(registerWaiter(.remote(tweetID: tweetID, cacheKey: key)))
                 continue
             }
 
             do {
                 xPostRetryAt[tweetID] = nil
                 activeXTranslations.insert(tweetID)
-                defer { activeXTranslations.remove(tweetID) }
+                defer {
+                    activeXTranslations.remove(tweetID)
+                    for waiter in waiters.values {
+                        if case let .remote(id, _) = waiter.reason, !activeXTranslations.contains(id) {
+                            waiter.continuation.finish()
+                        }
+                    }
+                }
                 let response = try await fetch(tweetID)
                 try Task.checkCancellation()
                 if let translated = cachedXTranslation(tweetID: tweetID, original: original) { return translated }
@@ -212,13 +225,48 @@ final class FeedTranslationCache {
     }
     func retry(_ key: String) { failedUntil[key] = nil }
 
-    // Serialize work across visible feed rows and the detail sheet. Waiting is cancellable.
-    func acquire() async throws {
-        while translating { try await Task.sleep(for: .milliseconds(150)) }
-        try Task.checkCancellation()
-        translating = true
+    // Register on the main actor before suspending. AsyncStream also wakes a cancelled row.
+    private func registerWaiter(_ reason: TranslationWaiter.Reason) -> (id: UUID, stream: AsyncStream<Void>) {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        waiters[id] = TranslationWaiter(reason: reason, continuation: continuation)
+        return (id, stream)
     }
-    func release() { translating = false }
+
+    private func waitForChange(
+        _ waiter: (id: UUID, stream: AsyncStream<Void>), until deadline: ContinuousClock.Instant? = nil
+    ) async {
+        let timeout = deadline.map { deadline in
+            Task {
+                do { try await xTranslationClock.sleep(until: deadline) }
+                catch { return }
+                waiters[waiter.id]?.continuation.finish()
+            }
+        }
+        defer {
+            timeout?.cancel()
+            waiters[waiter.id] = nil
+        }
+        var iterator = waiter.stream.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+
+    func acquire() async throws {
+        while translatingOnDevice {
+            try Task.checkCancellation()
+            await waitForChange(registerWaiter(.device))
+        }
+        try Task.checkCancellation()
+        translatingOnDevice = true
+    }
+
+    func release() {
+        translatingOnDevice = false
+        for waiter in waiters.values {
+            if case .device = waiter.reason { waiter.continuation.finish() }
+        }
+    }
+
     @available(iOS 18.0, *)
     func availability(for language: String, refresh: Bool = false) async -> LanguageAvailability.Status {
         if !refresh, let saved = availabilityByLanguage[language], Date().timeIntervalSince(saved.checkedAt) < 30 {
@@ -290,7 +338,9 @@ final class FeedTranslationCache {
         for (language, requests) in requestsByLanguage {
             Task(priority: .utility) {
                 await pretranslate(requests, language: language)
-                warmingXTranslations.subtract(requests.compactMap(\.clientIdentifier))
+                let finished = Set(requests.compactMap(\.clientIdentifier))
+                warmingXTranslations.subtract(finished)
+                notifyTranslationWaiters(changedKeys: finished)
             }
         }
         return keys
@@ -298,9 +348,10 @@ final class FeedTranslationCache {
 
     func waitForXTranslations(_ keys: [String], upTo budget: Duration) async {
         let deadline = xTranslationClock.now.advanced(by: budget)
-        while !Task.isCancelled, xTranslationClock.now < deadline,
-              keys.contains(where: { text($0) == nil && warmingXTranslations.contains($0) }) {
-            try? await xTranslationClock.sleep(until: min(deadline, xTranslationClock.now.advanced(by: .milliseconds(25))))
+        while !Task.isCancelled, xTranslationClock.now < deadline {
+            let pending = Set(keys.filter { text($0) == nil && warmingXTranslations.contains($0) })
+            guard !pending.isEmpty else { return }
+            await waitForChange(registerWaiter(.translations(pending)), until: deadline)
         }
     }
 
@@ -331,8 +382,22 @@ final class FeedTranslationCache {
         }
     }
 
+    private func notifyTranslationWaiters(changedKeys: Set<String>) {
+        for waiter in waiters.values {
+            switch waiter.reason {
+            case .remote(_, let key) where changedKeys.contains(key):
+                waiter.continuation.finish()
+            case .translations(let keys) where !keys.isDisjoint(with: changedKeys):
+                waiter.continuation.finish()
+            default:
+                break
+            }
+        }
+    }
+
     func save(_ text: String, key: String) {
         entries[key] = Entry(text: text, date: Date())
+        notifyTranslationWaiters(changedKeys: [key])
         xDeviceRequests[key] = nil
         displayStates.object(forKey: key as NSString)?.text = text
         hasUnsavedEntries = true
