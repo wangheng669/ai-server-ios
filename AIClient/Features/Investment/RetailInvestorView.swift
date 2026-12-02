@@ -22,7 +22,7 @@ struct RetailInvestorView: View {
     @State private var selectedID: InvestorMoodAuthor.ID?
     @State private var selectedVideo: InvestorMoodItem?
     @State private var platformPickerHeight: CGFloat?
-    @State private var headerHeight: CGFloat?
+    @State private var headerHeights: [InvestorMoodAuthor.ID: CGFloat] = [:]
     @State private var emptyHeight: CGFloat?
     @State private var notesHeight: CGFloat?
     @State private var listHeights: [InvestorMoodAuthor.ID: CGFloat] = [:]
@@ -118,8 +118,9 @@ struct RetailInvestorView: View {
             VStack(spacing: 0) {
                 authorHeader(author)
                     .onGeometryChange(for: CGFloat.self, of: { $0.size.height.rounded(.up) }) {
-                        headerHeight = $0
+                        headerHeights[author.id] = $0
                     }
+                    .id(author.id)
                 pager
             }
         } else {
@@ -131,7 +132,7 @@ struct RetailInvestorView: View {
         guard let author else { return emptyHeight ?? Self.estimatedEmptyHeight }
         let listHeight = listHeights[author.id] ?? CGFloat(author.videos.count) * InvestorMoodVideoRow.minimumHeight
             + Self.closeClearance
-        return (headerHeight ?? Self.estimatedHeaderHeight) + listHeight
+        return (headerHeights[author.id] ?? Self.estimatedHeaderHeight) + listHeight
     }
 
     private func authorHeader(_ author: InvestorMoodAuthor) -> some View {

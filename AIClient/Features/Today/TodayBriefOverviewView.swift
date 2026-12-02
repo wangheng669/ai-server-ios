@@ -684,10 +684,8 @@ private struct TodayBriefDeck: View {
             }
             VStack(spacing: 14) {
                 summaryDeck(selection: selection, width: cardWidth, height: cardHeight, maximumHeight: maximumHeight)
-                if !showsOriginals {
-                    activityRows(for: activityQuery)
-                        .frame(width: cardWidth)
-                }
+                activityRows(for: activityQuery)
+                    .frame(width: cardWidth)
             }
             .padding(.bottom, stagePadding)
             .opacity(showsOriginals ? 0 : 1)
@@ -1137,35 +1135,42 @@ private struct TodayCompanyStockPrice: View {
         let animation: Animation? = reduceMotion ? nil : .easeOut(duration: 0.28)
         Button(action: onOpen) {
             VStack(alignment: .trailing, spacing: 2) {
-                if let price, let amount {
-                    Text(amount)
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(TodayBriefStyle.ink)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                        .contentTransition(reduceMotion ? .identity : .numericText(value: price.amount))
-                        .animation(animation, value: amount)
-                    HStack(spacing: 3) {
-                        if let change, change != 0 {
-                            Image(systemName: change > 0 ? "arrow.up" : "arrow.down")
-                        }
-                        Text(changeText)
-                            .contentTransition(reduceMotion ? .identity : .numericText(value: change ?? 0))
-                            .animation(animation, value: changeText)
-                    }
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(price.changeColor)
+                Text(amount ?? "—")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(TodayBriefStyle.ink)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
+                    .contentTransition(reduceMotion ? .identity : .numericText(value: price?.amount ?? 0))
+                    .animation(animation, value: amount)
+                HStack(spacing: 3) {
+                    if let change, change != 0 {
+                        Image(systemName: change > 0 ? "arrow.up" : "arrow.down")
+                    }
+                    Text(changeText)
+                        .contentTransition(reduceMotion ? .identity : .numericText(value: change ?? 0))
+                        .animation(animation, value: changeText)
                 }
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(price?.changeColor ?? .secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
                 Text(price?.label ?? status)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.trailing)
-                    .lineLimit(2)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
             .monospacedDigit()
-            .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+            .frame(width: 92, alignment: .trailing)
+            .frame(minHeight: 44, alignment: .trailing)
+            .opacity(price == nil ? 0 : 1)
+            .overlay(alignment: .trailing) {
+                if price == nil {
+                    Text(status)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
