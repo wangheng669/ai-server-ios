@@ -27,14 +27,20 @@ from zipfile import ZIP_DEFLATED, ZipFile
 PROJECT = Path.home() / "Desktop/ai-server-ios"
 GITHUB_REPO = "wangheng669/ai-server-ios"
 SIGNING_WORKFLOW = "focus-adhoc.yml"
+SIGNING_API = f"repos/{GITHUB_REPO}/actions"
+SIGNING_QUERY_INTERVAL = 5
+SIGNING_RECOVERY_WINDOW = 90
 BUNDLE_ID = "com.wangheng.aiserverclient"
 CONFIG = Path.home() / ".local/share/focus-direct-install/release-config.json"
 LOCK = CONFIG.parent / "config.lock"
 QUEUE_ROOT = CONFIG.parent / "queue"
-QUEUE_DELAY = 90
+IDLE_QUEUE_DELAY = 30
+BUSY_QUEUE_DELAY = 90
 QUEUE_MAX_DELAY = 180
 WORK_ROOT = Path.home() / ".cache/ai-server-ios"
 SCRATCH_ROOT = WORK_ROOT / "focus-direct-install-tmp"
+BUILD_CACHE = WORK_ROOT / "focus-direct-install-build"
+RELEASE_SWIFT_MODE = "incremental"
 RECEIPT_ROOT = CONFIG.parent / "receipts"
 DIAGNOSTICS_ROOT = CONFIG.parent / "diagnostics"
 ARCHIVE_NAME = "VerifiedAIServerClient.xcarchive.zip"
@@ -170,30 +176,61 @@ def archive_command(args, **options):
     return command(args, **options)
 
 
+def release_build_paths(snapshot, env):
+    private_directory(BUILD_CACHE)
+    source = BUILD_CACHE / "source"
+    derived_data = BUILD_CACHE / "DerivedData"
+    marker = BUILD_CACHE / "environment.json"
+    private_directory(source)
+    private_directory(derived_data)
+    require(not marker.is_symlink() and (not marker.exists() or marker.is_file()),
+            "Invalid release build cache marker")
+    xcconfig = env.get("XCODE_XCCONFIG_FILE")
+    fingerprint = json.dumps({
+        "xcode": command(["xcodebuild", "-version"], env=env, capture_output=True, text=True).stdout.strip(),
+        "sdk": command(["xcrun", "--sdk", "iphoneos", "--show-sdk-build-version"], env=env,
+                       capture_output=True, text=True).stdout.strip(),
+        "xcconfig": [xcconfig, sha256(Path(xcconfig))] if xcconfig else None,
+        "swift_mode": RELEASE_SWIFT_MODE,
+    }, sort_keys=True).encode()
+    if not marker.exists() or marker.read_bytes() != fingerprint:
+        shutil.rmtree(derived_data)
+        private_directory(derived_data)
+        write_atomic(marker, fingerprint)
+        print("Release build cache: cold", flush=True)
+    else:
+        print("Release build cache: warm", flush=True)
+    # The commit export is authoritative. Checksum matching keeps unchanged files' mtimes.
+    command(["/usr/bin/rsync", "-rlpc", "--delete", f"{snapshot}/", f"{source}/"])
+    return source, derived_data
+
+
 def build_app(work, config, entry_url, version, build, source_commit, env, lock_fd):
-    source = work / "source"
-    source.mkdir()
+    snapshot_dir = work / "source"
+    snapshot_dir.mkdir(mode=0o700)
     with subprocess.Popen(["git", "-C", PROJECT, "archive", source_commit, "--", *BUILD_PATHS],
                           stdout=subprocess.PIPE) as snapshot:
         with snapshot.stdout:
-            command(["tar", "-xf", "-", "-C", source], stdin=snapshot.stdout)
+            command(["tar", "-xf", "-", "-C", snapshot_dir], stdin=snapshot.stdout)
         require(snapshot.wait() == 0, "Unable to export the source commit")
 
-    info_path = source / "Config/Info.plist"
+    info_path = snapshot_dir / "Config/Info.plist"
     info = plistlib.loads(info_path.read_bytes())
     info["CFBundleShortVersionString"] = version
     info["CFBundleVersion"] = str(build)
     info["FocusDirectInstallURL"] = entry_url
     info_path.write_bytes(plistlib.dumps(info))
 
+    source, derived_data = release_build_paths(snapshot_dir, env)
     archive = work / "AIServerClient.xcarchive"
     log_path = work / "archive.log"
     with log_path.open("wb") as log:
         archive_command([
             "xcodebuild", "archive", "-project", "AIServerClient.xcodeproj", "-scheme", "AIServerClient",
             "-configuration", "Release", "-destination", "generic/platform=iOS", "-archivePath", str(archive),
-            "-derivedDataPath", str(work / "DerivedData"), f"DEVELOPMENT_TEAM={config['team_id']}",
+            "-derivedDataPath", str(derived_data), "-showBuildTimingSummary", f"DEVELOPMENT_TEAM={config['team_id']}",
             "CODE_SIGN_STYLE=Automatic", "COMPILER_INDEX_STORE_ENABLE=NO",
+            f"SWIFT_COMPILATION_MODE={RELEASE_SWIFT_MODE}",
             f"MARKETING_VERSION={version}", f"CURRENT_PROJECT_VERSION={build}",
         ], cwd=source, env=env, stdout=log, stderr=subprocess.STDOUT, pass_fds=(lock_fd,))
     return archive
@@ -553,36 +590,115 @@ def export_signed(config, entry_url, identity, handoff, checksum, auth, lock_fd)
         exported.rename(ipa)
 
 
-def signing_runs(checksum):
-    result = command(["gh", "run", "list", "--repo", GITHUB_REPO, "--workflow", SIGNING_WORKFLOW,
-                      "--branch", "main", "--event", "workflow_dispatch", "--limit", "100",
-                      "--json", "displayTitle,databaseId,status,conclusion"], capture_output=True)
-    return [run for run in json.loads(result.stdout) if run["displayTitle"] == f"Focus Ad Hoc {checksum}"]
+class SigningAPIUnavailable(RuntimeError):
+    pass
+
+
+def signing_api(endpoint, payload=None):
+    args = ["gh", "api", "-H", "X-GitHub-Api-Version: 2026-03-10", endpoint]
+    if payload is not None:
+        args.extend(["--method", "POST", "--input", "-"])
+    try:
+        result = subprocess.run(args, input=json.dumps(payload) if payload is not None else None,
+                                capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired as error:
+        raise SigningAPIUnavailable("GitHub signing API timed out") from error
+    if result.returncode:
+        detail = result.stderr.strip()
+        http_error = re.search(r"\bHTTP (4\d\d)\b", detail)
+        if http_error and http_error[1] not in {"408", "429"} and "rate limit" not in detail.lower() \
+                and not (payload is None and http_error[1] == "404"):
+            raise RuntimeError(f"GitHub signing API rejected the request: {detail}")
+        raise SigningAPIUnavailable(f"GitHub signing API temporarily unavailable: {detail}")
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise SigningAPIUnavailable("GitHub signing API returned no usable response") from error
+
+
+def save_signing_request(handoff, receipt):
+    with tempfile.TemporaryDirectory(prefix="sign.", dir=SCRATCH_ROOT) as staging:
+        record = Path(staging) / RECEIPT_NAME
+        record.write_text(json.dumps(receipt, indent=2))
+        record.chmod(0o600)
+        record.replace(handoff / RECEIPT_NAME)
+
+
+def clear_signing_request(handoff, receipt):
+    receipt.pop("signing_run_id", None)
+    receipt.pop("signing_requested_at", None)
+    save_signing_request(handoff, receipt)
 
 
 @timed_stage("signing_dispatch")
-def request_signing(identity, checksum):
-    matching = signing_runs(checksum)
-    if matching and (matching[0]["status"] != "completed" or matching[0]["conclusion"] == "success"):
-        return matching[0]["databaseId"], set()
+def request_signing(handoff, receipt):
+    if "signing_requested_at" in receipt:
+        return
+    identity = receipt["identity"]
     inputs = {"source_commit": identity["source_commit"], "version": identity["version"],
-              "build": str(identity["build"]), "archive_sha256": checksum}
-    command(["gh", "workflow", "run", SIGNING_WORKFLOW, "--repo", GITHUB_REPO, "--ref", "main", "--json"],
-            input=json.dumps(inputs), text=True)
-    return None, {run["databaseId"] for run in matching}
+              "build": str(identity["build"]), "archive_sha256": receipt["archive_sha256"]}
+    receipt["signing_requested_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    save_signing_request(handoff, receipt)
+    try:
+        response = signing_api(f"{SIGNING_API}/workflows/{SIGNING_WORKFLOW}/dispatches",
+                               {"ref": "main", "inputs": inputs})
+    except SigningAPIUnavailable as error:
+        print(f"Signing dispatch response unavailable, looking for the original request: {error}", flush=True)
+        return
+    except RuntimeError:
+        clear_signing_request(handoff, receipt)
+        raise
+    run_id = response.get("workflow_run_id")
+    require(type(run_id) is int and run_id > 0, "GitHub signing dispatch did not return a workflow run ID")
+    receipt["signing_run_id"] = run_id
+    save_signing_request(handoff, receipt)
+    print(f"https://github.com/{GITHUB_REPO}/actions/runs/{run_id}", flush=True)
+
+
+def find_signing_run(receipt):
+    requested_at = receipt["signing_requested_at"]
+    query = f"branch=main&event=workflow_dispatch&created=%3E%3D{requested_at}&per_page=100"
+    runs = signing_api(f"{SIGNING_API}/workflows/{SIGNING_WORKFLOW}/runs?{query}")["workflow_runs"]
+    title = f"Focus Ad Hoc {receipt['archive_sha256']}"
+    return next((run for run in runs if run["display_title"] == title), None)
 
 
 @timed_stage("signing_wait")
-def wait_for_signing(checksum, request):
-    run_id, previous = request
-    deadline = time.monotonic() + 60
-    while run_id is None and time.monotonic() < deadline:
-        runs = signing_runs(checksum)
-        run_id = next((run["databaseId"] for run in runs if run["databaseId"] not in previous), None)
-        if run_id is None:
-            time.sleep(3)
-    require(run_id is not None, "Signing job is not visible yet. Resume using the same release command.")
-    command(["gh", "run", "watch", str(run_id), "--repo", GITHUB_REPO, "--interval", "5", "--exit-status"])
+def wait_for_signing(handoff, receipt, channel):
+    start = last_response = time.monotonic()
+    run_id = receipt.get("signing_run_id")
+    while True:
+        try:
+            run = signing_api(f"{SIGNING_API}/runs/{run_id}") if run_id else find_signing_run(receipt)
+        except SigningAPIUnavailable as error:
+            ipa = handoff / IPA_NAME
+            if ipa.is_file() and not ipa.is_symlink():
+                return
+            require(time.monotonic() - last_response < SIGNING_RECOVERY_WINDOW, str(error))
+            print(f"Retrying signing status: {error}", flush=True)
+            time.sleep(SIGNING_QUERY_INTERVAL)
+            continue
+        last_response = time.monotonic()
+        if run is not None:
+            require(run["display_title"] == f"Focus Ad Hoc {receipt['archive_sha256']}",
+                    "Signing run does not match the prepared archive")
+            if run_id is None:
+                run_id = run["id"]
+                receipt["signing_run_id"] = run_id
+                with release_lock(channel):
+                    save_signing_request(handoff, receipt)
+                print(f"Recovered signing run {run_id}", flush=True)
+            if run["status"] == "completed":
+                if run["conclusion"] == "success":
+                    return
+                with release_lock(channel):
+                    clear_signing_request(handoff, receipt)
+                raise RuntimeError(f"Signing run {run_id} ended with {run['conclusion']}. Resume the same release to retry.")
+        elif last_response - start >= SIGNING_RECOVERY_WINDOW:
+            with release_lock(channel):
+                clear_signing_request(handoff, receipt)
+            raise RuntimeError("No signing run found after checking GitHub. Resume the same release to retry.")
+        time.sleep(SIGNING_QUERY_INTERVAL)
 
 
 def read_current(channel):
@@ -731,7 +847,8 @@ def queue_release(args, config, configuration_file, entry_url, channel):
                 state["pending"] = {
                     "source_commit": source,
                     "first_at": first,
-                    "ready_at": now if urgent else min(now + QUEUE_DELAY, first + QUEUE_MAX_DELAY),
+                    "ready_at": now if urgent else min(now + (BUSY_QUEUE_DELAY if inflight else IDLE_QUEUE_DELAY),
+                                                        first + QUEUE_MAX_DELAY),
                     "urgent": bool(urgent),
                 }
             if args.queue_now:
@@ -882,8 +999,8 @@ def release_action(args, config, configuration_file, entry_url, channel, auth):
         if ipa.is_file() and not ipa.is_symlink():
             finish_release(config, entry_url, identity, handoff, channel)
             return
-        request = request_signing(identity, receipt["archive_sha256"])
-    wait_for_signing(receipt["archive_sha256"], request)
+        request_signing(handoff, receipt)
+    wait_for_signing(handoff, receipt, channel)
     with release_lock(channel):
         require(CONFIG.read_bytes() == configuration_file, "Release configuration changed while signing")
         finish_release(config, entry_url, identity, handoff, channel)
