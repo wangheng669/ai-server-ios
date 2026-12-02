@@ -15,8 +15,21 @@ struct XTranslationInput: Equatable {
         Self.deviceLanguage(for: original, sourceLanguage: sourceLanguage, replyContext: replyContext)
     }
 
+    static func resolvedSourceLanguage(for original: @autoclosure () -> String, declared: String?) -> String? {
+        guard let language = declared?.lowercased(), !language.isEmpty,
+              !["und", "zxx", "qam", "qme", "qst"].contains(language) else { return nil }
+        if (language == "ja" || language.hasPrefix("ja-")),
+           LocalTranslatedText.confirmsChineseOverJapanese(original()) {
+            return "zh"
+        }
+        return language
+    }
+
     static func deviceLanguage(for original: String, sourceLanguage: String?, replyContext: String?) -> String? {
-        if let language = XDeviceTranslation.declaredLanguage(sourceLanguage) { return language }
+        if let language = resolvedSourceLanguage(for: original, declared: sourceLanguage),
+           !language.hasPrefix("zh") {
+            return language
+        }
         let sample = LocalTranslatedText.languageSample(String(original.prefix(1_200)))
         let letters = sample.unicodeScalars.filter(CharacterSet.letters.contains)
         // Short Latin replies need a language hint from a substantial parent.
@@ -468,6 +481,31 @@ struct LocalTranslatedText: View {
         return cache
     }()
 
+    private static let chineseOverJapanese: NSCache<NSString, NSNumber> = {
+        let cache = NSCache<NSString, NSNumber>()
+        cache.countLimit = 600
+        return cache
+    }()
+
+    static func confirmsChineseOverJapanese(_ text: String) -> Bool {
+        let prefix = String(text.prefix(1_200))
+        let key = prefix as NSString
+        if let cached = chineseOverJapanese.object(forKey: key) { return cached.boolValue }
+        let sample = languageSample(prefix)
+        guard hasHan(sample), sample.unicodeScalars.allSatisfy(isHanLatinOrNonletter),
+              !XPostTextFormatter.containsUntranslatedEnglishPassage(sample) else {
+            chineseOverJapanese.setObject(NSNumber(value: false), forKey: key)
+            return false
+        }
+        // Japanese headlines can use only kanji, so absence of kana alone is insufficient.
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(sample)
+        let scores = recognizer.languageHypotheses(withMaximum: 3)
+        let isChinese = (scores[.simplifiedChinese, default: 0] + scores[.traditionalChinese, default: 0]) >= 0.8
+        chineseOverJapanese.setObject(NSNumber(value: isChinese), forKey: key)
+        return isChinese
+    }
+
     static func sourceLanguage(_ text: String) -> String? {
         let prefix = String(text.prefix(1_200))
         let key = prefix as NSString
@@ -581,13 +619,6 @@ struct XDeviceTranslation: View {
         key = FeedTranslationCache.xKey(tweetID: tweetID, original: original)
     }
 
-    static func declaredLanguage(_ value: String?) -> String? {
-        guard let language = value?.lowercased(), !language.isEmpty,
-              !["und", "zxx", "qam", "qme", "qst"].contains(language),
-              !language.hasPrefix("zh") else { return nil }
-        return language
-    }
-
     var body: some View {
         Driver(key: key, original: original, sourceLanguage: sourceLanguage,
                replyContext: replyContext, showsControls: showsControls, onTranslation: onTranslation)
@@ -636,7 +667,7 @@ struct XDeviceTranslation: View {
         private func deviceLanguage(_ providerLanguage: String?) -> String? {
             XTranslationInput.deviceLanguage(
                 for: original,
-                sourceLanguage: XDeviceTranslation.declaredLanguage(providerLanguage) ?? sourceLanguage,
+                sourceLanguage: XTranslationInput.resolvedSourceLanguage(for: original, declared: providerLanguage) ?? sourceLanguage,
                 replyContext: replyContext
             )
         }

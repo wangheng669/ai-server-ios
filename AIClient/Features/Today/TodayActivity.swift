@@ -51,9 +51,6 @@ struct TodayActivityItem: Identifiable, Equatable {
     var id: Int { post.id }
     var sourceLabel: String { post.isRSS ? post.rssCardSourceName : "X · \(post.authorName)" }
     var originalSummary: String { post.isRSS ? post.feedOriginalTitle : post.xStoredOriginalContent }
-    var sourceLanguageHint: String? {
-        post.source == "x" ? XDeviceTranslation.declaredLanguage(post.meta?.lang) : nil
-    }
 
     @MainActor
     var chineseSummary: String? {
@@ -63,11 +60,11 @@ struct TodayActivityItem: Identifiable, Equatable {
         } else {
             let serverText = post.hasTranslation && !post.needsXTranslation
                 ? LocalTranslatedText.chineseText(post.displayContent) : nil
-            translated = serverText ?? post.xTweetID.flatMap {
+            translated = post.xOriginalChineseText ?? serverText ?? post.xTweetID.flatMap {
                 FeedTranslationCache.shared.cachedXTranslation(tweetID: $0, original: originalSummary)
             }
         }
-        let originalChinese = sourceLanguageHint == nil ? LocalTranslatedText.chineseText(originalSummary) : nil
+        let originalChinese = post.xTranslationLanguageHint == nil ? LocalTranslatedText.chineseText(originalSummary) : nil
         return (translated ?? originalChinese)?.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
@@ -432,7 +429,7 @@ private struct TodayActivitySummary: View {
         let request = isActive && chinese == nil ? input : nil
         return FeedReaderTranslationText(
             original: item.originalSummary, chinese: chinese, field: .summary,
-            isActive: isActive, showsTranslationControls: false, sourceLanguageHint: item.sourceLanguageHint,
+            isActive: isActive, showsTranslationControls: false, sourceLanguageHint: item.post.xTranslationLanguageHint,
             showsPendingStatus: false
         )
         .task(id: request?.key) {

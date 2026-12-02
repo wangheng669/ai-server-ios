@@ -2158,18 +2158,25 @@ struct PostDetailView: View {
         }
     }
 
+    private var xDetailSourceLanguage: String? {
+        XTranslationInput.resolvedSourceLanguage(
+            for: xLiveDetail?.fullText ?? post.xStoredOriginalContent, declared: xLiveDetail?.lang
+        ) ?? post.xSourceLanguage
+    }
+
     private var xDetailTranslationInput: XTranslationInput? {
         guard !isLoadingXFullText, post.needsXTranslation, let tweetID = post.xTweetID else { return nil }
+        let language = xDetailSourceLanguage
+        guard language?.hasPrefix("zh") != true else { return nil }
         return XTranslationInput(
             tweetID: tweetID, original: xLiveDetail?.fullText ?? post.xStoredOriginalContent,
-            sourceLanguage: XDeviceTranslation.declaredLanguage(xLiveDetail?.lang) ?? post.meta?.lang,
-            replyContext: post.xReplyContext?.text
+            sourceLanguage: language, replyContext: post.xReplyContext?.text
         )
     }
 
     private var xDisplayedDetailText: String {
         let value: String
-        if showsOriginal || post.isChineseXSource {
+        if showsOriginal || xDetailSourceLanguage?.hasPrefix("zh") == true {
             value = xLiveDetail?.fullText ?? post.xStoredOriginalContent
         } else {
             let liveTranslation: String? = if let current = xDetailTranslationInput, let translated = xLiveTranslation,
