@@ -119,9 +119,17 @@ struct TodayActivitySnapshot {
 
 @MainActor @Observable
 final class TodayActivityStore {
+    private struct Request {
+        let id: UUID
+        let query: TodayActivityQuery
+        let dayStart: Date
+        let task: Task<Void, Never>
+    }
+
     @ObservationIgnored private var observation: (
         id: UUID, query: TodayActivityQuery, trigger: AsyncStream<Void>.Continuation
     )?
+    @ObservationIgnored private var requests: [TodayActivitySource: Request] = [:]
     private var snapshots: [TodayActivitySource: TodayActivitySnapshot] = [:]
 
     func snapshot(for query: TodayActivityQuery?) -> TodayActivitySnapshot? {
@@ -180,7 +188,7 @@ final class TodayActivityStore {
 
         for await _ in updates {
             guard !Task.isCancelled, observation?.id == id else { return }
-            await refresh(query: query, observationID: id)
+            await refresh(query: query)
         }
     }
 
@@ -188,30 +196,70 @@ final class TodayActivityStore {
         await withTaskGroup(of: Void.self) { group in
             var sources = Set<TodayActivitySource>()
             for query in queries where sources.insert(query.source).inserted && snapshot(for: query) == nil {
-                group.addTask { await self.refresh(query: query) }
+                group.addTask { await self.prepare(query: query) }
             }
         }
     }
 
-    private func refresh(query: TodayActivityQuery, observationID: UUID? = nil) async {
+    func prepare(query: TodayActivityQuery) async {
+        let dayStart = TodayBriefDate.shanghaiCalendar.startOfDay(for: .now)
+        guard snapshot(for: query) == nil else { return }
+        await refresh(query: query)
+        if !Task.isCancelled, snapshot(for: query) == nil,
+           dayStart != TodayBriefDate.shanghaiCalendar.startOfDay(for: .now) {
+            await refresh(query: query)
+        }
+    }
+
+    private func refresh(query: TodayActivityQuery) async {
         guard !Task.isCancelled,
               let day = TodayBriefDate.shanghaiCalendar.dateInterval(of: .day, for: .now) else { return }
-        let client = APIClient(baseURL: query.serverURL)
-        let items = try? await Self.fetchToday(query: query, day: day, client: client)
-        let now = Date.now
-        guard !Task.isCancelled, day.start <= now, now < day.end else { return }
-        let cached = snapshot(for: query)
-        if let observationID {
-            guard observation?.id == observationID else { return }
-        } else {
-            guard items != nil, cached == nil, observation?.query != query else { return }
+        if let request = requests[query.source] {
+            if request.query == query, request.dayStart == day.start {
+                await request.task.value
+                return
+            }
+            request.task.cancel()
         }
+        let id = UUID()
+        // A prefetched request remains useful when its card becomes the selection.
+        let task = Task {
+            await load(query: query, day: day, id: id)
+        }
+        requests[query.source] = Request(id: id, query: query, dayStart: day.start, task: task)
+        await task.value
+    }
+
+    private func load(query: TodayActivityQuery, day: DateInterval, id: UUID) async {
+        defer {
+            if requests[query.source]?.id == id { requests[query.source] = nil }
+        }
+        let items = try? await withThrowingTaskGroup(of: [TodayActivityItem].self) { group in
+            group.addTask {
+                let client = APIClient(baseURL: query.serverURL)
+                return try await Self.fetchToday(query: query, day: day, client: client)
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(5))
+                throw URLError(.timedOut)
+            }
+            defer { group.cancelAll() }
+            guard let items = try await group.next() else { throw CancellationError() }
+            return items
+        }
+        let cache = FeedTranslationCache.shared
+        if #available(iOS 26.0, *), let items, !Task.isCancelled {
+            let keys = cache.warmXTranslations(items.compactMap(\.xSummaryTranslationInput))
+            await cache.waitForXTranslations(keys, upTo: .milliseconds(250))
+        }
+        let now = Date.now
+        guard !Task.isCancelled, requests[query.source]?.id == id,
+              day.start <= now, now < day.end else { return }
+        let cached = snapshot(for: query)
 
         if let items {
             save(TodayActivitySnapshot(query: query, dayStart: day.start, updatedAt: now, items: items))
             if #available(iOS 26.0, *) {
-                let cache = FeedTranslationCache.shared
-                cache.warmXTranslations(items.compactMap(\.xSummaryTranslationInput))
                 let titles = items.filter { $0.post.isRSS && !$0.post.isXueqiu && $0.chineseSummary == nil }
                     .map(\.originalSummary)
                 await cache.pretranslate(titles)
@@ -226,7 +274,9 @@ final class TodayActivityStore {
 
     private func save(_ snapshot: TodayActivitySnapshot) {
         snapshots[snapshot.query.source] = snapshot
-        if snapshots.count > 24, let oldest = snapshots.min(by: { $0.value.updatedAt < $1.value.updatedAt }) {
+        let visibleSource = observation?.query.source
+        if snapshots.count > 24,
+           let oldest = snapshots.filter({ $0.key != visibleSource }).min(by: { $0.value.updatedAt < $1.value.updatedAt }) {
             snapshots.removeValue(forKey: oldest.key)
         }
     }
