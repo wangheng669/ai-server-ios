@@ -442,6 +442,7 @@ struct TodayWorldView: View {
     @State private var showsTools = false
     @State private var cardSelection: (date: String, index: Int)?
     @State private var groupJump: TodayBriefGroupJump?
+    private static let reportStartID = "today-report-start"
 
     init(store: TodayWorldStore, marketStore: MarketStore, feedModel: NewsFeedViewModel?) {
         _store = StateObject(wrappedValue: store)
@@ -486,6 +487,14 @@ struct TodayWorldView: View {
     }
 
     private func pageContent(viewport: CGSize) -> some View {
+        ScrollViewReader { proxy in
+            reportScrollView(viewport: viewport) {
+                proxy.scrollTo(Self.reportStartID, anchor: .top)
+            }
+        }
+    }
+
+    private func reportScrollView(viewport: CGSize, scrollToTop: @escaping () -> Void) -> some View {
         let readingHeight = max(0, viewport.height - bottomChromeHeight - 8)
         let topInset = min(18, max(0, (readingHeight - 420) / 8))
         return ScrollView {
@@ -534,13 +543,17 @@ struct TodayWorldView: View {
                 }
             }
             .padding(.top, topInset)
+            .id(Self.reportStartID)
         }
         .scrollIndicators(.hidden)
         .scrollBounceBehavior(.basedOnSize)
         .safeAreaInset(edge: .bottom, spacing: 4) {
             if let brief = store.brief, brief.sectionShortcuts.count > 1 {
                 TodayBriefGroupBar(brief: brief, selectedIndex: selectedCardIndex(for: brief.date).wrappedValue) { title in
+                    showsTools = false
+                    showsStatus = false
                     groupJump = TodayBriefGroupJump(title: title)
+                    scrollToTop()
                 }
             }
         }

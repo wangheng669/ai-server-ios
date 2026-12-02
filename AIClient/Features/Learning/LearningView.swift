@@ -1070,7 +1070,7 @@ private struct KnowledgeDirectoryRow<Artwork: View>: View {
 private struct KnowledgeSectionPanel<Content: View>: View {
     let section: KnowledgeSection
     @ViewBuilder let content: () -> Content
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissAppModal) private var dismissModal
 
     var body: some View {
         ScrollView {
@@ -1087,7 +1087,7 @@ private struct KnowledgeSectionPanel<Content: View>: View {
         }
         .scrollIndicators(.hidden)
         .background(KnowledgePagePalette.canvas.ignoresSafeArea())
-        .floatingSheetClose("关闭\(section.title)", action: dismiss.callAsFunction)
+        .floatingSheetClose("关闭\(section.title)") { dismissModal?() }
         .knowledgeWebLinks()
         .readingSheetPresentation()
     }
@@ -1408,7 +1408,8 @@ private enum VideoLessonDetailState {
 }
 
 private struct LearningVideoLessonDetailView: View {
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissAppModal) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var lesson: LearningVideoLesson
     @State private var detailState: VideoLessonDetailState = .loading
     @State private var detailRetry = 0
@@ -1465,13 +1466,11 @@ private struct LearningVideoLessonDetailView: View {
             }
             .frame(maxWidth: 650)
         }
-        .overlay(alignment: .bottomTrailing) {
-            DetailSheetCloseButton(action: dismiss.callAsFunction, accessibilityLabel: "关闭视频详情")
-                .padding(16)
-        }
+        .floatingSheetClose("关闭视频详情", action: close)
+        .accessibilityAction(.escape, close)
         .background(InteractivePopGestureEnabler())
         .toolbar(.hidden, for: .navigationBar)
-        .appFullScreenCover(isPresented: $showsFullscreenPlayer) {
+        .appFullScreenCover(isPresented: $showsFullscreenPlayer, onDismiss: restorePortrait) {
             ZStack {
                 Color.black.ignoresSafeArea()
                 if let player {
@@ -1483,8 +1482,7 @@ private struct LearningVideoLessonDetailView: View {
                         duration: $playbackDuration,
                         isFullscreen: true,
                         title: lesson.title,
-                        chapters: lesson.chapters,
-                        onFullscreen: dismissFullscreenPlayer
+                        chapters: lesson.chapters
                     )
                 } else {
                     VStack(spacing: 15) {
@@ -1499,17 +1497,13 @@ private struct LearningVideoLessonDetailView: View {
                     .foregroundStyle(.white)
                     .tint(.white)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .overlay(alignment: .bottomTrailing) {
-                        DetailSheetCloseButton(action: dismissFullscreenPlayer, accessibilityLabel: "关闭全屏视频")
-                            .padding(16)
-                    }
                 }
             }
+            .videoFullscreenClose()
             .preferredColorScheme(.dark)
             .persistentSystemOverlays(.hidden)
-            .onDisappear {
-                AppOrientationController.shared.setVideoFullscreen(false)
-            }
+            .appPresentationBackground(.black)
+            .onAppear { AppOrientationController.shared.setVideoFullscreen(true) }
         }
         .task(id: detailRetry) {
             detailState = .loading
@@ -1522,7 +1516,10 @@ private struct LearningVideoLessonDetailView: View {
                 if !Task.isCancelled { detailState = .failed }
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime)) { notification in
+        .onReceive(
+            NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime)
+                .receive(on: DispatchQueue.main)
+        ) { notification in
             guard let failedItem = notification.object as? AVPlayerItem,
                   failedItem === player?.currentItem else { return }
             stopObservingPlayback()
@@ -1530,6 +1527,11 @@ private struct LearningVideoLessonDetailView: View {
             player = nil
             isPlaying = false
             playbackState = .failed
+        }
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .background else { return }
+            player?.pause()
+            isPlaying = false
         }
         .onDisappear {
             playbackTask?.cancel()
@@ -1547,16 +1549,15 @@ private struct LearningVideoLessonDetailView: View {
         ZStack {
             Color.black
 
-            if let player {
+            if let player, !showsFullscreenPlayer {
                 LearningInlineVideoPlayer(
                     player: player,
                     posterImage: posterImage,
                     isPlaying: $isPlaying,
                     currentTime: $currentPlaybackTime,
-                    duration: $playbackDuration
-                ) {
-                    presentFullscreenPlayer()
-                }
+                    duration: $playbackDuration,
+                    onFullscreen: { showsFullscreenPlayer = true }
+                )
             } else {
                 Group {
                     if let posterImage {
@@ -1644,22 +1645,13 @@ private struct LearningVideoLessonDetailView: View {
         .accessibilityLabel(accessibilityLabel)
     }
 
-    private func presentFullscreenPlayer() {
-        AppOrientationController.shared.setVideoFullscreen(true)
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            showsFullscreenPlayer = true
-        }
+    private func restorePortrait() {
+        AppOrientationController.shared.setVideoFullscreen(false)
     }
 
-    private func dismissFullscreenPlayer() {
-        AppOrientationController.shared.setVideoFullscreen(false)
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            showsFullscreenPlayer = false
-        }
+    private func close() {
+        player?.pause()
+        dismiss?()
     }
 
     private func startPlayback(at seconds: Int = 0) {
@@ -1731,7 +1723,8 @@ private struct LearningVideoLessonDetailView: View {
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
             queue: .main
-        ) { time in
+        ) { [weak player] time in
+            guard let player else { return }
             currentPlaybackTime = max(0, time.seconds.isFinite ? time.seconds : 0)
             let seconds = player.currentItem?.duration.seconds ?? 0
             if seconds.isFinite, seconds > 0 {
@@ -1911,7 +1904,7 @@ private struct LearningInlineVideoPlayer: View {
     var isFullscreen = false
     var title: String? = nil
     var chapters: [LearningVideoChapter] = []
-    let onFullscreen: () -> Void
+    var onFullscreen: (() -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @State private var showsControls = true
@@ -1989,16 +1982,29 @@ private struct LearningInlineVideoPlayer: View {
             }
         }
         .overlay(alignment: .topTrailing) {
-            fullscreenButton
-                .padding(isFullscreen ? 14 : 8)
+            if let onFullscreen {
+                fullscreenButton(action: onFullscreen)
+                    .padding(8)
+            }
         }
         .onAppear {
             if isPlaying { scheduleControlsDismissal() }
         }
+        .onChange(of: isPlaying) { _, playing in
+            if playing {
+                scheduleControlsDismissal()
+            } else {
+                controlsTask?.cancel()
+                showsControls = true
+            }
+        }
         .onDisappear {
             controlsTask?.cancel()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { note in
+        .onReceive(
+            NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)
+                .receive(on: DispatchQueue.main)
+        ) { note in
             guard let item = note.object as? AVPlayerItem,
                   item === player.currentItem else { return }
             isPlaying = false
@@ -2010,12 +2016,12 @@ private struct LearningInlineVideoPlayer: View {
         .accessibilityValue("\(Int(currentTime))")
     }
 
-    private var fullscreenButton: some View {
+    private func fullscreenButton(action: @escaping () -> Void) -> some View {
         Button {
             controlsTask?.cancel()
-            onFullscreen()
+            action()
         } label: {
-            Image(systemName: isFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+            Image(systemName: "arrow.up.left.and.arrow.down.right")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.white)
                 .frame(width: 44, height: 44)
@@ -2023,7 +2029,7 @@ private struct LearningInlineVideoPlayer: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(isFullscreen ? "退出全屏" : "全屏播放")
+        .accessibilityLabel("全屏播放")
     }
 
     private var fullscreenControls: some View {
@@ -2043,7 +2049,7 @@ private struct LearningInlineVideoPlayer: View {
                         Menu {
                             ForEach(chapters) { chapter in
                                 Button("\(chapter.timestampText)  \(chapter.title)") {
-                                    seek(to: min(Double(chapter.startSeconds), max(duration, 0)))
+                                    seek(to: Double(chapter.startSeconds))
                                     if isPlaying { scheduleControlsDismissal() }
                                 }
                             }
@@ -2085,7 +2091,10 @@ private struct LearningInlineVideoPlayer: View {
             Slider(
                 value: Binding(
                     get: { min(max(isSeeking ? seekPreview : currentTime, 0), max(duration, 1)) },
-                    set: { seekPreview = $0 }
+                    set: { seconds in
+                        if isSeeking { seekPreview = seconds }
+                        else { seek(to: seconds) }
+                    }
                 ),
                 in: 0...max(duration, 1),
                 onEditingChanged: { editing in
@@ -2100,6 +2109,7 @@ private struct LearningInlineVideoPlayer: View {
                 }
             )
             .tint(KnowledgePagePalette.heroTint)
+            .disabled(duration <= 0)
             .accessibilityLabel("播放进度")
             .accessibilityValue("\(timeText(currentTime))，总时长 \(timeText(duration))")
             .accessibilityAdjustableAction { direction in
@@ -2117,8 +2127,7 @@ private struct LearningInlineVideoPlayer: View {
 
     private func seekButton(seconds: Double, symbol: String) -> some View {
         Button {
-            let target = min(max(currentTime + seconds, 0), max(duration, 0))
-            seek(to: target)
+            seek(to: currentTime + seconds)
             if isPlaying { scheduleControlsDismissal() }
         } label: {
             Image(systemName: symbol)
@@ -2146,7 +2155,7 @@ private struct LearningInlineVideoPlayer: View {
     }
 
     private func seek(to seconds: Double) {
-        let target = max(seconds, 0)
+        let target = max(duration > 0 ? min(seconds, duration) : seconds, 0)
         player.seek(
             to: CMTime(seconds: target, preferredTimescale: 600),
             toleranceBefore: .zero,

@@ -70,10 +70,20 @@ struct MarketAgendaView: View {
     @State private var snapshot: AgendaSnapshot?
     @State private var failed = false
     @State private var requestID = UUID()
+    @State private var monthRequestID = UUID()
+    @State private var monthState: (request: MonthRequest, result: MonthResult)?
     @State private var expanded: Set<String> = []
 
     private enum RangeChoice: String, CaseIterable {
         case day = "当天", week = "未来 7 天", upcoming = "未来 30 天"
+    }
+    private struct MonthRequest: Equatable {
+        let month: Date
+        let id: UUID
+    }
+    private enum MonthResult {
+        case loaded([AgendaEvent])
+        case failed
     }
     private static let calendar: Calendar = {
         var value = Calendar(identifier: .gregorian)
@@ -96,7 +106,10 @@ struct MarketAgendaView: View {
         return Self.calendar.date(byAdding: .day, value: days, to: displayedStart) ?? displayedStart
     }
     private var query: (from: Date, to: Date) {
-        if range == .day { return (month, monthEnd) }
+        if range == .day {
+            let selectedMonth = Self.startOfMonth(displayedStart)
+            return (selectedMonth, Self.calendarEnd(of: selectedMonth))
+        }
         let thisMonth = Self.startOfMonth(today)
         return (thisMonth, max(displayedEnd, Self.calendarEnd(of: thisMonth)))
     }
@@ -114,7 +127,10 @@ struct MarketAgendaView: View {
                 && event.overlaps(first, last)
         }.sorted { ($0.date, $0.time ?? "99:99", $0.title) < ($1.date, $1.time ?? "99:99", $1.title) }
     }
-    private var monthEvents: [AgendaEvent] { loadedQuery == queryKey ? snapshot?.events ?? [] : [] }
+    private var monthRequest: MonthRequest { MonthRequest(month: month, id: monthRequestID) }
+    private var monthResult: MonthResult? {
+        monthState.flatMap { $0.request == monthRequest ? $0.result : nil }
+    }
     private func grouped(_ events: [AgendaEvent]) -> [(date: String, events: [AgendaEvent])] {
         let start = key(displayedStart)
         let groups = Dictionary(grouping: events) { max(start, $0.date) }
@@ -186,52 +202,80 @@ struct MarketAgendaView: View {
             .padding(.top, 12)
             .padding(.bottom, 24)
         }
+        .safeAreaInset(edge: .top, spacing: 0) { navigationBar }
         .background(Color.white)
         .foregroundStyle(AgendaPalette.ink)
         .tint(AgendaPalette.green)
         .environment(\.colorScheme, .light)
         .accessibilityIdentifier("market-agenda")
         .appSheet(isPresented: $showsMonth) {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(spacing: 0) {
                 HStack {
                     Text("选择日期").font(.title2.bold()).accessibilityAddTraits(.isHeader)
                     Spacer()
-                    Button("完成") { showsMonth = false }.frame(minHeight: 44)
+                    Button("完成") { showsMonth = false }.frame(minWidth: 44, minHeight: 44)
                 }
-                monthGrid
+                .padding(.horizontal, 20)
+                .padding(.top, 12)
+                ScrollView {
+                    VStack(spacing: 10) {
+                        monthGrid
+                        switch monthResult {
+                        case nil:
+                            ProgressView("正在载入月历")
+                        case .failed:
+                            Button("月历日程载入失败，重试") { monthRequestID = UUID() }
+                                .frame(minHeight: 44)
+                        case .loaded:
+                            EmptyView()
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 20)
+                }
             }
-            .padding(20)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background(Color.white)
             .foregroundStyle(AgendaPalette.ink)
             .tint(AgendaPalette.green)
             .environment(\.colorScheme, .light)
+            .task(id: monthRequest) { await loadMonth() }
         }
         .task(id: queryKey) { await load() }
     }
 
+    private var navigationBar: some View {
+        HStack {
+            Button(action: onClose) {
+                Label("研究", systemImage: "chevron.left")
+                    .font(.subheadline)
+                    .foregroundStyle(AgendaPalette.muted)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("返回研究")
+            Spacer()
+            Button {
+                month = Self.startOfMonth(displayedStart)
+                showsMonth = true
+            } label: {
+                Image(systemName: "calendar")
+                    .foregroundStyle(AgendaPalette.ink)
+                    .frame(width: 44, height: 44)
+                    .background(.white, in: RoundedRectangle(cornerRadius: 12))
+                    .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(AgendaPalette.line) }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("打开月历")
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 12)
+        .background(.white)
+    }
+
     private var header: some View {
         VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Button(action: onClose) {
-                    Label("研究", systemImage: "chevron.left")
-                        .font(.subheadline)
-                        .foregroundStyle(AgendaPalette.muted)
-                        .frame(minHeight: 44)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("返回研究")
-                Spacer()
-                Button { showsMonth = true } label: {
-                    Image(systemName: "calendar")
-                        .foregroundStyle(AgendaPalette.ink)
-                        .frame(width: 44, height: 44)
-                        .background(.white, in: RoundedRectangle(cornerRadius: 12))
-                        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(AgendaPalette.line) }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("打开月历")
-            }
             Text("大事日历").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
             Text(rangeDescription).font(.footnote).foregroundStyle(AgendaPalette.muted)
         }
@@ -241,7 +285,6 @@ struct MarketAgendaView: View {
         HStack(spacing: 4) {
             ForEach(RangeChoice.allCases, id: \.self) { option in
                 Button {
-                    month = Self.startOfMonth(today)
                     selected = option == .day ? today : nil
                     range = option
                 } label: {
@@ -355,8 +398,6 @@ struct MarketAgendaView: View {
         .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(AgendaPalette.amberLine) }
     }
 
-    private var monthEnd: Date { Self.calendarEnd(of: month) }
-
     private static func calendarEnd(of month: Date) -> Date {
         let next = calendar.date(byAdding: .month, value: 1, to: month) ?? month
         return calendar.date(byAdding: .day, value: -1, to: next) ?? month
@@ -364,13 +405,17 @@ struct MarketAgendaView: View {
     private func moveMonth(_ offset: Int) {
         guard let next = Self.calendar.date(byAdding: .month, value: offset, to: month) else { return }
         month = next
-        selected = next
-        range = .day
     }
     private var monthGrid: some View {
         let c = Self.calendar
         let blanks = (c.component(.weekday, from: month) + 5) % 7
         let days = c.range(of: .day, in: .month, for: month)?.count ?? 0
+        let monthEvents: [AgendaEvent]
+        if case let .loaded(events) = monthResult {
+            monthEvents = events
+        } else {
+            monthEvents = []
+        }
         return VStack(spacing: 8) {
             HStack {
                 Button { moveMonth(-1) } label: { Image(systemName: "chevron.left").frame(width: 44, height: 44) }
@@ -470,20 +515,41 @@ struct MarketAgendaView: View {
     @MainActor private func load() async {
         let target = query
         let loadID = queryKey
-        let url = ServerConfiguration.currentURL.appending(path: "api/ios/v1/market/agenda")
-        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
-        components.queryItems = [URLQueryItem(name: "from", value: key(target.from)), URLQueryItem(name: "to", value: key(target.to))]
-        guard let endpoint = components.url else { return }
         failed = false
         do {
-            let (data, response) = try await URLSession.shared.data(for: URLRequest(url: endpoint, timeoutInterval: 10))
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-            let value = try JSONDecoder().decode(AgendaResponse.self, from: data).data
+            let value = try await fetchAgenda(from: target.from, through: target.to)
             guard !Task.isCancelled, loadID == queryKey else { return }
             snapshot = value
             loadedQuery = loadID
         } catch {
             if !Task.isCancelled, loadID == queryKey { failed = true }
         }
+    }
+
+    @MainActor private func loadMonth() async {
+        let request = monthRequest
+        let end = Self.calendarEnd(of: request.month)
+        let target = query
+        if loadedQuery == queryKey, let snapshot, request.month >= target.from, end <= target.to {
+            monthState = (request, .loaded(snapshot.events))
+            return
+        }
+        do {
+            let value = try await fetchAgenda(from: request.month, through: end)
+            guard !Task.isCancelled, request == monthRequest else { return }
+            monthState = (request, .loaded(value.events))
+        } catch {
+            if !Task.isCancelled, request == monthRequest { monthState = (request, .failed) }
+        }
+    }
+
+    private func fetchAgenda(from start: Date, through end: Date) async throws -> AgendaSnapshot {
+        let url = ServerConfiguration.currentURL.appending(path: "api/ios/v1/market/agenda")
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { throw URLError(.badURL) }
+        components.queryItems = [URLQueryItem(name: "from", value: key(start)), URLQueryItem(name: "to", value: key(end))]
+        guard let endpoint = components.url else { throw URLError(.badURL) }
+        let (data, response) = try await URLSession.shared.data(for: URLRequest(url: endpoint, timeoutInterval: 10))
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        return try JSONDecoder().decode(AgendaResponse.self, from: data).data
     }
 }

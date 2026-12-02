@@ -231,7 +231,7 @@ private struct PersonDetailPage: View {
         }
         .appSheet(item: $selectedPost) { post in
             NavigationStack {
-                PostDetailView(post: post)
+                PostDetailView(post: post, onClose: { selectedPost = nil })
             }
             .knowledgeWebLinks()
             .readingSheetPresentation()
@@ -690,7 +690,7 @@ private struct CompactPersonPhotoGallery: View {
 
 private struct PersonPhotoViewer: View {
     let photos: [PersonPhoto]
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissAppModal) private var dismissModal
     @State private var selectedPhotoID: PersonPhoto.ID
 
     init(photos: [PersonPhoto], initialPhotoID: PersonPhoto.ID) {
@@ -718,7 +718,7 @@ private struct PersonPhotoViewer: View {
                     .accessibilityLabel("第 \(selectedIndex + 1) 张，共 \(photos.count) 张")
                 photoArrow("下一张", symbol: "chevron.right", offset: 1)
                 Spacer(minLength: 0)
-                DetailSheetCloseButton(action: dismiss.callAsFunction, accessibilityLabel: "关闭人物影像")
+                DetailSheetCloseButton(action: { dismissModal?() }, accessibilityLabel: "关闭人物影像")
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 5)
@@ -957,11 +957,11 @@ private struct PersonArticleDetailView: View {
 
     let articles: [PersonArticle]
     @Environment(\.openURL) private var openURL
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissAppModal) private var dismissModal
     @State private var currentIndex: Int
     @State private var retry = 0
     @State private var loadState: ArticleLoadState?
-    @State private var horizontalOffset: CGFloat = 0
+    @GestureState private var horizontalOffset: CGFloat = 0
 
     init(articles: [PersonArticle], initialArticleID: PersonArticle.ID) {
         self.articles = articles
@@ -975,18 +975,20 @@ private struct PersonArticleDetailView: View {
             let summary = articles[currentIndex]
             let request = ArticleRequest(id: summary.id, retry: retry)
             VStack(spacing: 0) {
-                switch loadState {
-                case let .loaded(loadedRequest, article) where loadedRequest == request:
-                    articleBody(article)
-                        .id(article.id)
-                case let .failed(failedRequest, message) where failedRequest == request:
-                    failureView(message)
-                default:
-                    loadingView
+                Group {
+                    switch loadState {
+                    case let .loaded(loadedRequest, article) where loadedRequest == request:
+                        articleBody(article)
+                            .id(article.id)
+                    case let .failed(failedRequest, message) where failedRequest == request:
+                        failureView(message)
+                    default:
+                        loadingView
+                    }
                 }
+                .offset(x: horizontalOffset)
                 articlePager(url: summary.canonicalURL)
             }
-            .offset(x: horizontalOffset)
             .background(KnowledgePagePalette.canvas)
             .toolbar(.hidden, for: .navigationBar)
             .toolbar(.hidden, for: .tabBar)
@@ -1099,7 +1101,7 @@ private struct PersonArticleDetailView: View {
                 }
                 .accessibilityLabel("文章操作")
             }
-            DetailSheetCloseButton(action: dismiss.callAsFunction, accessibilityLabel: "关闭文章详情")
+            DetailSheetCloseButton(action: { dismissModal?() }, accessibilityLabel: "关闭文章详情")
         }
         .font(.subheadline.weight(.medium))
         .buttonStyle(.plain)
@@ -1117,34 +1119,22 @@ private struct PersonArticleDetailView: View {
 
     private var pageGesture: some Gesture {
         DragGesture(minimumDistance: 24)
-            .onChanged { value in
-                guard abs(value.translation.width) > abs(value.translation.height) * 1.35 else {
-                    return
-                }
-                let translation = value.translation.width
-                if (translation > 0 && canAdvance) || (translation < 0 && canGoBack) {
-                    horizontalOffset = translation * 0.22
-                }
+            .updating($horizontalOffset) { value, offset, _ in
+                offset = articleStep(for: value.translation) == nil ? 0 : value.translation.width * 0.22
             }
             .onEnded { value in
-                let horizontal = value.translation.width
-                let isHorizontal = abs(horizontal) > abs(value.translation.height) * 1.35
-                let targetIndex: Int?
-                if isHorizontal, horizontal > 72, canAdvance {
-                    targetIndex = currentIndex + 1
-                } else if isHorizontal, horizontal < -72, canGoBack {
-                    targetIndex = currentIndex - 1
-                } else {
-                    targetIndex = nil
-                }
-
+                guard abs(value.translation.width) > 72, let step = articleStep(for: value.translation) else { return }
                 withAnimation(.snappy(duration: 0.28)) {
-                    horizontalOffset = 0
-                    if let targetIndex {
-                        currentIndex = targetIndex
-                    }
+                    changeArticle(by: step)
                 }
             }
+    }
+
+    private func articleStep(for translation: CGSize) -> Int? {
+        guard abs(translation.width) > abs(translation.height) * 1.35 else { return nil }
+        if translation.width < 0, canAdvance { return 1 }
+        if translation.width > 0, canGoBack { return -1 }
+        return nil
     }
 
     private var canAdvance: Bool { currentIndex < articles.count - 1 }

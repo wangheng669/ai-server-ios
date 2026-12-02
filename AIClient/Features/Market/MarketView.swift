@@ -15,7 +15,7 @@ private enum MarketStyle {
     static let cornerRadius: CGFloat = 18
 }
 
-struct MarketDetailRoute: Identifiable, Equatable {
+struct MarketDetailRoute: Identifiable, Hashable {
     let symbol: String
     var companyName: String? = nil
     var id: String { symbol }
@@ -24,14 +24,31 @@ struct MarketDetailRoute: Identifiable, Equatable {
 extension View {
     func marketInstrumentDetailSheet(item: Binding<MarketDetailRoute?>, store: MarketStore) -> some View {
         appSheet(item: item) { route in
-            MarketInstrumentDetailView(route: route, store: store) { symbol in
-                item.wrappedValue = MarketDetailRoute(symbol: symbol)
-            }
-            .id(route.symbol)
-            .appPresentationDetents([.large])
-            .appPresentationCornerRadius(28)
-            .appPresentationBackground(MarketStyle.surface)
-            .appPresentationScrollsWithoutExpanding()
+            MarketDetailNavigation(route: route, store: store, onClose: { item.wrappedValue = nil })
+                .id(route.symbol)
+                .appPresentationDetents([.large])
+                .appPresentationCornerRadius(28)
+                .appPresentationBackground(MarketStyle.surface)
+                .appPresentationScrollsWithoutExpanding()
+        }
+    }
+}
+
+private struct MarketDetailNavigation: View {
+    let route: MarketDetailRoute
+    let store: MarketStore
+    let onClose: () -> Void
+    @State private var path: [MarketDetailRoute] = []
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            MarketInstrumentDetailView(route: route, store: store, onClose: onClose)
+                .navigationDestination(for: MarketDetailRoute.self) { constituent in
+                    MarketInstrumentDetailView(
+                        route: constituent, store: store,
+                        closeLabel: "返回上一级行情", onClose: { _ = path.popLast() }
+                    )
+                }
         }
     }
 }
@@ -718,8 +735,8 @@ private enum StockDetailStyle {
 private struct MarketInstrumentDetailView: View {
     let route: MarketDetailRoute
     let store: MarketStore
-    let onSelectSymbol: (String) -> Void
-    @Environment(\.dismiss) private var dismiss
+    let closeLabel: String
+    let onClose: () -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .largeTitle) private var stockPriceSize: CGFloat = 48
     @State private var selectedPeriod: MarketChartPeriod
@@ -728,10 +745,14 @@ private struct MarketInstrumentDetailView: View {
     @State private var openingStockApp: MarketStockApp?
     @State private var stockAppError: String?
 
-    init(route: MarketDetailRoute, store: MarketStore, onSelectSymbol: @escaping (String) -> Void) {
+    init(
+        route: MarketDetailRoute, store: MarketStore,
+        closeLabel: String = "关闭行情详情", onClose: @escaping () -> Void
+    ) {
         self.route = route
         self.store = store
-        self.onSelectSymbol = onSelectSymbol
+        self.closeLabel = closeLabel
+        self.onClose = onClose
         let showsDaily = route.symbol == "^VIX" || (route.companyName != nil && store.quote(symbol: route.symbol) == nil)
         _selectedPeriod = State(initialValue: showsDaily ? .daily : .intraday)
     }
@@ -857,17 +878,17 @@ private struct MarketInstrumentDetailView: View {
         .overlay(alignment: .bottomTrailing) {
             if !stock, links != nil {
                 DetailSheetControls(
-                    closeLabel: "关闭行情详情",
+                    closeLabel: closeLabel,
                     closeIdentifier: "market-detail-close",
-                    onClose: dismiss.callAsFunction
+                    onClose: onClose
                 ) {
                     ForEach(MarketStockApp.allCases) { app in stockShortcut(app) }
                 }
                 .padding(12)
             }
         }
-        .floatingSheetClose("关闭行情详情", identifier: "market-detail-close", isVisible: !stock && links == nil, action: dismiss.callAsFunction)
-        .accessibilityAction(.escape) { dismiss() }
+        .floatingSheetClose(closeLabel, identifier: "market-detail-close", isVisible: !stock && links == nil, action: onClose)
+        .accessibilityAction(.escape) { onClose() }
         .alert("无法打开 App", isPresented: Binding(
             get: { stockAppError != nil },
             set: { if !$0 { stockAppError = nil } }
@@ -1108,7 +1129,7 @@ private struct MarketInstrumentDetailView: View {
                 .foregroundStyle(ResearchDesign.accent)
             }
             Spacer(minLength: 0)
-            DetailSheetCloseButton(action: dismiss.callAsFunction, accessibilityLabel: "关闭行情详情")
+            DetailSheetCloseButton(action: onClose, accessibilityLabel: closeLabel)
                 .accessibilityIdentifier("market-detail-close")
         }
         .frame(maxWidth: StockDetailStyle.contentWidth)
@@ -1575,9 +1596,7 @@ private struct MarketInstrumentDetailView: View {
                 let items = store.indexConstituents[historicalSymbol]?.items ?? []
                 ForEach(items) { item in
                     if item.detailAvailable {
-                        Button {
-                            onSelectSymbol(item.quote.symbol)
-                        } label: {
+                        NavigationLink(value: MarketDetailRoute(symbol: item.quote.symbol)) {
                             MarketConstituentRow(item: item, store: store)
                         }
                         .buttonStyle(.plain)
@@ -1675,7 +1694,7 @@ private enum CompanyPETimeRange: String, CaseIterable, Identifiable {
 }
 
 struct CompanyValuationHistorySheet: View {
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissAppModal) private var dismissModal
     let route: CompanyValuationHistoryRoute
     private let preloadedHistory: MarketCompanyValuationHistory?
     @State private var selectedKind: CompanyPEKind
@@ -1735,7 +1754,7 @@ struct CompanyValuationHistorySheet: View {
             .background(Color(uiColor: .systemGroupedBackground))
         }
         .overlay(alignment: .bottomTrailing) {
-            DetailSheetControls(closeLabel: "关闭历史估值", onClose: dismiss.callAsFunction)
+            DetailSheetControls(closeLabel: "关闭历史估值", onClose: { dismissModal?() })
                 .padding(12)
         }
         .task(id: route.symbol) { await load() }

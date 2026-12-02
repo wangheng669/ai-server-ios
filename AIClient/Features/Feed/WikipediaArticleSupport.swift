@@ -284,7 +284,7 @@ struct WikipediaChapter: Equatable, Identifiable {
 
 struct WikipediaReaderView: View {
     let entity: WikipediaEntity
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissAppModal) private var dismissModal
     @Environment(\.openURL) private var openURL
     @StateObject private var browser = WikipediaBrowserModel()
     @State private var presentedLink: WikipediaEntity?
@@ -320,6 +320,7 @@ struct WikipediaReaderView: View {
             readerToolbar
         }
         .background(KnowledgePagePalette.surface)
+        .accessibilityAction(.escape) { dismissModal?() }
         .knowledgeWebLinks()
         .task(id: entity.url) { await loadArticle() }
         .appSheet(isPresented: $showsChapters) {
@@ -405,7 +406,7 @@ struct WikipediaReaderView: View {
                     .foregroundStyle(KnowledgePagePalette.archive)
             }
             .accessibilityLabel("更多阅读操作")
-            DetailSheetCloseButton(action: dismiss.callAsFunction, accessibilityLabel: "关闭维基百科")
+            DetailSheetCloseButton(action: { dismissModal?() }, accessibilityLabel: "关闭维基百科")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 5)

@@ -1020,7 +1020,7 @@ private struct InteractiveMacroChart: View {
 }
 
 private struct ChinaMacroMetricSheet: View {
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissAppModal) private var dismissModal
     let metric: ChinaMacroMetric
     let years: [ChinaMacroYear]
     let initialYear: Int?
@@ -1079,7 +1079,7 @@ private struct ChinaMacroMetricSheet: View {
             .accessibilityIdentifier("macro-metric-scroll")
         }
         .overlay(alignment: .bottomTrailing) {
-            DetailSheetControls(closeLabel: "关闭宏观指标详情", onClose: dismiss.callAsFunction)
+            DetailSheetControls(closeLabel: "关闭宏观指标详情", onClose: { dismissModal?() })
                 .padding(12)
         }
         .background(Color(uiColor: .systemBackground))

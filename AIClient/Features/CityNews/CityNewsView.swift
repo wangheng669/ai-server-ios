@@ -136,7 +136,7 @@ private enum CityMapNavigationDirection {
 }
 
 struct CityNewsView: View {
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissAppModal) private var dismissModal
     @State private var catalog: CityContentLoad<CityRegion> = .loading
     @State private var catalogRetry = 0
 
@@ -153,7 +153,8 @@ struct CityNewsView: View {
                 CityObservationView(root: root)
             }
         }
-        .floatingSheetClose("关闭城市观察", action: dismiss.callAsFunction)
+        .floatingSheetClose("关闭城市观察") { dismissModal?() }
+        .accessibilityAction(.escape) { dismissModal?() }
         .knowledgeWebLinks()
         .task(id: catalogRetry) {
             catalog = .loading
@@ -174,7 +175,7 @@ private struct CityObservationView: View {
     @State private var selectedID: String?
     @State private var selectedTab: CityDashboardTab = .map
     @State private var showsList = false
-    @State private var showsMap = false
+    @State private var fullScreenMap: MapDestination?
     @State private var mapNavigationDirection: CityMapNavigationDirection = .forward
     @State private var mapRetry = 0
     @State private var mapState: (scope: Int, result: CityContentLoad<[CityMapFeature]>)?
@@ -240,17 +241,25 @@ private struct CityObservationView: View {
                 scope: scope,
                 selection: selectedID,
                 onSelect: { region in
-                    select(region)
+                    navigate(to: region)
                     showsList = false
-                }
+                },
+                onClose: { showsList = false }
             )
             .readingSheetPresentation()
         }
-        .appFullScreenCover(isPresented: $showsMap) {
-            if let mapState, mapState.scope == scope.adcode, case let .loaded(features) = mapState.result {
-                CityFullScreenMap(scope: scope, features: features, selection: $selectedID)
-            }
+        .appFullScreenCover(item: $fullScreenMap) { map in
+            CityFullScreenMap(
+                scope: map.scope, features: map.features, selection: $selectedID,
+                onClose: { fullScreenMap = nil }
+            )
         }
+    }
+
+    private struct MapDestination: Identifiable {
+        let scope: CityRegion
+        let features: [CityMapFeature]
+        var id: Int { scope.adcode }
     }
 
     private struct MapRequest: Equatable {
@@ -440,7 +449,7 @@ private struct CityObservationView: View {
                     onSelect: select
                 )
                 if !features.isEmpty {
-                    Button { showsMap = true } label: {
+                    Button { fullScreenMap = MapDestination(scope: scope, features: features) } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(CityDesign.accent)
@@ -660,11 +669,11 @@ private struct CityPressStyle: ButtonStyle {
 }
 
 private struct CityRegionList: View {
-    @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     let scope: CityRegion
     let selection: String?
     let onSelect: (CityRegion) -> Void
+    let onClose: () -> Void
 
     var body: some View {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -711,7 +720,8 @@ private struct CityRegionList: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .background(KnowledgePagePalette.canvas.ignoresSafeArea())
-        .floatingSheetClose("关闭区域列表", action: dismiss.callAsFunction)
+        .floatingSheetClose("关闭区域列表", action: onClose)
+        .accessibilityAction(.escape) { onClose() }
     }
 
     private func regionRow(_ region: CityRegion) -> some View {
@@ -747,10 +757,10 @@ private struct CityRegionList: View {
 }
 
 private struct CityFullScreenMap: View {
-    @Environment(\.dismiss) private var dismiss
     let scope: CityRegion
     let features: [CityMapFeature]
     @Binding var selection: String?
+    let onClose: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -778,7 +788,7 @@ private struct CityFullScreenMap: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                DetailSheetCloseButton(action: dismiss.callAsFunction, accessibilityLabel: "关闭全屏地图")
+                DetailSheetCloseButton(action: onClose, accessibilityLabel: "关闭全屏地图")
             }
             .padding(10)
             .knowledgeCard(cornerRadius: 15)
@@ -786,6 +796,7 @@ private struct CityFullScreenMap: View {
             .padding(.bottom, 10)
         }
         .background(CityDesign.mapBackground.ignoresSafeArea())
+        .accessibilityAction(.escape) { onClose() }
     }
 }
 

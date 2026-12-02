@@ -4,7 +4,7 @@ import UIKit
 struct PeopleView: View {
     private let store: PeopleStore
     @State private var selectedPerson: SpecialPerson?
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissAppModal) private var dismissModal
     @Environment(\.rootTabIsActive) private var rootTabIsActive
 
     init(store: PeopleStore) {
@@ -53,7 +53,7 @@ struct PeopleView: View {
                 .frame(maxWidth: .infinity)
                 .background(KnowledgePagePalette.canvas)
             }
-            .floatingSheetClose("关闭人物", action: dismiss.callAsFunction)
+            .floatingSheetClose("关闭人物") { dismissModal?() }
             .navigationBarHidden(true)
         }
         .appSheet(isPresented: detailIsPresented) {
@@ -158,6 +158,7 @@ private struct PeopleSwimlaneExplorer: View {
     @State private var searchText = ""
     @State private var searchSource: PeopleSearchSource = .all
     @State private var searchRevision = 0
+    @State private var searchSession = UUID()
     @State private var showsSearch = false
     @State private var isRefreshing = false
 
@@ -314,6 +315,7 @@ private struct PeopleSwimlaneExplorer: View {
     }
 
     private func presentSearch() {
+        searchSession = UUID()
         showsSearch = true
     }
 
@@ -390,7 +392,7 @@ private struct PeopleSwimlaneExplorer: View {
         }
         .clipShape(.rect(cornerRadius: 16))
         .contentShape(Rectangle())
-        .modifier(PeopleFocusSwipeModifier(onEnded: handleFocusSwipe))
+        .modifier(PeopleFocusSwipeModifier(onSwipe: moveFocus))
     }
 
     private func personArrow(_ offset: Int, symbol: String, label: String) -> some View {
@@ -441,21 +443,6 @@ private struct PeopleSwimlaneExplorer: View {
         }
         .frame(maxWidth: .infinity)
         .knowledgeCard()
-    }
-
-    private func handleFocusSwipe(_ value: DragGesture.Value) {
-        let horizontal = value.translation.width
-        let vertical = value.translation.height
-        let predictedHorizontal = value.predictedEndTranslation.width
-        let horizontalIntent = abs(horizontal) > abs(vertical) * 0.75
-        let shouldSwitch = abs(horizontal) >= 18 || abs(predictedHorizontal) >= 42
-
-        if horizontalIntent, shouldSwitch {
-            moveFocus(by: predictedHorizontal < 0 ? 1 : -1)
-        } else if vertical <= -30, abs(vertical) > abs(horizontal) * 0.9 {
-            UIImpactFeedbackGenerator(style: .soft).impactOccurred()
-            onOpenPerson(focusedPerson)
-        }
     }
 
     private func relationshipLane(_ lane: PeopleRelationshipCluster) -> some View {
@@ -785,11 +772,7 @@ private struct PeopleSwimlaneExplorer: View {
             dismissSearch()
             return
         }
-        Task {
-            guard let person = await store.importXPerson(result) else { return }
-            focus(on: person)
-            dismissSearch()
-        }
+        importSearchResult { await store.importXPerson(result) }
     }
 
     private func selectWikipediaSearchResult(_ result: WikipediaPersonSearchResult) {
@@ -798,8 +781,14 @@ private struct PeopleSwimlaneExplorer: View {
             dismissSearch()
             return
         }
+        importSearchResult { await store.importWikipediaPerson(result) }
+    }
+
+    private func importSearchResult(_ operation: @escaping () async -> SpecialPerson?) {
+        let session = searchSession
+        let request = searchRequest
         Task {
-            guard let person = await store.importWikipediaPerson(result) else { return }
+            guard let person = await operation(), searchSession == session, searchRequest == request else { return }
             focus(on: person)
             dismissSearch()
         }
@@ -838,17 +827,29 @@ private struct PeopleSwimlaneExplorer: View {
 }
 
 private struct PeopleFocusSwipeModifier: ViewModifier {
-    let onEnded: (DragGesture.Value) -> Void
+    let onSwipe: (Int) -> Void
     @GestureState private var horizontalOffset: CGFloat = 0
 
     func body(content: Content) -> some View {
         content
             .offset(x: max(-18, min(18, horizontalOffset * 0.18)))
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 8, coordinateSpace: .local)
-                    .updating($horizontalOffset) { value, offset, _ in offset = value.translation.width }
-                    .onEnded(onEnded)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 12, coordinateSpace: .global)
+                    .updating($horizontalOffset) { value, offset, _ in
+                        offset = isHorizontal(value) ? value.translation.width : 0
+                    }
+                    .onEnded { value in
+                        guard isHorizontal(value) else { return }
+                        let distance = value.translation.width
+                        if abs(distance) >= 18 || abs(value.predictedEndTranslation.width) >= 42 {
+                            onSwipe(distance < 0 ? 1 : -1)
+                        }
+                    }
             )
+    }
+
+    private func isHorizontal(_ value: DragGesture.Value) -> Bool {
+        abs(value.translation.width) > abs(value.translation.height) * 1.2
     }
 }
 

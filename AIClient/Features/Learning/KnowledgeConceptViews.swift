@@ -189,7 +189,7 @@ struct KnowledgeConceptDeck: View {
 
 struct KnowledgeConceptDetailView: View {
     let concept: KnowledgeConceptCard
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissAppModal) private var dismissModal
     @State private var path: [String] = []
 
     var body: some View {
@@ -201,7 +201,7 @@ struct KnowledgeConceptDetailView: View {
                         .navigationTitle("概念卡片")
                 }
         }
-        .floatingSheetClose("关闭概念详情", action: dismiss.callAsFunction)
+        .floatingSheetClose("关闭概念详情") { dismissModal?() }
     }
 }
 

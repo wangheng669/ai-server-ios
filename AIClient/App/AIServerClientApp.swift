@@ -288,7 +288,8 @@ struct PushNotificationDetailsView: View {
             switch loadedContent {
             case .post(let post):
                 FeedPostSheetContent(
-                    post: post, model: feedModel, loadsStoredDetail: false, autoplaysYouTube: false
+                    post: post, model: feedModel, onClose: dismiss.callAsFunction,
+                    loadsStoredDetail: false, autoplaysYouTube: false
                 )
             case .retailOpinionVideo(let video):
                 InvestorMoodVideoDetailSheet(item: video)
@@ -799,7 +800,7 @@ private struct EditorialRootView: View {
             presentedExternalLink = InAppBrowserDestination(url: url)
             return .handled
         })
-        .inAppBrowserCover(item: $presentedExternalLink)
+        .inAppBrowserCover(item: $presentedExternalLink, abovePresentedContent: true)
         .sheet(item: $presentedNotificationDetails) { details in
             PushNotificationDetailsView(destination: details, feedModel: details.opensPost ? pageStores.loadedFeed : nil)
                 .id(details.id)

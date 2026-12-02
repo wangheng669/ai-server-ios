@@ -17,6 +17,7 @@ enum RSSDetailSummaryPolicy {
 
 struct PostDetailView: View {
     @ObservedObject private var verificationStore = XAuthorVerificationStore.shared
+    private let onClose: () -> Void
     private let prefersFullOriginal: Bool
     private let loadsStoredDetail: Bool
     private let requiresStoredDetail: Bool
@@ -88,7 +89,6 @@ struct PostDetailView: View {
     @State private var xueqiuQuoteLinkUnavailable = false
     @State private var xueqiuOpenFailed = false
     @State private var presentedArticleLink: InAppBrowserDestination?
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.knowledgeReading) private var knowledgeReading
 
     private struct XContextDestination: Identifiable {
@@ -100,6 +100,7 @@ struct PostDetailView: View {
 
     init(
         post: Post,
+        onClose: @escaping () -> Void,
         preloadedNewYorkTimesPost: Post? = nil,
         rssAvatarURL: URL? = nil,
         loadsStoredDetail: Bool = true,
@@ -109,6 +110,7 @@ struct PostDetailView: View {
         requiresStoredDetail: Bool = false,
         showsXTranslationsOnly: Bool = false
     ) {
+        self.onClose = onClose
         self.xImagePreviews = xImagePreviews
         self.prefersFullOriginal = prefersFullOriginal
         self.loadsStoredDetail = loadsStoredDetail
@@ -167,16 +169,18 @@ struct PostDetailView: View {
         .floatingSheetClose(
             post.isNewYorkTimes ? "关闭文章" : post.isBilibili ? "关闭视频详情" : "关闭动态详情",
             isVisible: !post.isYouTube && post.sourceName != "X",
-            action: dismiss.callAsFunction
+            action: onClose
         )
+        .accessibilityAction(.escape) { onClose() }
         .navigationDestination(item: $selectedXAuthor) { author in
-            XAuthorPostsView(author: author)
+            XAuthorPostsView(author: author) { selectedXAuthor = nil }
         }
         .appSheet(item: $selectedXContextPost) { destination in
             NavigationStack {
                 PostDetailView(
-                    post: destination.post, loadsStoredDetail: false, prefersFullOriginal: true,
-                    xImagePreviews: destination.photoPreviews
+                    post: destination.post, onClose: { selectedXContextPost = nil },
+                    loadsStoredDetail: false, prefersFullOriginal: true,
+                    xImagePreviews: destination.photoPreviews, showsXTranslationsOnly: showsXTranslationsOnly
                 )
             }
             .readingSheetPresentation()
@@ -1273,9 +1277,9 @@ struct PostDetailView: View {
                 avatarURL: post.avatarURL,
                 originalURL: post.linkURL
             ),
-            presentedAsSheet: true,
             startsAutomatically: autoplaysYouTube,
-            translatesRSSLocally: true
+            translatesRSSLocally: true,
+            onClose: onClose
         )
     }
 
@@ -2046,22 +2050,15 @@ struct PostDetailView: View {
 
                         if let reply = xResolvedReplyContext,
                            let replyText = reply.displayText {
+                            let destination = xReplyDestination(reply)
                             XReplyContextCard(
                                 reply: reply, text: replyText, isDetail: true,
                                 showsTranslationOnly: showsXTranslationsOnly
                             )
                                 .padding(.top, 14)
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    selectedXContextPost = Post.xContextPost(
-                                        tweetID: reply.id ?? post.meta?.inReplyToStatusID,
-                                        text: reply.text, textZH: reply.textZH,
-                                        authorName: reply.authorName, screenName: reply.screenName,
-                                        avatarURL: reply.avatarURL, media: []
-                                    ).map { XContextDestination(post: $0) }
-                                }
-                                .accessibilityAddTraits(.isButton)
-                                .accessibilityHint("打开被回复的原帖")
+                                .modifier(XContextInteraction(destination: destination, label: Text("打开被回复的原帖")) {
+                                    selectedXContextPost = $0
+                                })
                         } else if isLoadingXReplyContext {
                             HStack(spacing: 8) {
                                 ProgressView().controlSize(.small)
@@ -2078,22 +2075,17 @@ struct PostDetailView: View {
                         }
 
                         if let quote {
+                            let destination = xQuoteDestination(quote, displayedMedia: media.quotedMedia)
                             XFeedQuotedPostCard(
                                 quote: quote,
                                 media: media.quotedMedia,
                                 availableWidth: UIScreen.main.bounds.width - 20,
                                 enablesTextSelection: true,
                                 isDetail: true,
-                                showsTranslationOnly: showsXTranslationsOnly
+                                showsTranslationOnly: showsXTranslationsOnly,
+                                onOpen: destination.map { destination in { selectedXContextPost = destination } }
                             )
                                 .padding(.top, 16)
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    openXQuote(quote, displayedMedia: media.quotedMedia)
-                                }
-                                .accessibilityElement(children: .combine)
-                                .accessibilityAddTraits(.isButton)
-                                .accessibilityHint("打开引用的原帖")
                                 .accessibilityIdentifier("x-quoted-post")
                         }
 
@@ -2169,7 +2161,7 @@ struct PostDetailView: View {
         }
         .background(knowledgeReading ? KnowledgePagePalette.canvas : Color(uiColor: .systemBackground))
         .overlay(alignment: .bottomTrailing) {
-            DetailSheetControls(closeLabel: "关闭动态详情", onClose: dismiss.callAsFunction) {
+            DetailSheetControls(closeLabel: "关闭动态详情", onClose: onClose) {
                 if post.linkURL != nil {
                     Button(action: openXOriginal) {
                         Text(verbatim: "𝕏")
@@ -2239,7 +2231,27 @@ struct PostDetailView: View {
         }
     }
 
+    @ViewBuilder
     private var xAuthorHeader: some View {
+        if let handle = xDetailAuthorHandle {
+            Button {
+                selectedXAuthor = XAuthorDestination(
+                    name: xDetailAuthorName,
+                    screenName: handle, avatarURL: xDetailAuthorAvatarURL
+                )
+            } label: {
+                xAuthorIdentity
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("查看该作者的帖子")
+            .accessibilityIdentifier("x-detail-author-\(post.id)")
+        } else {
+            xAuthorIdentity
+        }
+    }
+
+    private var xAuthorIdentity: some View {
         HStack(spacing: 10) {
             AvatarView(url: xDetailAuthorAvatarURL, name: xDetailAuthorName, size: 44)
             VStack(alignment: .leading, spacing: 1) {
@@ -2254,20 +2266,8 @@ struct PostDetailView: View {
                 }
             }
             Spacer()
-
-        }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            guard let handle = xDetailAuthorHandle else { return }
-            selectedXAuthor = XAuthorDestination(
-                name: xDetailAuthorName,
-                screenName: handle, avatarURL: xDetailAuthorAvatarURL
-            )
         }
         .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityHint("查看该作者的帖子")
-        .accessibilityIdentifier("x-detail-author-\(post.id)")
     }
 
     private var xDetailAuthorName: String {
@@ -2448,22 +2448,50 @@ struct PostDetailView: View {
         }
     }
 
-    private func openXQuote(_ quote: XQuotedPost, displayedMedia: [XQuotedMedia]) {
-        guard let contextPost = Post.xContextPost(
+    private func xReplyDestination(_ reply: XReplyContext) -> XContextDestination? {
+        let id = reply.id ?? post.meta?.inReplyToStatusID
+        guard id != post.xTweetID else { return nil }
+        return Post.xContextPost(
+            tweetID: id, text: reply.text, textZH: reply.textZH,
+            authorName: reply.authorName, screenName: reply.screenName,
+            avatarURL: reply.avatarURL, media: []
+        ).map { XContextDestination(post: $0) }
+    }
+
+    private func xQuoteDestination(_ quote: XQuotedPost, displayedMedia: [XQuotedMedia]) -> XContextDestination? {
+        guard quote.id != post.xTweetID, let contextPost = Post.xContextPost(
             tweetID: quote.id, text: quote.text, textZH: quote.textZH,
             authorName: quote.author?.name, screenName: quote.author?.screenName,
             avatarURL: quote.author?.profileImageURL, media: quote.media ?? []
-        ) else { return }
+        ) else { return nil }
 
         let previews = displayedMedia.compactMap { media -> (String, URL)? in
             guard let originalURL = media.postImage.flatMap({ MediaURL.image($0.url) }),
                   let previewURL = media.feedDisplayURL else { return nil }
             return (MediaURL.xMediaIdentity(originalURL), previewURL)
         }
-        selectedXContextPost = XContextDestination(
+        return XContextDestination(
             post: contextPost,
             photoPreviews: Dictionary(previews, uniquingKeysWith: { first, _ in first })
         )
+    }
+
+    private struct XContextInteraction: ViewModifier {
+        let destination: XContextDestination?
+        let label: Text
+        let open: (XContextDestination) -> Void
+
+        @ViewBuilder
+        func body(content: Content) -> some View {
+            if let destination {
+                content
+                    .contentShape(Rectangle())
+                    .onTapGesture { open(destination) }
+                    .accessibilityAction(named: label) { open(destination) }
+            } else {
+                content
+            }
+        }
     }
 
     private var xDetailQuote: XQuotedPost? {
@@ -3599,12 +3627,21 @@ struct YouTubeEmbeddedPlayer: UIViewRepresentable {
 struct NativeVideoPlayer: UIViewControllerRepresentable {
     let source: VideoPlaybackSource
     var startsAt: Double = 0
+    var autoplays = true
     let onReady: () -> Void
     let onFailed: () -> Void
     var onTime: (Double) -> Void = { _ in }
+    var onPlaybackChange: (Bool) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onReady: onReady, onFailed: onFailed, onTime: onTime)
+        Coordinator(
+            startsAt: startsAt,
+            autoplays: autoplays,
+            onReady: onReady,
+            onFailed: onFailed,
+            onTime: onTime,
+            onPlaybackChange: onPlaybackChange
+        )
     }
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
@@ -3626,9 +3663,6 @@ struct NativeVideoPlayer: UIViewControllerRepresentable {
         #endif
         controller.player = player
         context.coordinator.observe(item: item, player: player)
-        if startsAt > 0 {
-            player.seek(to: CMTime(seconds: startsAt, preferredTimescale: 600))
-        }
         return controller
     }
 
@@ -3642,26 +3676,37 @@ struct NativeVideoPlayer: UIViewControllerRepresentable {
     }
 
     final class Coordinator: NSObject {
+        let startsAt: Double
+        let autoplays: Bool
         let onReady: () -> Void
         let onFailed: () -> Void
         let onTime: (Double) -> Void
+        let onPlaybackChange: (Bool) -> Void
         private var statusObservation: NSKeyValueObservation?
+        private var playbackObservation: NSKeyValueObservation?
         private var failureObserver: NSObjectProtocol?
         private var timeObserver: Any?
         private weak var observedPlayer: AVPlayer?
+        private var isStarting = false
         private var deliveredReady = false
         private var deliveredFailure = false
         private var isStopped = false
         private var startupTimeout: DispatchWorkItem?
 
         init(
+            startsAt: Double,
+            autoplays: Bool,
             onReady: @escaping () -> Void,
             onFailed: @escaping () -> Void,
-            onTime: @escaping (Double) -> Void
+            onTime: @escaping (Double) -> Void,
+            onPlaybackChange: @escaping (Bool) -> Void
         ) {
+            self.startsAt = startsAt
+            self.autoplays = autoplays
             self.onReady = onReady
             self.onFailed = onFailed
             self.onTime = onTime
+            self.onPlaybackChange = onPlaybackChange
         }
 
         func observe(item: AVPlayerItem, player: AVPlayer) {
@@ -3673,12 +3718,18 @@ struct NativeVideoPlayer: UIViewControllerRepresentable {
                 forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
                 queue: .main
             ) { [weak self] time in
-                guard time.seconds.isFinite else { return }
-                self?.onTime(time.seconds)
+                guard let self, self.deliveredReady, !self.isStopped, time.seconds.isFinite else { return }
+                self.onTime(time.seconds)
             }
             statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
                 DispatchQueue.main.async {
                     self?.handleStatus(item.status)
+                }
+            }
+            playbackObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
+                DispatchQueue.main.async {
+                    guard let self, self.deliveredReady, !self.isStopped, let player = self.observedPlayer else { return }
+                    self.onPlaybackChange(player.timeControlStatus != .paused)
                 }
             }
             failureObserver = NotificationCenter.default.addObserver(
@@ -3698,16 +3749,32 @@ struct NativeVideoPlayer: UIViewControllerRepresentable {
             guard !isStopped, !deliveredFailure else { return }
             switch status {
             case .readyToPlay:
-                guard !deliveredReady else { return }
-                deliveredReady = true
-                startupTimeout?.cancel()
-                onReady()
-                observedPlayer?.play()
+                guard !isStarting, let player = observedPlayer else { return }
+                isStarting = true
+                if startsAt > 0 {
+                    player.seek(
+                        to: CMTime(seconds: startsAt, preferredTimescale: 600),
+                        toleranceBefore: .zero,
+                        toleranceAfter: .zero
+                    ) { [weak self] _ in
+                        DispatchQueue.main.async { self?.finishStartup() }
+                    }
+                } else {
+                    finishStartup()
+                }
             case .failed:
                 failPlayback()
             default:
                 break
             }
+        }
+
+        private func finishStartup() {
+            guard !isStopped, !deliveredFailure else { return }
+            deliveredReady = true
+            startupTimeout?.cancel()
+            onReady()
+            if autoplays { observedPlayer?.play() }
         }
 
         private func failPlayback() {
@@ -3724,6 +3791,8 @@ struct NativeVideoPlayer: UIViewControllerRepresentable {
             startupTimeout = nil
             statusObservation?.invalidate()
             statusObservation = nil
+            playbackObservation?.invalidate()
+            playbackObservation = nil
             if let timeObserver, let observedPlayer {
                 observedPlayer.removeTimeObserver(timeObserver)
             }
@@ -3934,14 +4003,15 @@ struct XAuthorDestination: Hashable, Identifiable {
 
 struct XAuthorPostsView: View {
     let author: XAuthorDestination
+    let onBack: () -> Void
     @StateObject private var model: NewsFeedViewModel
     @State private var selectedPost: Post?
     @State private var isResolvingAuthor = true
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.knowledgeReading) private var knowledgeReading
 
-    init(author: XAuthorDestination) {
+    init(author: XAuthorDestination, onBack: @escaping () -> Void) {
         self.author = author
+        self.onBack = onBack
         let client = APIClient(baseURL: ServerConfiguration.currentURL)
         _model = StateObject(wrappedValue: NewsFeedViewModel(
             source: .x,
@@ -3954,7 +4024,7 @@ struct XAuthorPostsView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Button { dismiss() } label: {
+                Button(action: onBack) {
                     Image(systemName: "arrow.left").frame(width: 44, height: 44)
                 }
                 .accessibilityLabel("返回")
@@ -4002,33 +4072,34 @@ struct XAuthorPostsView: View {
                                 .onAppear {
                                     // A real row reliably appears in LazyVStack; a one-point
                                     // clear footer can stay unrealized at the scroll boundary.
-                                    Task { await model.loadMoreIfNeeded(current: post) }
+                                    if model.errorMessage == nil {
+                                        Task { await model.loadMoreIfNeeded(current: post) }
+                                    }
                                 }
                                 .background(knowledgeReading ? KnowledgePagePalette.surface : .clear, in: .rect(cornerRadius: 14))
                             if !knowledgeReading { Divider() }
                         }
                         if model.isLoadingMore {
                             ProgressView().frame(maxWidth: .infinity).padding(20)
-                        }
-                        if model.canLoadMore, !model.isLoadingMore, let last = model.posts.last {
+                        } else if model.errorMessage != nil {
+                            Button("加载失败，点击重试") {
+                                Task { await model.retryFailedPage() }
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(16)
+                        } else if model.canLoadMore, let last = model.posts.last {
                             Button("加载更早的帖子") {
                                 Task { await model.loadMoreIfNeeded(current: last) }
                             }
                             .font(.subheadline)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 16)
-                        }
-                        if !model.canLoadMore {
+                        } else {
                             Text("已显示全部已收录帖子")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity)
                                 .padding(20)
-                        }
-                        if model.errorMessage != nil {
-                            Button("加载失败，点击重试") {
-                                if let last = model.posts.last { Task { await model.loadMoreIfNeeded(current: last) } }
-                            }.frame(maxWidth: .infinity).padding()
                         }
                     }
                 }
@@ -4042,9 +4113,10 @@ struct XAuthorPostsView: View {
         }
         .background(knowledgeReading ? KnowledgePagePalette.canvas : Color(uiColor: .systemBackground))
         .toolbar(.hidden, for: .navigationBar)
+        .accessibilityAction(.escape) { onBack() }
         .appSheet(item: $selectedPost) { post in
             NavigationStack {
-                PostDetailView(post: post, prefersFullOriginal: true)
+                PostDetailView(post: post, onClose: { selectedPost = nil }, prefersFullOriginal: true)
             }
             .readingSheetPresentation()
         }

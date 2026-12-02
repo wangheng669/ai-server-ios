@@ -238,14 +238,16 @@ struct NewsFeedView: View {
             .background(Color(uiColor: .systemBackground))
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(item: $truthWebsiteURL) { url in
-                EmbeddedWebPage(url: url, source: .truth, showsCloseButton: false)
+                EmbeddedWebPage(url: url, source: .truth)
             }
         }
         .appFullScreenCover(item: $searchedXAuthor) { author in
-            NavigationStack { XAuthorPostsView(author: author) }
+            NavigationStack {
+                XAuthorPostsView(author: author) { searchedXAuthor = nil }
+            }
         }
         .appSheet(item: $selectedPost) { post in
-            FeedPostSheetContent(post: post, model: model)
+            FeedPostSheetContent(post: post, model: model, onClose: { selectedPost = nil })
                 .readingSheetPresentation()
         }
         .onChange(of: rootTabIsActive, initial: true) { _, isActive in
@@ -1845,6 +1847,7 @@ private struct FeedTimelineLoadingView: View {
 struct FeedPostSheetContent: View {
     let post: Post
     let model: NewsFeedViewModel?
+    let onClose: () -> Void
     var loadsStoredDetail = true
     var autoplaysYouTube = true
     var requiresStoredDetail = false
@@ -1855,10 +1858,11 @@ struct FeedPostSheetContent: View {
             if let source = FeedSource(rawValue: post.source ?? ""),
                source == .weibo || source == .douyin || source == .baidu,
                let link = post.linkURL {
-                EmbeddedWebPage(url: link, source: source)
+                EmbeddedWebPage(url: link, source: source, onClose: onClose)
             } else {
                 PostDetailView(
                     post: post,
+                    onClose: onClose,
                     preloadedNewYorkTimesPost: loadsStoredDetail ? model?.preloadedNewYorkTimesPost(for: post.id) : nil,
                     rssAvatarURL: rssDirectoryAvatarURL(for: post, feeds: model?.rssFeeds ?? []),
                     loadsStoredDetail: loadsStoredDetail,
@@ -1884,9 +1888,8 @@ private func rssDirectoryAvatarURL(for post: Post, feeds: [RSSFeedSource]) -> UR
 struct EmbeddedWebPage: View {
     let url: URL
     let source: FeedSource
-    var showsCloseButton = true
+    var onClose: (() -> Void)? = nil
     @StateObject private var model = EmbeddedWebViewModel()
-    @Environment(\.dismiss) private var dismiss
 
     private var hidesWeiboAccountToolbar: Bool {
         source == .weibo && model.isWeiboLoggedIn && !model.isAuthenticating && !model.requiresWeiboAuthentication
@@ -1905,7 +1908,7 @@ struct EmbeddedWebPage: View {
 
     var body: some View {
         let showsWeiboAccountToolbar = source == .weibo && !hidesWeiboAccountToolbar
-        let showsNavigationBar = showsWeiboAccountToolbar || !showsCloseButton
+        let showsNavigationBar = showsWeiboAccountToolbar || onClose == nil
 
         ZStack(alignment: .top) {
             EmbeddedWebView(url: requestURL, model: model)
@@ -1940,8 +1943,8 @@ struct EmbeddedWebPage: View {
         .toolbar(showsNavigationBar ? .visible : .hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
         .overlay(alignment: .bottomTrailing) {
-            if showsCloseButton {
-                DetailSheetCloseButton(action: dismiss.callAsFunction, accessibilityLabel: "关闭网页详情")
+            if let onClose {
+                DetailSheetCloseButton(action: onClose, accessibilityLabel: "关闭网页详情")
                     .contextMenu {
                         if hidesWeiboAccountToolbar {
                             Section {

@@ -340,7 +340,8 @@ struct CompanyResearchView: View {
     @State private var selectedSection: Section = .overview
     @State private var financialRange: FinancialRange = .quarterly
     @State private var presentedCompany: CompanyResearchProfile?
-    @State private var presentedValuation: CompanyValuationHistoryRoute?
+    @State private var hubValuation: CompanyValuationHistoryRoute?
+    @State private var companyValuation: CompanyValuationHistoryRoute?
 
     var body: some View {
         NavigationStack {
@@ -364,12 +365,23 @@ struct CompanyResearchView: View {
             }
             .background(InvestmentDesign.surface)
             .toolbar(.hidden, for: .navigationBar)
-            .appSheet(item: $presentedCompany) { route in
-                if let company = store.companies.first(where: { $0.id == route.id }) {
-                    companyPage(company)
-                        .appPresentationDetents([.large])
-                        .appPresentationCornerRadius(28)
+            .appSheet(item: $presentedCompany, onDismiss: { companyValuation = nil }) { route in
+                Group {
+                    if let company = store.companies.first(where: { $0.id == route.id }) {
+                        companyPage(company)
+                    } else {
+                        ContentUnavailableView(
+                            "公司详情暂不可用",
+                            systemImage: "building.2",
+                            description: Text(route.shortName)
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 }
+                .floatingSheetClose("关闭公司详情") { presentedCompany = nil }
+                .appSheet(item: $companyValuation) { valuationHistorySheet($0) }
+                .appPresentationDetents([.large])
+                .appPresentationCornerRadius(28)
             }
         }
         .task(id: rootTabIsActive) {
@@ -410,7 +422,7 @@ struct CompanyResearchView: View {
         .background(InvestmentDesign.surface)
         .background(CompanyScrollBounceConfigurator())
         .accessibilityIdentifier("company-home")
-        .appSheet(item: hubValuationBinding) { route in
+        .appSheet(item: $hubValuation) { route in
             valuationHistorySheet(route)
         }
     }
@@ -477,7 +489,7 @@ struct CompanyResearchView: View {
     }
 
     private func hubValuationMetric(_ company: CompanyResearchProfile, kind: CompanyPEKind, value: String) -> some View {
-        Button { presentValuation(company, kind: kind) } label: {
+        Button { hubValuation = valuationRoute(company, kind: kind) } label: {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 3) {
                     Text(kind.metricTitle.replacingOccurrences(of: "市盈率", with: "PE"))
@@ -507,21 +519,11 @@ struct CompanyResearchView: View {
             }
             .padding(.horizontal, 11)
             .padding(.top, 2)
-            .padding(.bottom, 10)
+            .padding(.bottom, 72)
         }
         .scrollIndicators(.hidden)
         .background(Color(uiColor: .systemGroupedBackground))
         .background(CompanyScrollBounceConfigurator())
-        .overlay(alignment: .bottomTrailing) {
-            DetailSheetCloseButton(
-                action: { presentedCompany = nil },
-                accessibilityLabel: "关闭公司详情"
-            )
-            .padding(16)
-        }
-        .appSheet(item: $presentedValuation) { route in
-            valuationHistorySheet(route)
-        }
     }
 
     private var companyLoadingState: some View {
@@ -796,7 +798,7 @@ struct CompanyResearchView: View {
     }
 
     private func dashboardValuationMetric(_ company: CompanyResearchProfile, kind: CompanyPEKind, value: String) -> some View {
-        Button { presentValuation(company, kind: kind) } label: {
+        Button { companyValuation = valuationRoute(company, kind: kind) } label: {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 3) {
                     Text(kind == .staticPE ? "PE 静" : "PE TTM")
@@ -1337,7 +1339,7 @@ struct CompanyResearchView: View {
     }
 
     private func valuationSummaryMetric(_ company: CompanyResearchProfile, kind: CompanyPEKind, value: String) -> some View {
-        Button { presentValuation(company, kind: kind) } label: {
+        Button { companyValuation = valuationRoute(company, kind: kind) } label: {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 3) {
                     Text(kind.metricTitle)
@@ -1358,15 +1360,8 @@ struct CompanyResearchView: View {
         presentedCompany = company
     }
 
-    private var hubValuationBinding: Binding<CompanyValuationHistoryRoute?> {
-        Binding(
-            get: { presentedCompany == nil ? presentedValuation : nil },
-            set: { presentedValuation = $0 }
-        )
-    }
-
-    private func presentValuation(_ company: CompanyResearchProfile, kind: CompanyPEKind) {
-        presentedValuation = CompanyValuationHistoryRoute(
+    private func valuationRoute(_ company: CompanyResearchProfile, kind: CompanyPEKind) -> CompanyValuationHistoryRoute {
+        CompanyValuationHistoryRoute(
             symbol: company.market?.symbol ?? company.ticker,
             name: company.shortName,
             initialKind: kind

@@ -59,7 +59,7 @@ struct CountryGDPHistoryPoint: Decodable, Identifiable {
 
 struct CountryGDPDetailView: View {
     let route: CountryGDPRoute
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissAppModal) private var dismissModal
     @State private var history: CountryGDPHistory?
     @State private var isLoading = true
     @State private var selectedYear: String?
@@ -118,7 +118,7 @@ struct CountryGDPDetailView: View {
         }
         .background(InvestmentDesign.surface)
         .overlay(alignment: .bottomTrailing) {
-            DetailSheetCloseButton(action: dismiss.callAsFunction, accessibilityLabel: "关闭国家 GDP 详情")
+            DetailSheetCloseButton(action: { dismissModal?() }, accessibilityLabel: "关闭国家 GDP 详情")
                 .padding(16)
         }
         .toolbar(.hidden, for: .navigationBar)
@@ -319,9 +319,13 @@ struct CountryGDPDetailView: View {
                     Rectangle()
                         .fill(.clear)
                         .contentShape(Rectangle())
-                        .gesture(
-                            DragGesture(minimumDistance: 0)
+                        .onTapGesture { location in
+                            selectNearestYear(at: location.x, proxy: proxy, geometry: geometry, history: history)
+                        }
+                        .simultaneousGesture(
+                            DragGesture(minimumDistance: 14)
                                 .onChanged { value in
+                                    guard abs(value.translation.width) > abs(value.translation.height) * 1.2 else { return }
                                     selectNearestYear(
                                         at: value.location.x,
                                         proxy: proxy,
