@@ -135,8 +135,10 @@ private struct HoldingsPortfolio: View {
         let detail = store.detail(for: summary)
         let manager = detail ?? summary
         let activeFilter = manager.canCompare ? filter : .current
-        let positions = detail.map { activeFilter.positions(in: $0) } ?? []
-        let preview = activeFilter == .current ? (manager.topPositions ?? []).prefix(previewCount) : []
+        let groups = detail.map { HoldingPositionGroup.groups(in: $0) } ?? []
+        let positions = groups.filter { activeFilter.includes($0) }
+        let preview = detail == nil && activeFilter == .current
+            ? FamousHoldingPositionSummary.preview(manager.topPositions ?? []).prefix(previewCount) : []
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -164,7 +166,7 @@ private struct HoldingsPortfolio: View {
                         detailStatus
                     }
                     if detail == nil || isExpanded || positions.count <= previewCount {
-                        FilingAnalysis(manager: manager, detail: detail, disclaimer: disclaimer)
+                        FilingAnalysis(manager: manager, detail: detail, groups: groups, disclaimer: disclaimer)
                             .padding(.top, 12)
                     }
                 }
@@ -175,7 +177,7 @@ private struct HoldingsPortfolio: View {
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if detail != nil {
-                    footer(manager: manager, filter: activeFilter, count: positions.count) {
+                    footer(manager: manager, filter: activeFilter, groups: groups, count: positions.count) {
                         isExpanded.toggle()
                         if !isExpanded { proxy.scrollTo("holdings-top", anchor: .top) }
                     }
@@ -209,7 +211,7 @@ private struct HoldingsPortfolio: View {
 
     @ViewBuilder
     private func positionList(
-        _ positions: [FamousHoldingChange], filter: HoldingPositionFilter, canCompare: Bool
+        _ positions: [HoldingPositionGroup], filter: HoldingPositionFilter, canCompare: Bool
     ) -> some View {
         if positions.isEmpty {
             Text("该分类没有持仓")
@@ -219,12 +221,12 @@ private struct HoldingsPortfolio: View {
                 .padding(.vertical, 24)
         } else {
             columnHeadings(for: filter)
-            ForEach(positions.prefix(isExpanded ? positions.count : previewCount)) { position in
+            ForEach(positions.prefix(isExpanded ? positions.count : previewCount)) { group in
                 let showsDetails = isExpanded || positions.count <= previewCount
                 VStack(alignment: .leading, spacing: 0) {
-                    positionLine(FamousHoldingPositionSummary(position), filter: filter)
+                    positionLine(group.summary, filter: filter)
                     HoldingPositionNotes(
-                        position: position,
+                        group: group,
                         showsDetails: showsDetails,
                         showsChanges: canCompare && (filter != .current || showsDetails)
                     )
@@ -300,18 +302,19 @@ private struct HoldingsPortfolio: View {
     }
 
     private func footer(
-        manager: FamousHoldingsManager, filter: HoldingPositionFilter, count: Int, toggle: @escaping () -> Void
+        manager: FamousHoldingsManager, filter: HoldingPositionFilter,
+        groups: [HoldingPositionGroup], count: Int, toggle: @escaping () -> Void
     ) -> some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) {
-                filterControl(manager: manager, filter: filter, count: count)
+                filterControl(manager: manager, filter: filter, groups: groups, count: count)
                     .fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 0)
                 expansionButton(count: count, toggle: toggle)
                     .fixedSize(horizontal: true, vertical: false)
             }
             VStack(alignment: .leading, spacing: 0) {
-                filterControl(manager: manager, filter: filter, count: count)
+                filterControl(manager: manager, filter: filter, groups: groups, count: count)
                 expansionButton(count: count, toggle: toggle)
             }
         }
@@ -323,12 +326,16 @@ private struct HoldingsPortfolio: View {
     }
 
     @ViewBuilder
-    private func filterControl(manager: FamousHoldingsManager, filter activeFilter: HoldingPositionFilter, count: Int) -> some View {
+    private func filterControl(
+        manager: FamousHoldingsManager, filter activeFilter: HoldingPositionFilter,
+        groups: [HoldingPositionGroup], count: Int
+    ) -> some View {
         if let previousDate = manager.analytics.previousReportDate {
             Menu {
                 Picker("较 \(quarterLabel(previousDate))", selection: $filter) {
                     ForEach(HoldingPositionFilter.allCases) { category in
-                        Text("\(category.title) · \(category.count(in: manager)) 项").tag(category)
+                        let categoryCount = groups.count(where: category.includes)
+                        Text("\(category.title) · \(categoryCount) 项").tag(category)
                     }
                 }
             } label: {
@@ -412,6 +419,7 @@ private struct HoldingsPortfolioHeader: View {
 private struct FilingAnalysis: View {
     let manager: FamousHoldingsManager
     let detail: FamousHoldingsManager?
+    let groups: [HoldingPositionGroup]
     let disclaimer: String
     @State private var isExpanded = false
 
@@ -424,7 +432,7 @@ private struct FilingAnalysis: View {
                             allocation(positions, total: detail.totalValueUsd)
                         }
                         if detail.canCompare {
-                            majorChanges(detail)
+                            majorChanges
                         }
                         Divider()
                     }
@@ -442,9 +450,8 @@ private struct FilingAnalysis: View {
         .researchPanel()
     }
 
-    private func majorChanges(_ manager: FamousHoldingsManager) -> some View {
-        let positions = (manager.positions ?? []) + (manager.exitedPositions ?? [])
-        let changes = positions.filter { $0.weightChangePct != 0 }.sorted {
+    private var majorChanges: some View {
+        let changes = groups.filter { $0.weightChangePct != 0 }.sorted {
             let left = abs($0.weightChangePct)
             let right = abs($1.weightChangePct)
             return left == right ? $0.id < $1.id : left > right
@@ -461,7 +468,7 @@ private struct FilingAnalysis: View {
                     .foregroundStyle(.secondary)
                 ForEach(changes.prefix(3)) { change in
                     HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        HoldingPositionIdentity(position: change)
+                        HoldingPositionIdentity(group: change)
                         Spacer(minLength: 0)
                         Text(holdingPercentagePoints(change.weightChangePct))
                             .font(.subheadline.weight(.semibold).monospacedDigit())
@@ -545,7 +552,7 @@ private struct FilingSource: View {
             } else {
                 Text("暂无可比较的上期市值")
             }
-            Text("原始申报 \(manager.holdingsCount) 条 · 合并后 \(manager.positionsCount) 项")
+            Text("原始申报 \(manager.holdingsCount) 条 · 证券头寸 \(manager.positionsCount) 项")
             Text(disclaimer)
             Text("期权按标的证券价值计入申报市值。清仓表示上期有申报、本期未出现。")
             if manager.key == "ackman" {
