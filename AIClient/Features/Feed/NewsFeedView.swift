@@ -1847,6 +1847,7 @@ struct FeedPostSheetContent: View {
     let model: NewsFeedViewModel?
     var loadsStoredDetail = true
     var autoplaysYouTube = true
+    var requiresStoredDetail = false
 
     var body: some View {
         NavigationStack {
@@ -1860,7 +1861,8 @@ struct FeedPostSheetContent: View {
                     preloadedNewYorkTimesPost: loadsStoredDetail ? model?.preloadedNewYorkTimesPost(for: post.id) : nil,
                     rssAvatarURL: rssDirectoryAvatarURL(for: post, feeds: model?.rssFeeds ?? []),
                     loadsStoredDetail: loadsStoredDetail,
-                    autoplaysYouTube: autoplaysYouTube
+                    autoplaysYouTube: autoplaysYouTube,
+                    requiresStoredDetail: requiresStoredDetail
                 )
             }
         }

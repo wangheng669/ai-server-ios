@@ -19,6 +19,7 @@ struct PostDetailView: View {
     @ObservedObject private var verificationStore = XAuthorVerificationStore.shared
     private let prefersFullOriginal: Bool
     private let loadsStoredDetail: Bool
+    private let requiresStoredDetail: Bool
     private let autoplaysYouTube: Bool
     private let hasInitialNewYorkTimesDetail: Bool
     private let initialNewYorkTimesLink: URL?
@@ -94,10 +95,12 @@ struct PostDetailView: View {
         rssAvatarURL: URL? = nil,
         loadsStoredDetail: Bool = true,
         prefersFullOriginal: Bool = false,
-        autoplaysYouTube: Bool = true
+        autoplaysYouTube: Bool = true,
+        requiresStoredDetail: Bool = false
     ) {
         self.prefersFullOriginal = prefersFullOriginal
         self.loadsStoredDetail = loadsStoredDetail
+        self.requiresStoredDetail = requiresStoredDetail
         self.autoplaysYouTube = autoplaysYouTube
         self.rssAvatarURL = rssAvatarURL
         let initialPost = preloadedNewYorkTimesPost ?? post
@@ -2483,7 +2486,7 @@ struct PostDetailView: View {
 
         startDetailVideoIfNeeded()
 
-        if loadsStoredDetail, post.sourceName != "X" || post.needsXStoredDetailRefresh,
+        if loadsStoredDetail, requiresStoredDetail || post.sourceName != "X" || post.needsXStoredDetailRefresh,
            let detail = try? await client.fetchPost(id: post.id) {
             let previous = post
             if detail.hasTranslation || !post.hasTranslation {

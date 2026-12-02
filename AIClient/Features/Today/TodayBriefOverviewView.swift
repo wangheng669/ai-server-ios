@@ -48,6 +48,8 @@ enum TodayBriefDate {
         return formatter
     }
 
+    static func dayID() -> String { dateOnly.string(from: .now) }
+
     static func edition(_ date: String) -> String? {
         dateOnly.date(from: date).map(editionLabel.string)
     }
@@ -216,22 +218,12 @@ struct TodayBriefProjection: Sendable {
     let sectionShortcuts: [SectionShortcut]
     fileprivate let stockSymbols: [String]
     let sourceIDs: [Int]
-    private var activityReportReferences: TodayActivityReportReferences
     private(set) var sources: [Int: TodaySourcePresentation] = [:]
     private(set) var hasFinishedLoadingSources = false
 
     func sectionTitle(at index: Int) -> String? {
         guard !cards.isEmpty else { return nil }
         return cards[min(index, cards.count - 1)].section
-    }
-
-    fileprivate func activityQuery(for card: Card, serverURL: URL) -> TodayActivityQuery? {
-        guard hasFinishedLoadingSources else { return nil }
-        let posts = card.activityPostIDs.compactMap { sources[$0]?.post }
-        guard posts.count == card.activityPostIDs.count,
-              let first = posts.first, let source = TodayActivitySource(post: first),
-              posts.allSatisfy({ TodayActivitySource(post: $0) == source }) else { return nil }
-        return TodayActivityQuery(source: source, reportReferences: activityReportReferences, serverURL: serverURL)
     }
 
     var avatarURLs: [URL] {
@@ -252,7 +244,6 @@ struct TodayBriefProjection: Sendable {
         for (id, post) in posts {
             let source = TodaySourcePresentation(post: post)
             sources[id] = source
-            activityReportReferences.include(source)
         }
         hasFinishedLoadingSources = true
     }
@@ -326,10 +317,6 @@ struct TodayBriefProjection: Sendable {
         var seenSymbols = Set<String>()
         stockSymbols = cards.compactMap { $0.stock?.symbol }.filter { seenSymbols.insert($0).inserted }
         sourceIDs = Set(cards.flatMap(\.postIDs)).union(cards.flatMap(\.activityPostIDs)).sorted()
-        activityReportReferences = TodayActivityReportReferences(
-            postIDs: sourceIDs,
-            cardTexts: cards.compactMap(\.text) + cards.flatMap(\.followUps)
-        )
     }
 }
 
@@ -348,6 +335,8 @@ struct TodayBriefOverviewView: View {
     let feedModel: NewsFeedViewModel?
     let viewport: CGSize
     let isLoadingSources: Bool
+    let activity: TodayActivitySnapshot?
+    let activityNeedsRetry: Bool
     let retryReport: () async -> Void
     let groupJump: TodayBriefGroupJump?
     @Binding var selectedIndex: Int
@@ -363,7 +352,8 @@ struct TodayBriefOverviewView: View {
             } else {
                 TodayBriefDeck(
                     brief: brief, marketStore: marketStore, feedModel: feedModel, viewport: viewport,
-                    isLoadingSources: isLoadingSources, retryReport: retryReport, groupJump: groupJump, selectedIndex: $selectedIndex
+                    isLoadingSources: isLoadingSources, activity: activity, activityNeedsRetry: activityNeedsRetry,
+                    retryReport: retryReport, groupJump: groupJump, selectedIndex: $selectedIndex
                 )
             }
         }
@@ -531,12 +521,10 @@ private struct TodayBriefDeck: View {
     @Environment(\.rootTabIsActive) private var rootTabIsActive
     @Environment(\.rootTabIsSelected) private var rootTabIsSelected
     @Environment(\.scenePhase) private var scenePhase
-    @State private var activityStore = TodayActivityStore()
     @State private var presentedStock: MarketDetailRoute?
     @State private var reading: Reading?
     @State private var summaryHeights: [String: CGFloat] = [:]
     @State private var settlement: Settlement?
-    @State private var pendingSelection: PendingSelection?
     @GestureState private var drag: Drag?
 
     let brief: TodayBriefProjection
@@ -544,6 +532,8 @@ private struct TodayBriefDeck: View {
     let feedModel: NewsFeedViewModel?
     let viewport: CGSize
     let isLoadingSources: Bool
+    let activity: TodayActivitySnapshot?
+    let activityNeedsRetry: Bool
     let retryReport: () async -> Void
     let groupJump: TodayBriefGroupJump?
     @Binding var selectedIndex: Int
@@ -585,11 +575,6 @@ private struct TodayBriefDeck: View {
         var shuffle: Shuffle
     }
 
-    private struct PendingSelection: Equatable {
-        let index: Int
-        let direction: Int?
-    }
-
     private var shuffle: Shuffle? {
         settlement?.shuffle ?? (drag?.selection == selectedIndex ? drag?.shuffle : nil)
     }
@@ -607,56 +592,14 @@ private struct TodayBriefDeck: View {
         let card = brief.cards[selection]
         let cardHeight = summaryHeights[card.id] ?? min(350, maximumHeight)
         let stock = card.stock
-        let serverURL = ServerConfiguration.currentURL
-        let activityQuery = brief.activityQuery(for: card, serverURL: serverURL)
         let isActive = rootTabIsActive && scenePhase == .active
-        let activeServerURL = isActive ? serverURL : nil
-        let activeActivityQuery = isActive ? activityQuery : nil
-        let nearbyActivityQueries: [TodayActivityQuery] = isActive ? [1, -1, 2, -2].compactMap { offset in
-            let index = selection + offset
-            guard brief.cards.indices.contains(index),
-                  let query = brief.activityQuery(for: brief.cards[index], serverURL: serverURL),
-                  query != activityQuery else { return nil }
-            return query
-        } : []
-        let requestedSelection = isActive ? pendingSelection : nil
-        let readySelection = requestedSelection.flatMap { request in
-            activityIsReady(at: request.index) ? request : nil
-        }
-        let requestedQuery = requestedSelection.flatMap { request in
-            brief.cards.indices.contains(request.index)
-                ? brief.activityQuery(for: brief.cards[request.index], serverURL: serverURL) : nil
-        }
-        let currentIsReady = activityIsReady(at: selection)
         let stockSymbols = isActive ? brief.stockSymbols : []
         let visibleStockSymbol = stockSymbols.isEmpty ? nil : stock?.symbol
-        ZStack(alignment: .top) {
-            if currentIsReady {
-                summaryDeck(
-                    selection: selection, width: cardWidth, height: cardHeight, maximumHeight: maximumHeight,
-                    serverURL: serverURL
-                )
-                .padding(.bottom, stagePadding)
-            } else {
-                ProgressView("正在准备今日内容")
-                    .controlSize(.small)
-                    .foregroundStyle(.secondary)
-                    .frame(width: cardWidth, height: cardHeight)
-            }
-        }
-        .padding(.top, 6)
-        .frame(width: viewport.width)
-        .frame(minHeight: max(maximumHeight, cardHeight) + stackHeight + stagePadding, alignment: .top)
-        .overlay(alignment: .bottom) {
-            if pendingSelection != nil, currentIsReady {
-                ProgressView("正在准备卡片")
-                    .font(.footnote)
-                    .controlSize(.small)
-                    .foregroundStyle(.secondary)
-                    .padding(.bottom, 4)
-                    .allowsHitTesting(false)
-            }
-        }
+        summaryDeck(selection: selection, width: cardWidth, height: cardHeight, maximumHeight: maximumHeight)
+            .padding(.bottom, stagePadding)
+            .padding(.top, 6)
+            .frame(width: viewport.width)
+            .frame(minHeight: max(maximumHeight, cardHeight) + stackHeight + stagePadding, alignment: .top)
         .clipped()
         .contentShape(Rectangle())
         .simultaneousGesture(swipeGesture(cardWidth: cardWidth))
@@ -674,34 +617,10 @@ private struct TodayBriefDeck: View {
                         feedModel: feedModel
                     )
                 case let .activity(post):
-                    FeedPostSheetContent(post: post, model: feedModel)
+                    FeedPostSheetContent(post: post, model: feedModel, requiresStoredDetail: true)
                 }
             }
             .readingSheetPresentation()
-        }
-        .task(id: activeServerURL) {
-            guard let activeServerURL else { return }
-            await activityStore.observeRealtime(baseURL: activeServerURL)
-        }
-        .task(id: activeActivityQuery) {
-            guard let activeActivityQuery else { return }
-            await activityStore.observe(query: activeActivityQuery)
-        }
-        .task(id: nearbyActivityQueries, priority: .utility) {
-            await activityStore.prefetch(queries: nearbyActivityQueries)
-        }
-        .task(id: requestedQuery) {
-            guard let requestedQuery else { return }
-            await activityStore.prepare(query: requestedQuery)
-        }
-        .onChange(of: readySelection) { _, request in
-            guard let request else { return }
-            pendingSelection = nil
-            if let direction = request.direction {
-                finishShuffle(Shuffle(direction: direction), commit: true)
-            } else {
-                selectedIndex = request.index
-            }
         }
         .task(id: visibleStockSymbol, priority: .utility) {
             guard let visibleStockSymbol else { return }
@@ -728,31 +647,23 @@ private struct TodayBriefDeck: View {
                 selectedIndex = min(selectedIndex, max(0, current.count - 1))
             }
             settlement = nil
-            pendingSelection = nil
             summaryHeights = summaryHeights.filter { current.contains($0.key) }
             if case let .card(id) = reading, !current.contains(id) { reading = nil }
         }
         .onChange(of: brief.date) { _, _ in
             settlement = nil
-            pendingSelection = nil
         }
         .onChange(of: groupJump) { _, jump in
             guard let jump, let section = brief.sectionShortcuts.first(where: { $0.title == jump.title }) else {
                 return
             }
             settlement = nil
-            if activityIsReady(at: section.firstCardIndex) {
-                pendingSelection = nil
-                selectedIndex = section.firstCardIndex
-            } else {
-                pendingSelection = PendingSelection(index: section.firstCardIndex, direction: nil)
-            }
+            selectedIndex = section.firstCardIndex
         }
         .onChange(of: rootTabIsSelected) { _, selected in
             if !selected {
                 presentedStock = nil
                 settlement = nil
-                pendingSelection = nil
                 reading = nil
             }
         }
@@ -760,7 +671,7 @@ private struct TodayBriefDeck: View {
     }
 
     private func summaryDeck(
-        selection: Int, width: CGFloat, height: CGFloat, maximumHeight: CGFloat, serverURL: URL
+        selection: Int, width: CGFloat, height: CGFloat, maximumHeight: CGFloat
     ) -> some View {
         let lastIndex = brief.cards.count - 1
         let next = shuffle.flatMap { adjacentIndex(from: selection, direction: $0.direction) }
@@ -773,13 +684,13 @@ private struct TodayBriefDeck: View {
                     .opacity(opacity)
             }
             summaryCards(
-                selection: selection, width: width, height: height, maximumHeight: maximumHeight, serverURL: serverURL
+                selection: selection, width: width, height: height, maximumHeight: maximumHeight
             )
         }
     }
 
     private func summaryCards(
-        selection: Int, width: CGFloat, height: CGFloat, maximumHeight: CGFloat, serverURL: URL
+        selection: Int, width: CGFloat, height: CGFloat, maximumHeight: CGFloat
     ) -> some View {
         TodayBriefDeckLayers(
             selection: selection,
@@ -792,12 +703,11 @@ private struct TodayBriefDeck: View {
             progress: shuffle?.progress ?? 0
         ) { index, visibleHeight, contentOpacity, depth in
             let card = brief.cards[index]
-            let query = brief.activityQuery(for: card, serverURL: serverURL)
-            let snapshot = activityStore.snapshot(for: query)
-            let missingSource = brief.hasFinishedLoadingSources
-                && card.activityPostIDs.contains { brief.sources[$0] == nil }
-            let items = snapshot?.items ?? []
-            let refreshFailed = missingSource || snapshot?.refreshFailed == true
+            let items = activity?.items(for: card.activityPostIDs) ?? []
+            let missingSource = brief.hasFinishedLoadingSources && card.activityPostIDs.contains { id in
+                activity?.sourcesByPostID[id] == nil && brief.sources[id] == nil
+            }
+            let refreshFailed = !card.activityPostIDs.isEmpty && (missingSource || activityNeedsRetry)
             VStack(spacing: 14) {
                 TodayBriefCardFace(
                     card: card,
@@ -844,7 +754,7 @@ private struct TodayBriefDeck: View {
     private func swipeGesture(cardWidth: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 14)
             .updating($drag) { value, state, _ in
-                guard reading == nil, settlement == nil, pendingSelection == nil, brief.cards.count > 1 else { return }
+                guard reading == nil, settlement == nil, brief.cards.count > 1 else { return }
                 var current = state ?? Drag(selection: selectedIndex, axis: DragAxis(value.translation))
                 if current.axis == .horizontal, current.selection == selectedIndex {
                     current.shuffle = swipe(for: value.translation.width, cardWidth: cardWidth)
@@ -853,7 +763,7 @@ private struct TodayBriefDeck: View {
             }
             .onEnded { value in
                 let horizontal = value.translation.width
-                guard reading == nil, pendingSelection == nil,
+                guard reading == nil,
                       (drag?.axis ?? DragAxis(value.translation)) == .horizontal,
                       let swipe = swipe(for: horizontal, cardWidth: cardWidth) else { return }
                 let projected = value.predictedEndTranslation.width
@@ -864,16 +774,15 @@ private struct TodayBriefDeck: View {
     }
 
     private func swipe(for translation: CGFloat, cardWidth: CGFloat) -> Shuffle? {
-        guard translation != 0, activityIsReady(at: selectedIndex) else { return nil }
+        guard translation != 0 else { return nil }
         let direction = translation < 0 ? 1 : -1
-        guard let destination = adjacentIndex(from: selectedIndex, direction: direction) else { return nil }
-        let progress = reduceMotion || !activityIsReady(at: destination)
-            ? 0 : min(1, abs(translation) / max(1, cardWidth * 0.84))
+        guard adjacentIndex(from: selectedIndex, direction: direction) != nil else { return nil }
+        let progress = reduceMotion ? 0 : min(1, abs(translation) / max(1, cardWidth * 0.84))
         return Shuffle(direction: direction, progress: progress)
     }
 
     private func advance(_ direction: Int) {
-        guard reading == nil, shuffle == nil, pendingSelection == nil else { return }
+        guard reading == nil, shuffle == nil else { return }
         finishShuffle(Shuffle(direction: direction), commit: true)
     }
 
@@ -882,21 +791,8 @@ private struct TodayBriefDeck: View {
         return brief.cards.indices.contains(index) ? index : nil
     }
 
-    private func activityIsReady(at index: Int) -> Bool {
-        guard brief.cards.indices.contains(index) else { return false }
-        let card = brief.cards[index]
-        if card.activityPostIDs.isEmpty { return true }
-        guard brief.hasFinishedLoadingSources else { return false }
-        guard let query = brief.activityQuery(for: card, serverURL: ServerConfiguration.currentURL) else { return true }
-        return activityStore.snapshot(for: query) != nil
-    }
-
     private func finishShuffle(_ swipe: Shuffle, commit: Bool) {
         guard settlement == nil, let destination = adjacentIndex(from: selectedIndex, direction: swipe.direction) else { return }
-        if commit, !activityIsReady(at: destination) {
-            pendingSelection = PendingSelection(index: destination, direction: swipe.direction)
-            return
-        }
         let next = commit ? destination : nil
         let target: CGFloat = next == nil ? 0 : 1
         let remaining = abs(target - swipe.progress)

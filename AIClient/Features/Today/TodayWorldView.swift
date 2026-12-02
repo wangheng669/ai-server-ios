@@ -31,6 +31,8 @@ final class TodayWorldStore: ObservableObject {
     @Published private(set) var isLoadingSources = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var brief: TodayBriefProjection?
+    @Published private(set) var activity: TodayActivitySnapshot?
+    @Published private(set) var activityNeedsRetry = false
     @Published private(set) var isShowingCachedEdition = false
     @Published private(set) var dailyCosts: DisplaySnapshotCache.Entry<AIUsageDailyCosts>?
     @Published private(set) var balanceNeedsRetry = false
@@ -40,6 +42,7 @@ final class TodayWorldStore: ObservableObject {
     private var reportRequest: Task<Void, Never>?
     private let reportClock = ContinuousClock()
     private var lastReportCheck: (serverURL: URL, editionDate: String, startedAt: ContinuousClock.Instant)?
+    private var lastActivityCheck: (serverURL: URL, editionDate: String, startedAt: ContinuousClock.Instant)?
     private var sourcePreparation: Task<Void, Never>?
     private var avatarPrefetch: Task<Void, Never>?
     private var displayedEdition: TodayPublishedEdition?
@@ -136,6 +139,7 @@ final class TodayWorldStore: ObservableObject {
             reportRequest = nil
         }
         let snapshotKey = baseURL.absoluteString
+        let startedAt = reportClock.now
 
         async let cachedEdition: Void = restoreEdition(key: snapshotKey)
         do {
@@ -161,6 +165,9 @@ final class TodayWorldStore: ObservableObject {
                     if isShowingCachedEdition { isShowingCachedEdition = false }
                 }
             }
+            if let editionDate = brief?.date, loadedReport.activity.editionDate == editionDate {
+                finishActivityCheck(loadedReport.activity, baseURL: baseURL, editionDate: editionDate, startedAt: startedAt)
+            }
             if loadedReport != report { report = loadedReport }
             if errorMessage != nil { errorMessage = nil }
             if usesPublishedSnapshots, displayedEdition == nil {
@@ -173,6 +180,70 @@ final class TodayWorldStore: ObservableObject {
             }
         }
         prepareSources(baseURL: baseURL, retry: retrySources)
+    }
+
+    func observeActivity(editionDate: String) async {
+        let baseURL = ServerConfiguration.currentURL
+        let (updates, trigger) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let realtime = RealtimeFeedClient(baseURL: baseURL)
+        realtime.onEvent = { [weak self] event in
+            guard self?.activity?.shouldRefresh(for: event) == true else { return }
+            trigger.yield()
+        }
+        realtime.start()
+        let periodic = Task {
+            while !Task.isCancelled {
+                let now = Date.now
+                let midnight = TodayBriefDate.shanghaiCalendar.dateInterval(of: .day, for: now)?.end
+                let interval = midnight.map { min(30, $0.timeIntervalSince(now)) } ?? 30
+                do { try await Task.sleep(for: .seconds(interval)) }
+                catch { return }
+                trigger.yield()
+            }
+        }
+        defer {
+            periodic.cancel()
+            realtime.stop()
+            trigger.finish()
+        }
+        if activity?.editionDate != editionDate || activity?.date != TodayBriefDate.dayID()
+            || lastActivityCheck.map({ $0.startedAt.duration(to: reportClock.now) >= .seconds(30) }) == true {
+            trigger.yield()
+        }
+        for await _ in updates {
+            guard !Task.isCancelled, brief?.date == editionDate else { return }
+            await refreshActivity(baseURL: baseURL, editionDate: editionDate)
+        }
+    }
+
+    private func refreshActivity(baseURL: URL, editionDate: String) async {
+        guard !Task.isCancelled, reportRequest == nil else { return }
+        let startedAt = reportClock.now
+        if let lastActivityCheck, lastActivityCheck.serverURL == baseURL, lastActivityCheck.editionDate == editionDate,
+           activity?.date == TodayBriefDate.dayID(), lastActivityCheck.startedAt.duration(to: startedAt) < .seconds(10) { return }
+        let current = activity.flatMap { $0.editionDate == editionDate && $0.date == TodayBriefDate.dayID() ? $0 : nil }
+        do {
+            let snapshot = try await APIClient(baseURL: baseURL).fetchTodayActivity(
+                editionDate: editionDate, revision: current?.revision
+            )
+            finishActivityCheck(snapshot ?? current, baseURL: baseURL, editionDate: editionDate, startedAt: startedAt)
+        } catch {
+            finishActivityCheck(nil, baseURL: baseURL, editionDate: editionDate, startedAt: startedAt)
+        }
+    }
+
+    private func finishActivityCheck(
+        _ snapshot: TodayActivitySnapshot?, baseURL: URL, editionDate: String, startedAt: ContinuousClock.Instant
+    ) {
+        guard !Task.isCancelled, brief?.date == editionDate, ServerConfiguration.currentURL == baseURL else { return }
+        if let lastActivityCheck, lastActivityCheck.serverURL == baseURL, lastActivityCheck.editionDate == editionDate,
+           lastActivityCheck.startedAt > startedAt { return }
+        lastActivityCheck = (baseURL, editionDate, startedAt)
+        let isAvailable = snapshot?.available == true && snapshot?.editionDate == editionDate
+            && snapshot?.date == TodayBriefDate.dayID()
+        if isAvailable, snapshot != activity { activity = snapshot }
+        let needsRetry = !isAvailable
+        if activityNeedsRetry != needsRetry { activityNeedsRetry = needsRetry }
     }
 
     private func cancelSourcePreparation() {
@@ -386,6 +457,10 @@ struct TodayWorldView: View {
             .background(TodayBriefStyle.surface)
             .toolbar(.hidden, for: .navigationBar)
         }
+        .task(id: rootTabIsActive && scenePhase == .active ? store.brief?.date : nil) {
+            guard rootTabIsActive, scenePhase == .active, let date = store.brief?.date else { return }
+            await store.observeActivity(editionDate: date)
+        }
         .task(id: rootTabIsActive && scenePhase == .active) {
             guard rootTabIsActive, scenePhase == .active else { return }
             await store.loadReport()
@@ -446,6 +521,8 @@ struct TodayWorldView: View {
                                 height: readingHeight - topInset - headingHeight - 8
                             ),
                             isLoadingSources: store.isLoadingSources,
+                            activity: store.activity.flatMap { $0.editionDate == brief.date ? $0 : nil },
+                            activityNeedsRetry: store.activityNeedsRetry,
                             retryReport: { await store.loadReport(force: true) },
                             groupJump: groupJump,
                             selectedIndex: selectedCardIndex(for: brief.date)

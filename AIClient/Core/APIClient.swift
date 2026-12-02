@@ -43,6 +43,21 @@ struct APIClient {
         return response.data
     }
 
+    func fetchTodayActivity(editionDate: String, revision: String?) async throws -> TodayActivitySnapshot? {
+        let url = baseURL.appending(path: "api/ios/v1/today-world/yesterday-report").appending(queryItems: [
+            .init(name: "view", value: "activity"), .init(name: "edition_date", value: editionDate)
+        ])
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+        if let revision { request.setValue("\"\(revision)\"", forHTTPHeaderField: "If-None-Match") }
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw APIError.invalidResponse }
+        if revision != nil, http.statusCode == 304 { return nil }
+        guard (200..<300).contains(http.statusCode) else { throw APIError.httpStatus(http.statusCode) }
+        let payload = try JSONDecoder().decode(TodayActivityResponse.self, from: data)
+        guard payload.success else { throw APIError.invalidResponse }
+        return payload.data
+    }
+
     func fetchPosts(
         page: Int,
         limit: Int = 20,
@@ -1169,6 +1184,11 @@ struct AIUsageDailyCosts: Codable, Equatable, Sendable {
 
 private struct HealthResponse: Decodable { let status: String }
 
+private struct TodayActivityResponse: Decodable {
+    let success: Bool
+    let data: TodayActivitySnapshot
+}
+
 struct TodayWorldYesterdayReportResponse: Decodable {
     let success: Bool
     let data: TodayWorldYesterdayReportPayload
@@ -1189,6 +1209,7 @@ struct TodayWorldYesterdayReportPayload: Decodable, Equatable {
     }
     let admission: Admission?
     let report: TodayWorldYesterdayReportContent
+    let activity: TodayActivitySnapshot
     let model: String?
     let totalTokens: Int
     let costCNY: Double
@@ -1221,7 +1242,7 @@ struct TodayWorldYesterdayReportPayload: Decodable, Equatable {
     let generation: Generation?
 
     enum CodingKeys: String, CodingKey {
-        case date, timezone, status, stage, progress, report, model, admission, diagnostics, generation
+        case date, timezone, status, stage, progress, report, activity, model, admission, diagnostics, generation
         case sourceCount = "source_count"
         case postCount = "post_count"
         case totalTokens = "total_tokens"
