@@ -300,7 +300,7 @@ struct ResearchHomeView: View {
         let market = store.dashboard?.ashareOverview
         let industry = store.ashareIndustryQuotes
         let showsCachedMarket = store.isShowingCachedSnapshot || store.errorMessage != nil
-        VStack(spacing: 8) {
+        return VStack(spacing: 8) {
             ResearchBreadthTable(rows: [
                 ResearchBreadthRow(
                     title: "全 A 股",
