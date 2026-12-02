@@ -218,6 +218,7 @@ struct TodayBriefProjection: Sendable {
     let sourceIDs: [Int]
     private var activityReportReferences: TodayActivityReportReferences
     private(set) var sources: [Int: TodaySourcePresentation] = [:]
+    private(set) var hasFinishedLoadingSources = false
     private(set) var previews: [URL: UIImage] = [:]
     private(set) var hasPreparedPreviews = false
 
@@ -227,6 +228,7 @@ struct TodayBriefProjection: Sendable {
     }
 
     fileprivate func activityQuery(for card: Card, serverURL: URL) -> TodayActivityQuery? {
+        guard hasFinishedLoadingSources else { return nil }
         let posts = card.activityPostIDs.compactMap { sources[$0]?.post }
         guard posts.count == card.activityPostIDs.count,
               let first = posts.first, let source = TodayActivitySource(post: first),
@@ -264,12 +266,13 @@ struct TodayBriefProjection: Sendable {
         hasPreparedPreviews = true
     }
 
-    mutating func addSources(_ posts: [Int: Post]) {
+    mutating func finishLoadingSources(_ posts: [Int: Post]) {
         for (id, post) in posts {
             let source = TodaySourcePresentation(post: post)
             sources[id] = source
             activityReportReferences.include(source)
         }
+        hasFinishedLoadingSources = true
     }
 
     init(edition: TodayPublishedEdition) {
@@ -674,6 +677,12 @@ private struct TodayBriefDeck: View {
         let isActive = rootTabIsActive && scenePhase == .active
         let activeServerURL = isActive ? serverURL : nil
         let activeActivityQuery = isActive ? activityQuery : nil
+        let adjacentActivityQueries: [TodayActivityQuery] = isActive ? [-1, 1].compactMap { direction in
+            guard let index = adjacentIndex(from: selection, direction: direction),
+                  let query = brief.activityQuery(for: brief.cards[index], serverURL: serverURL),
+                  query != activityQuery else { return nil }
+            return query
+        } : []
         let stockSymbols = isActive ? brief.stockSymbols : []
         let visibleStockSymbol = !stockSymbols.isEmpty && !showsOriginals ? stock?.symbol : nil
         ZStack(alignment: .top) {
@@ -682,11 +691,10 @@ private struct TodayBriefDeck: View {
                     .onTapGesture { setOriginals(false) }
                     .accessibilityHidden(true)
             }
-            VStack(spacing: 14) {
-                summaryDeck(selection: selection, width: cardWidth, height: cardHeight, maximumHeight: maximumHeight)
-                activityRows(for: activityQuery)
-                    .frame(width: cardWidth)
-            }
+            summaryDeck(
+                selection: selection, width: cardWidth, height: cardHeight, maximumHeight: maximumHeight,
+                serverURL: serverURL
+            )
             .padding(.bottom, stagePadding)
             .opacity(showsOriginals ? 0 : 1)
             .allowsHitTesting(!showsOriginals)
@@ -710,6 +718,9 @@ private struct TodayBriefDeck: View {
         .task(id: activeActivityQuery) {
             guard let activeActivityQuery else { return }
             await activityStore.observe(query: activeActivityQuery)
+        }
+        .task(id: adjacentActivityQueries, priority: .utility) {
+            await activityStore.prefetch(queries: adjacentActivityQueries)
         }
         .task(id: visibleStockSymbol, priority: .utility) {
             guard let visibleStockSymbol else { return }
@@ -758,18 +769,9 @@ private struct TodayBriefDeck: View {
         .accessibilityIdentifier("today-card-pager")
     }
 
-    @ViewBuilder
-    private func activityRows(for query: TodayActivityQuery?) -> some View {
-        let items = activityStore.items(for: query)
-        let refreshFailed = activityStore.refreshFailed(for: query)
-        if !items.isEmpty || refreshFailed {
-            TodayActivityRows(items: items, refreshFailed: refreshFailed) { post in
-                openReading(.activity(TodaySourcePresentation(post: post)))
-            }
-        }
-    }
-
-    private func summaryDeck(selection: Int, width: CGFloat, height: CGFloat, maximumHeight: CGFloat) -> some View {
+    private func summaryDeck(
+        selection: Int, width: CGFloat, height: CGFloat, maximumHeight: CGFloat, serverURL: URL
+    ) -> some View {
         let lastIndex = brief.cards.count - 1
         let next = shuffle.flatMap { adjacentIndex(from: selection, direction: $0.direction) }
         let promotion = shuffle?.progress ?? 0
@@ -780,11 +782,15 @@ private struct TodayBriefDeck: View {
                 backingCard(width: width, height: lastHeight)
                     .opacity(opacity)
             }
-            summaryCards(selection: selection, width: width, height: height, maximumHeight: maximumHeight)
+            summaryCards(
+                selection: selection, width: width, height: height, maximumHeight: maximumHeight, serverURL: serverURL
+            )
         }
     }
 
-    private func summaryCards(selection: Int, width: CGFloat, height: CGFloat, maximumHeight: CGFloat) -> some View {
+    private func summaryCards(
+        selection: Int, width: CGFloat, height: CGFloat, maximumHeight: CGFloat, serverURL: URL
+    ) -> some View {
         TodayBriefDeckLayers(
             selection: selection,
             cardCount: brief.cards.count,
@@ -796,32 +802,59 @@ private struct TodayBriefDeck: View {
             progress: showsOriginals ? 0 : shuffle?.progress ?? 0
         ) { index, visibleHeight, contentOpacity, depth in
             let card = brief.cards[index]
-            TodayBriefCardFace(
-                card: card,
-                source: card.postIDs.lazy.compactMap { brief.sources[$0] }.first,
-                marketStore: marketStore,
-                maximumHeight: maximumHeight,
-                openSource: { setOriginals(true) },
-                openStock: { stock in
-                    presentedStock = MarketDetailRoute(symbol: stock.symbol, companyName: stock.name)
+            let query = brief.activityQuery(for: card, serverURL: serverURL)
+            let snapshot = activityStore.snapshot(for: query)
+            let isLoading = (!card.activityPostIDs.isEmpty && !brief.hasFinishedLoadingSources)
+                || (query != nil && snapshot == nil)
+            let missingSource = brief.hasFinishedLoadingSources
+                && card.activityPostIDs.contains { brief.sources[$0] == nil }
+            let items = snapshot?.items ?? []
+            let refreshFailed = missingSource || snapshot?.refreshFailed == true
+            VStack(spacing: 14) {
+                TodayBriefCardFace(
+                    card: card,
+                    source: card.postIDs.lazy.compactMap { brief.sources[$0] }.first,
+                    marketStore: marketStore,
+                    maximumHeight: maximumHeight,
+                    openSource: { setOriginals(true) },
+                    openStock: { stock in
+                        presentedStock = MarketDetailRoute(symbol: stock.symbol, companyName: stock.name)
+                    }
+                )
+                .frame(width: width)
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { measured in
+                    if summaryHeights[card.id] != measured { summaryHeights[card.id] = measured }
                 }
-            )
-            .frame(width: width)
-            .fixedSize(horizontal: false, vertical: true)
-            .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { measured in
-                if summaryHeights[card.id] != measured { summaryHeights[card.id] = measured }
+                .opacity(isLoading ? 0 : 1)
+                .allowsHitTesting(!isLoading)
+                .accessibilityHidden(isLoading)
+                .frame(height: visibleHeight, alignment: .top)
+                .overlay {
+                    if isLoading, contentOpacity > 0 {
+                        ProgressView("正在加载卡片和动态")
+                    }
+                }
+                .opacity(contentOpacity)
+                .clipShape(shape)
+                .modifier(CardSurface(
+                    shape: shape, width: width, shadowOpacity: 0.07 - 0.045 * depth, backingDepth: depth
+                ))
+                .accessibilityIdentifier("today-card-\(card.id)")
+                .accessibilityAction(named: Text("下一张")) { advance(1) }
+                .accessibilityAction(named: Text("上一张")) { advance(-1) }
+
+                if contentOpacity > 0, !items.isEmpty || refreshFailed {
+                    TodayActivityRows(items: items, refreshFailed: refreshFailed) { post in
+                        openReading(.activity(TodaySourcePresentation(post: post)))
+                    }
+                    .frame(width: width)
+                    .opacity(contentOpacity)
+                    .transition(.identity)
+                }
             }
-            .opacity(contentOpacity)
-            .frame(height: visibleHeight, alignment: .top)
-            .clipShape(shape)
-            .modifier(CardSurface(
-                shape: shape, width: width, shadowOpacity: 0.07 - 0.045 * depth, backingDepth: depth
-            ))
             .allowsHitTesting(index == selection)
             .accessibilityHidden(index != selection)
-            .accessibilityIdentifier("today-card-\(card.id)")
-            .accessibilityAction(named: Text("下一张")) { advance(1) }
-            .accessibilityAction(named: Text("上一张")) { advance(-1) }
             .id(card.id)
         }
     }
@@ -1083,9 +1116,17 @@ private struct TodayBriefDeckLayers<Layer: View>: View, Animatable {
                     isLeaving: isLeaving, reveal: reveal, promotion: promotion
                 )
 
-                layer(index, isLeaving ? frontHeight : promotedHeight, textOpacity, depth)
-                    .scaleEffect(1 - 0.012 * depth, anchor: .bottom)
-                    .rotationEffect(.degrees(0.7 * depth - 13 * flight - 6 * approach))
+                let visibleHeight = isLeaving ? frontHeight : promotedHeight
+                layer(index, visibleHeight, textOpacity, depth)
+                    .visualEffect { content, geometry in
+                        let cardBottom = visibleHeight / max(1, geometry.size.height)
+                        return content
+                            .scaleEffect(1 - 0.012 * depth, anchor: UnitPoint(x: 0.5, y: cardBottom))
+                            .rotationEffect(
+                                .degrees(0.7 * depth - 13 * flight - 6 * approach),
+                                anchor: UnitPoint(x: 0.5, y: cardBottom / 2)
+                            )
+                    }
                     .offset(
                         x: 7 * depth - stackInset - entryTravel * (flight + approach),
                         y: TodayBriefDeck.layerSpacing * depth - 18 * flight
