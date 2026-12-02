@@ -70,7 +70,7 @@ struct RetailInvestorView: View {
         .floatingSheetClose("关闭散户观点", action: onClose)
         .accessibilityAction(.escape) { onClose() }
         .task {
-            await store.refreshInvestorMood(force: true)
+            await store.refreshInvestorMood()
         }
         .onChange(of: store.authors.map(\.id)) { _, ids in
             if let selectedID, !ids.contains(selectedID) {
@@ -116,11 +116,23 @@ struct RetailInvestorView: View {
     private func douyinContent(_ author: InvestorMoodAuthor?) -> some View {
         if let author {
             VStack(spacing: 0) {
-                authorHeader(author)
-                    .onGeometryChange(for: CGFloat.self, of: { $0.size.height.rounded(.up) }) {
-                        headerHeights[author.id] = $0
+                VStack(spacing: 0) {
+                    authorHeader(author)
+                    if let message = store.investorMoodErrorMessage {
+                        Button {
+                            Task { await store.refreshInvestorMood(force: true) }
+                        } label: {
+                            Label(store.isLoadingInvestorMood ? "正在更新今日视频" : "\(message) · 重试", systemImage: "arrow.clockwise")
+                                .font(.caption)
+                                .frame(minHeight: 44)
+                        }
+                        .disabled(store.isLoadingInvestorMood)
                     }
-                    .id(author.id)
+                }
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.height.rounded(.up) }) {
+                    headerHeights[author.id] = $0
+                }
+                .id(author.id)
                 pager
             }
         } else {
@@ -202,7 +214,7 @@ struct RetailInvestorView: View {
     private var emptyState: some View {
         ScrollView {
             Group {
-                if store.isLoadingInvestorMood {
+                if store.isLoadingInvestorMood || (store.investorMoodErrorMessage == nil && !store.hasTodaysBoard) {
                     ProgressView("正在读取今日视频")
                 } else if let message = store.investorMoodErrorMessage {
                     VStack(spacing: 4) {
@@ -377,15 +389,10 @@ private struct InvestorMoodOriginalVideoButton: View {
 }
 
 struct InvestorMoodVideoDetailSheet: View {
-    private static let playbackPreparationTimeout: Duration = .seconds(6)
-
     let item: InvestorMoodItem
     @Environment(\.dismissAppModal) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    @State private var player = AVPlayer()
-    @State private var isPlaybackReady = false
-    @State private var playbackFailed = false
-    @State private var playbackAttempt = 0
+    @StateObject private var playback = InvestorMoodPlayback()
 
     var body: some View {
         NavigationStack {
@@ -393,9 +400,9 @@ struct InvestorMoodVideoDetailSheet: View {
                 VStack(alignment: .leading, spacing: 16) {
                     if item.directPlaybackURL != nil {
                         ZStack {
-                            VideoPlayer(player: player)
+                            VideoPlayer(player: playback.player)
 
-                            if !isPlaybackReady {
+                            if playback.phase != .ready {
                                 loadingCover
                                     .transition(.opacity)
                             }
@@ -434,29 +441,35 @@ struct InvestorMoodVideoDetailSheet: View {
             .floatingSheetClose("关闭视频详情", action: close)
         }
         .accessibilityAction(.escape, close)
-        .task(id: "\(item.id)-\(playbackAttempt)") {
-            guard item.directPlaybackURL != nil else { return }
-            await startPlayback()
+        .onChange(of: item.id, initial: true) {
+            if scenePhase == .background { playback.stop() } else { playback.start(item) }
         }
         .onReceive(
             NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime)
                 .receive(on: DispatchQueue.main)
         ) { notification in
-            guard isPlaybackReady, let failed = notification.object as? AVPlayerItem,
-                  failed === player.currentItem else { return }
-            player.pause()
-            player.replaceCurrentItem(with: nil)
-            isPlaybackReady = false
-            playbackFailed = true
+            if let failed = notification.object as? AVPlayerItem { playback.failed(failed) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+            .receive(on: DispatchQueue.main)) { note in
+            guard let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  AVAudioSession.RouteChangeReason(rawValue: reason) == .oldDeviceUnavailable else { return }
+            playback.pause()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)
+            .receive(on: DispatchQueue.main)) { note in
+            guard let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  AVAudioSession.InterruptionType(rawValue: type) == .began else { return }
+            playback.pause()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { player.pause() }
+            if phase == .background { playback.pause() }
         }
-        .onDisappear { player.pause() }
+        .onDisappear { playback.stop() }
     }
 
     private func close() {
-        player.pause()
+        playback.stop()
         dismiss?()
     }
 
@@ -487,76 +500,104 @@ struct InvestorMoodVideoDetailSheet: View {
             )
 
             VStack(spacing: 10) {
-                if playbackFailed {
+                switch playback.phase {
+                case .failed:
                     Image(systemName: "exclamationmark.circle.fill")
                         .font(.system(size: 28, weight: .medium))
                     Text("视频暂时无法加载")
                         .font(.system(size: 13, weight: .semibold))
                     Button("重试") {
-                        playbackAttempt += 1
+                        playback.start(item)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.white.opacity(0.22))
-                } else {
+                case .idle:
+                    Button("播放视频", systemImage: "play.fill") { playback.start(item) }
+                        .buttonStyle(.bordered)
+                case .loading:
                     ProgressView()
                         .tint(.white)
                     Text("视频加载中")
                         .font(.system(size: 12, weight: .semibold))
+                case .ready:
+                    EmptyView()
                 }
             }
             .foregroundStyle(.white)
         }
     }
 
-    @MainActor
-    private func startPlayback() async {
-        let playbackURLs = [item.playbackURL, item.directPlaybackURL]
-            .compactMap { $0 }
-            .reduce(into: [URL]()) { result, url in
-                if !result.contains(url) { result.append(url) }
-            }
-        guard !playbackURLs.isEmpty else {
-            playbackFailed = true
-            return
-        }
+}
 
-        isPlaybackReady = false
-        playbackFailed = false
-        for url in playbackURLs {
-            if await preparePlayback(from: url) {
-                return
-            }
-            guard !Task.isCancelled else { return }
-        }
-        playbackFailed = true
+@MainActor
+private final class InvestorMoodPlayback: ObservableObject {
+    enum Phase { case idle, loading, ready, failed }
+    @Published private(set) var phase: Phase = .idle
+    let player = AVPlayer()
+    private var directURL: URL?
+    private var statusObservation: NSKeyValueObservation?
+    private var timeout: Task<Void, Never>?
+
+    func start(_ source: InvestorMoodItem) {
+        stop()
+        guard let direct = source.directPlaybackURL else { return }
+        let first = source.playbackURL ?? direct
+        directURL = direct != first ? direct : nil
+        prepare(first)
     }
 
-    @MainActor
-    private func preparePlayback(from url: URL) async -> Bool {
-        let playerItem = AVPlayerItem(url: url)
-        playerItem.preferredForwardBufferDuration = 1
-        player.automaticallyWaitsToMinimizeStalling = true
-        player.replaceCurrentItem(with: playerItem)
+    private func prepare(_ url: URL) {
+        let item = AVPlayerItem(url: url)
+        item.preferredForwardBufferDuration = 1
+        phase = .loading
+        player.replaceCurrentItem(with: item)
+        statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+            DispatchQueue.main.async { [weak self] in self?.statusChanged(item) }
+        }
+        timeout = Task { [weak self, weak item] in
+            try? await Task.sleep(for: .seconds(6))
+            guard !Task.isCancelled, let self, let item else { return }
+            if item.status == .readyToPlay { statusChanged(item) } else { failed(item) }
+        }
         player.play()
+    }
 
-        let deadline = ContinuousClock.now.advanced(by: Self.playbackPreparationTimeout)
-        while !Task.isCancelled, ContinuousClock.now < deadline {
-            if playerItem.status == .failed {
-                break
-            }
-            if playerItem.status == .readyToPlay {
-                withAnimation(.easeOut(duration: 0.18)) {
-                    isPlaybackReady = true
-                }
-                return true
-            }
-            try? await Task.sleep(for: .milliseconds(100))
+    private func statusChanged(_ item: AVPlayerItem) {
+        guard item === player.currentItem else { return }
+        switch item.status {
+        case .readyToPlay:
+            timeout?.cancel()
+            timeout = nil
+            directURL = nil
+            withAnimation(.easeOut(duration: 0.18)) { phase = .ready }
+        case .failed: failed(item)
+        default: break
         }
-        if player.currentItem === playerItem {
-            player.pause()
-            player.replaceCurrentItem(with: nil)
+    }
+
+    func failed(_ item: AVPlayerItem) {
+        guard item === player.currentItem else { return }
+        let next = directURL
+        stop()
+        if let next {
+            prepare(next)
+        } else {
+            phase = .failed
         }
-        return false
+    }
+
+    func pause() {
+        if phase == .loading { stop() } else { player.pause() }
+    }
+
+    func stop() {
+        timeout?.cancel()
+        timeout = nil
+        statusObservation = nil
+        directURL = nil
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        phase = .idle
     }
 }
 
@@ -565,16 +606,22 @@ struct InvestorMoodVideoDetailSheet: View {
 final class InvestorMoodStore {
     private(set) var investorMoodErrorMessage: String?
     private(set) var isLoadingInvestorMood = false
-    private var investorMood: InvestorMoodBoard?
+    private var boardDay: DateInterval?
     private var loadedAuthors: [InvestorMoodAuthor] = []
     private var investorMoodLoadedAt: Date?
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
     private let investorMoodLoader: () async throws -> InvestorMoodBoard
     private let service: MarketService
     let xiaohongshu: XiaohongshuMoodStore
 
     var authors: [InvestorMoodAuthor] {
-        guard let investorMood, InvestorMoodFormat.isToday(investorMood.generatedAt) else { return [] }
+        guard hasTodaysBoard else { return [] }
         return loadedAuthors
+    }
+
+    var hasTodaysBoard: Bool {
+        let now = Date.now
+        return boardDay.map { $0.start <= now && now < $0.end } ?? false
     }
 
     init(
@@ -588,26 +635,37 @@ final class InvestorMoodStore {
     }
 
     func refreshInvestorMood(force: Bool = false) async {
-        guard !isLoadingInvestorMood else { return }
-        if !force, let investorMoodLoadedAt,
-           Date().timeIntervalSince(investorMoodLoadedAt) < 60,
-           !authors.isEmpty {
-            return
-        }
+        guard !Task.isCancelled else { return }
+        if let refreshTask { await refreshTask.value; return }
+        if !force, hasTodaysBoard, investorMoodErrorMessage == nil, let investorMoodLoadedAt,
+           Date().timeIntervalSince(investorMoodLoadedAt) < 60 { return }
+        let task = Task { await loadInvestorMood() }
+        refreshTask = task
+        await task.value
+    }
+
+    private func loadInvestorMood() async {
         isLoadingInvestorMood = true
-        defer { isLoadingInvestorMood = false }
+        defer {
+            isLoadingInvestorMood = false
+            refreshTask = nil
+        }
         do {
             let mood = try await investorMoodLoader()
-            guard !Task.isCancelled else { return }
-            let previousIDs = Set(investorMood?.items.map(\.id) ?? [])
+            let now = Date.now
+            guard let day = InvestorMoodFormat.shanghaiDay(mood.generatedAt), day.start <= now, now < day.end else {
+                investorMoodErrorMessage = "今日视频数据尚未更新"
+                return
+            }
+            let previousIDs = Set(loadedAuthors.lazy.flatMap { $0.videos.lazy.map(\.id) })
             var videosByAuthor = Dictionary(grouping: mood.items, by: \.authorId)
             loadedAuthors = mood.items.compactMap { video in
                 videosByAuthor.removeValue(forKey: video.authorId).map { videos in
                     InvestorMoodAuthor(id: video.authorId, nickname: video.nickname, videos: videos)
                 }
             }
-            investorMood = mood
-            investorMoodLoadedAt = Date()
+            boardDay = day
+            investorMoodLoadedAt = now
             investorMoodErrorMessage = nil
             Task { await service.prewarmInvestorMoodVideos(mood.items.filter { !previousIDs.contains($0.id) }) }
         } catch is CancellationError {
@@ -627,11 +685,11 @@ private extension String {
 }
 
 private enum InvestorMoodFormat {
-    static func isToday(_ value: String) -> Bool {
-        guard let date = isoDate(value) else { return false }
+    static func shanghaiDay(_ value: String) -> DateInterval? {
+        guard let date = isoDate(value) else { return nil }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
-        return calendar.isDateInToday(date)
+        return calendar.dateInterval(of: .day, for: date)
     }
 
     static func relativeTime(_ value: String) -> String {

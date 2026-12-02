@@ -142,11 +142,13 @@ private struct IndustryPanoramaService {
         self.session = session
     }
 
-    func industries(onCached: @escaping @MainActor ([IndustryPayload]) -> Void) async throws -> [IndustryPayload] {
+    func industries(onCached: (@MainActor ([IndustryPayload]) -> Void)?) async throws -> [IndustryPayload] {
         let url = baseURL.appending(path: "api/ios/v1/industries/panorama")
         var request = URLRequest(url: url, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 8)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        return try await loadDisplayPage(request: request, session: session, onCached: onCached) { data in
+        return try await loadDisplayPage(
+            request: request, session: session, unchangedWriteInterval: 300, onCached: onCached
+        ) { data in
             let payload = try JSONDecoder().decode(IndustryPanoramaResponse.self, from: data)
             guard payload.success, !payload.data.industries.isEmpty else { throw APIError.invalidResponse }
             return payload.data.industries
@@ -180,9 +182,10 @@ enum IndustryDataPresentation {
         return "\(pieces[0])年\(month)月"
     }
 
-    static func monthlyChange(_ months: [IndustryPayload.AutoSales.Month], isNEV: Bool) -> Double? {
-        let ordered = months.sorted { $0.period < $1.period }
-        guard let latest = ordered.last, let previous = ordered.dropLast().last,
+    static func monthlyChange(
+        latest: IndustryPayload.AutoSales.Month, previous: IndustryPayload.AutoSales.Month?, isNEV: Bool
+    ) -> Double? {
+        guard let previous,
               let end = monthIndex(latest.period), let start = monthIndex(previous.period), end - start == 1 else { return nil }
         let currentValue = isNEV ? latest.nevSales : latest.totalSales
         let previousValue = isNEV ? previous.nevSales : previous.totalSales
@@ -225,6 +228,12 @@ struct IndustryPanoramaView: View {
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var lastLoadedAt: Date?
+    @State private var retryAttempt = 0
+
+    private struct LoadID: Equatable {
+        let active: Bool
+        let retry: Int
+    }
 
     private var selectedIndustry: IndustryPayload? {
         industries.first(where: { $0.id == selectedID })
@@ -255,7 +264,7 @@ struct IndustryPanoramaView: View {
                         } description: {
                             Text(errorMessage ?? "暂时没有可展示的行业数据")
                         } actions: {
-                            Button("重新加载") { Task { await load() } }
+                            Button("重新加载", action: retry)
                         }
                         .frame(minHeight: 360)
                     }
@@ -264,17 +273,16 @@ struct IndustryPanoramaView: View {
         }
         .background(IndustryPalette.canvas)
         .tint(IndustryPalette.accent)
-        .onChange(of: selectedID) { _, _ in selectedStageID = nil }
-        .task(id: rootTabIsActive && scenePhase == .active) {
+        .task(id: LoadID(active: rootTabIsActive && scenePhase == .active, retry: retryAttempt)) {
             guard rootTabIsActive, scenePhase == .active else { return }
-            if let lastLoadedAt, Date().timeIntervalSince(lastLoadedAt) < 300 { return }
+            if errorMessage == nil, let lastLoadedAt, Date().timeIntervalSince(lastLoadedAt) < 300 { return }
             await load()
         }
     }
 
     private func industryPicker(_ selected: IndustryPayload) -> some View {
         Menu {
-            Picker("行业", selection: $selectedID) {
+            Picker("行业", selection: Binding(get: { selectedID }, set: selectIndustry)) {
                 ForEach(industries) { industry in
                     Label(industry.title, systemImage: industry.icon).tag(Optional(industry.id))
                 }
@@ -362,18 +370,18 @@ struct IndustryPanoramaView: View {
     private func industryPage(_ industry: IndustryPayload, page: IndustryPane) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                if let errorMessage {
-                    Button {
-                        Task { await load() }
-                    } label: {
-                        Label(isLoading ? "正在重新加载" : "\(errorMessage) · 重试", systemImage: "arrow.clockwise")
+                if isLoading {
+                    Label("正在更新行业数据", systemImage: "arrow.clockwise")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else if let errorMessage {
+                    Button(action: retry) {
+                        Label("\(errorMessage) · 重试", systemImage: "arrow.clockwise")
                             .font(.footnote.weight(.medium))
                             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(IndustryPalette.accent)
-                    .disabled(isLoading)
                 }
                 paneContent(industry, page: page)
             }
@@ -402,22 +410,48 @@ struct IndustryPanoramaView: View {
         }
     }
 
-    @MainActor private func load() async {
+    private func selectIndustry(_ id: String?) {
+        guard selectedID != id else { return }
+        selectedStageID = nil
+        selectedID = id
+    }
+
+    private func apply(_ loaded: [IndustryPayload]) {
+        let selected = loaded.first(where: { $0.id == selectedID }) ?? loaded.first
+        selectIndustry(selected?.id)
+        if let selectedStageID, selected?.chain.contains(where: { $0.id == selectedStageID }) != true {
+            self.selectedStageID = nil
+        }
+        industries = loaded
+    }
+
+    private func retry() {
+        guard !isLoading else { return }
         isLoading = true
-        defer { isLoading = false }
+        retryAttempt += 1
+    }
+
+    @MainActor private func load() async {
+        guard !Task.isCancelled else { return }
+        isLoading = true
+        defer { if !Task.isCancelled { isLoading = false } }
         do {
-            let loaded = try await IndustryPanoramaService().industries { cached in
-                guard industries.isEmpty else { return }
-                industries = cached
-                selectedID = cached.first?.id
+            let service = IndustryPanoramaService()
+            let loaded: [IndustryPayload]
+            if industries.isEmpty {
+                loaded = try await service.industries { cached in
+                    guard !Task.isCancelled, industries.isEmpty else { return }
+                    apply(cached)
+                }
+            } else {
+                loaded = try await service.industries(onCached: nil)
             }
             guard !Task.isCancelled else { return }
-            industries = loaded
+            apply(loaded)
             lastLoadedAt = Date()
-            if selectedID == nil || !loaded.contains(where: { $0.id == selectedID }) { selectedID = loaded.first?.id }
             errorMessage = nil
         } catch {
-            guard !Task.isCancelled, (error as? URLError)?.code != .cancelled else { return }
+            guard !Task.isCancelled else { return }
             errorMessage = NetworkErrorPresentation.message(for: error)
         }
     }
@@ -429,8 +463,10 @@ private struct IndustryOverview: View {
     let industry: IndustryPayload
     @State private var showsMonthly = true
     @State private var salesMetric: AutoSalesMetric = .nev
-    private var months: [IndustryPayload.AutoSales.Month] { (industry.autoSales?.monthly ?? []).sorted { $0.period < $1.period } }
-    private var history: [IndustryPayload.HistoryPoint] { (industry.history ?? []).sorted { $0.year < $1.year } }
+    // The catalog requires strictly increasing periods for both time series.
+    private var months: [IndustryPayload.AutoSales.Month] { industry.autoSales?.monthly ?? [] }
+    private var history: [IndustryPayload.HistoryPoint] { industry.history ?? [] }
+    private var displaysMonthly: Bool { !months.isEmpty && (showsMonthly || history.count < 2) }
     private var isNEV: Bool { salesMetric == .nev }
 
     var body: some View {
@@ -452,7 +488,7 @@ private struct IndustryOverview: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            if months.isEmpty || !showsMonthly {
+            if !displaysMonthly {
                 IndustrySourceNote(source: industry.scale.source, period: industry.scale.period)
             }
             if !industry.anchors.isEmpty {
@@ -478,7 +514,7 @@ private struct IndustryOverview: View {
 
     private var summary: some View {
         Group {
-            if showsMonthly, let sales = industry.autoSales, let latest = months.last {
+            if displaysMonthly, let sales = industry.autoSales, let latest = months.last {
                 monthlyHeadline(sales, latest: latest)
             } else {
                 IndustryHeadline(
@@ -530,7 +566,8 @@ private struct IndustryOverview: View {
             layout {
                 IndustrySecondaryMetric(
                     title: "销量环比",
-                    value: IndustryDataPresentation.monthlyChange(months, isNEV: isNEV).map(IndustryDataPresentation.signedPercent) ?? "—"
+                    value: IndustryDataPresentation.monthlyChange(latest: latest, previous: months.dropLast().last, isNEV: isNEV)
+                        .map(IndustryDataPresentation.signedPercent) ?? "—"
                 )
                 IndustrySecondaryMetric(title: "新能源渗透率", value: latest.nevPenetrationRate.formatted(.number.precision(.fractionLength(1))) + "%")
             }
@@ -553,7 +590,7 @@ private struct IndustryOverview: View {
                     }
                 }
             }
-            if showsMonthly && !months.isEmpty, let sales = industry.autoSales {
+            if displaysMonthly, let sales = industry.autoSales {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(sales.period).font(.subheadline.weight(.medium))
@@ -567,14 +604,16 @@ private struct IndustryOverview: View {
                     .font(.subheadline.weight(.medium))
                     .accessibilityIdentifier("industry-sales-metric")
                 }
-                IndustryTrendChart(points: months.map {
-                    IndustryTrendPoint(id: $0.period, label: String($0.period.suffix(2)) + "月", value: isNEV ? $0.nevSales : $0.totalSales)
+                let spansYears = months.first?.period.prefix(4) != months.last?.period.prefix(4)
+                IndustryTrendChart(points: months.map { month in
+                    let label = spansYears ? month.period : String(month.period.suffix(2)) + "月"
+                    return IndustryTrendPoint(id: month.period, label: label, value: isNEV ? month.nevSales : month.totalSales)
                 }, unit: sales.unit)
                 IndustrySourceNote(source: sales.source, period: sales.period)
-            } else if history.count > 1 {
+            } else if history.count > 1, let first = history.first, let last = history.last {
                 let parts = IndustryMetricParts(industry.scale.value)
                 HStack(alignment: .firstTextBaseline) {
-                    Text("\(history.first!.year.description)—\(history.last!.year.description)")
+                    Text(verbatim: "\(first.year)—\(last.year)")
                     Spacer()
                     Text("单位：\(parts.unit)")
                 }
@@ -655,7 +694,7 @@ private struct IndustryTrendPoint: Identifiable {
 private struct IndustryTrendChart: View {
     let points: [IndustryTrendPoint]
     let unit: String
-    private var ceiling: Double { max(1, (points.map(\.value).max() ?? 1) * 1.25) }
+    private var ceiling: Double { max(1, (points.lazy.map(\.value).max() ?? 1) * 1.25) }
 
     var body: some View {
         Chart(points) { point in
@@ -667,7 +706,7 @@ private struct IndustryTrendChart: View {
                         .font(.caption.weight(.medium)).monospacedDigit()
                         .foregroundStyle(point.id == points.last?.id ? IndustryPalette.accent : .secondary)
                 }
-                .accessibilityLabel(point.label)
+                .accessibilityLabel(IndustryDataPresentation.monthLabel(point.id))
                 .accessibilityValue(point.value.formatted() + unit)
         }
         .chartYScale(domain: 0...ceiling)
@@ -726,7 +765,10 @@ private struct IndustryChain: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
             IndustrySectionHeading(title: "产业链结构", subtitle: "从供给到应用，共 \(industry.chain.count) 个环节。")
-            ForEach(Array(industry.chain.enumerated()), id: \.element.id) { index, group in
+            let companyCounts = industry.companies.reduce(into: [String: Int]()) { counts, company in
+                if let stage = company.stageID { counts[stage, default: 0] += 1 }
+            }
+            ForEach(industry.chain.indices.lazy.map { (index: $0, group: industry.chain[$0]) }, id: \.group.id) { index, group in
                 HStack(alignment: .top, spacing: 16) {
                     VStack(spacing: 10) {
                         Text(String(format: "%02d", index + 1))
@@ -742,12 +784,12 @@ private struct IndustryChain: View {
                             Text(group.title).font(.title3.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
                         }
                         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 12) {
-                            ForEach(Array(group.items.enumerated()), id: \.offset) { _, item in
-                                Text(item).font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
+                            ForEach(group.items.indices, id: \.self) { index in
+                                Text(group.items[index]).font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                         }
-                        let count = industry.companies.filter { $0.stageID == group.id }.count
+                        let count = companyCounts[group.id, default: 0]
                         if count > 0 {
                             Button { onShowCompanies(group.id) } label: {
                                 HStack {
@@ -755,7 +797,7 @@ private struct IndustryChain: View {
                                     Image(systemName: "arrow.right")
                                 }
                                 .font(.subheadline.weight(.medium))
-                                .frame(minHeight: 40)
+                                .frame(minHeight: 44)
                             }
                             .buttonStyle(.plain).foregroundStyle(IndustryPalette.accent)
                         }
@@ -772,21 +814,25 @@ private struct IndustryChain: View {
 private struct IndustryCompanies: View {
     let industry: IndustryPayload
     @Binding var selectedStageID: String?
-    private var companies: [IndustryPayload.Company] {
-        guard let selectedStageID else { return industry.companies }
-        return industry.companies.filter { $0.stageID == selectedStageID }
-    }
 
     var body: some View {
+        let companies = selectedStageID.map { stage in industry.companies.filter { $0.stageID == stage } } ?? industry.companies
         VStack(alignment: .leading, spacing: 20) {
             IndustrySectionHeading(title: "代表企业", subtitle: "按产业链环节查看，共收录 \(industry.companies.count) 家。")
-            ScrollView(.horizontal) {
-                HStack(spacing: 8) {
-                    stageButton("全部", id: nil)
-                    ForEach(industry.chain) { group in stageButton(group.level, id: group.id) }
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal) {
+                    HStack(spacing: 8) {
+                        stageButton("全部", id: nil).id(nil as String?)
+                        ForEach(industry.chain) { group in
+                            stageButton(group.level, id: group.id).id(Optional(group.id))
+                        }
+                    }
+                }
+                .scrollIndicators(.hidden)
+                .onChange(of: selectedStageID, initial: true) { _, selected in
+                    proxy.scrollTo(selected, anchor: .center)
                 }
             }
-            .scrollIndicators(.hidden)
             LazyVStack(spacing: 0) {
                 ForEach(companies) { company in
                     HStack(alignment: .top, spacing: 13) {
@@ -827,7 +873,7 @@ private struct IndustryCompanies: View {
         Button { selectedStageID = id } label: {
             Text(title).font(.subheadline.weight(selectedStageID == id ? .semibold : .regular))
                 .foregroundStyle(selectedStageID == id ? IndustryPalette.canvas : .primary)
-                .padding(.horizontal, 17).frame(minHeight: 40)
+                .padding(.horizontal, 17).frame(minHeight: 44)
                 .background(selectedStageID == id ? IndustryPalette.accent : IndustryPalette.panel, in: Capsule())
         }
         .buttonStyle(.plain).accessibilityAddTraits(selectedStageID == id ? .isSelected : [])
