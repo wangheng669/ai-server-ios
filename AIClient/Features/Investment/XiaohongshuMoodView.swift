@@ -20,7 +20,14 @@ struct XiaohongshuMoodView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var destination: Destination?
 
+    private var updatedSelection: XiaohongshuMoodNote? {
+        guard case .note(let open) = destination else { return nil }
+        return store.page?.board.notes.first { $0.id == open.id }
+    }
+
     var body: some View {
+        let visible = isActive && scenePhase == .active
+        let previews = visible ? store.previewNotes : []
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if let errorMessage = store.errorMessage {
@@ -37,7 +44,11 @@ struct XiaohongshuMoodView: View {
                     ForEach(page.days) { day in
                         dayHeading(day)
                         ForEach(day.notes) { note in
+                            let shouldPreview = previews.contains(note) && (destination == nil || destination?.id == note.id)
                             noteRow(note)
+                                .task(id: shouldPreview ? note : nil, priority: .utility) {
+                                    if shouldPreview { _ = try? await store.detail(for: note) }
+                                }
                             Divider()
                         }
                     }
@@ -63,11 +74,12 @@ struct XiaohongshuMoodView: View {
             case .note(let note):
                 XiaohongshuNoteReader(
                     note: note,
-                    initialDetail: store.cachedNote(id: note.id),
-                    load: { try await store.note(id: note.id) }
+                    initialDetail: store.cachedNote(for: note),
+                    load: { try await store.detail(for: note) }
                 ) {
                     destination = nil
                 }
+                .id(note)
                 .readingSheetPresentation()
             case .history:
                 if let board = store.page?.board {
@@ -77,8 +89,13 @@ struct XiaohongshuMoodView: View {
                 }
             }
         }
-        .task(id: isActive && scenePhase == .active) {
-            guard isActive, scenePhase == .active else { return }
+        .onChange(of: updatedSelection) { _, updated in
+            guard let updated, case .note(let open) = destination,
+                  open.id == updated.id, open != updated else { return }
+            destination = .note(updated)
+        }
+        .task(id: visible) {
+            guard visible else { return }
             await refreshWhileVisible()
         }
     }
@@ -137,7 +154,6 @@ struct XiaohongshuMoodView: View {
 
     private func noteRow(_ note: XiaohongshuMoodNote) -> some View {
         Button {
-            Task { _ = try? await store.note(id: note.id) }
             destination = .note(note)
         } label: {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -205,9 +221,20 @@ final class XiaohongshuMoodStore {
         }
     }
 
-    private struct CachedNote {
+    fileprivate struct CachedNote {
         let detail: XiaohongshuNoteDetail
         let loadedAt: Date
+
+        var isFresh: Bool {
+            guard let media = detail.details else { return Date().timeIntervalSince(loadedAt) < 30 }
+            let lifetime: TimeInterval = media.kind == "video" && media.videoURL == nil ? 30 : 120
+            return Date().timeIntervalSince(loadedAt) < lifetime
+        }
+    }
+
+    private struct NoteRequest {
+        let task: Task<XiaohongshuNoteDetail, Error>
+        var consumers: Set<UUID>
     }
 
     fileprivate private(set) var page: Page?
@@ -217,10 +244,16 @@ final class XiaohongshuMoodStore {
     private let service: MarketService
     private let cacheKey: String
     @ObservationIgnored private var checkedLocalPage = false
-    @ObservationIgnored private var refreshedAt: Date?
+    @ObservationIgnored private var snapshotSavedAt = Date.distantPast
+    private var refreshedAt: Date?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
-    @ObservationIgnored private var noteTasks: [String: Task<XiaohongshuNoteDetail, Error>] = [:]
-    @ObservationIgnored private var notes: [String: CachedNote] = [:]
+    @ObservationIgnored private var noteRequests: [XiaohongshuMoodNote: NoteRequest] = [:]
+    @ObservationIgnored private var notes: [XiaohongshuMoodNote: CachedNote] = [:]
+
+    fileprivate var previewNotes: [XiaohongshuMoodNote] {
+        guard let page, let refreshedAt, Date().timeIntervalSince(refreshedAt) < 60 else { return [] }
+        return Array(page.board.notes.prefix(2))
+    }
 
     init(service: MarketService) {
         self.service = service
@@ -248,19 +281,22 @@ final class XiaohongshuMoodStore {
                 XiaohongshuMoodBoard.self, key: cacheKey, maximumAge: 86_400
             ) {
                 page = Page(board: saved.value)
+                snapshotSavedAt = saved.savedAt
                 isShowingCachedPage = true
-                prewarmNotes(saved.value)
             }
         }
         do {
             let fresh = try await response
             let now = Date()
-            if page?.board != fresh { page = Page(board: fresh) }
+            let changed = page?.board != fresh
+            if changed { page = Page(board: fresh) }
             refreshedAt = now
             errorMessage = nil
             isShowingCachedPage = false
-            prewarmNotes(fresh)
-            await DisplaySnapshotCache.pages.save(fresh, key: cacheKey, at: now)
+            if changed || now.timeIntervalSince(snapshotSavedAt) >= 300 {
+                await DisplaySnapshotCache.pages.save(fresh, key: cacheKey, at: now)
+                snapshotSavedAt = now
+            }
         } catch is CancellationError {
             return
         } catch {
@@ -268,34 +304,46 @@ final class XiaohongshuMoodStore {
         }
     }
 
-    func cachedNote(id: String) -> XiaohongshuNoteDetail? {
-        guard let cached = notes[id] else { return nil }
-        let lifetime: TimeInterval = cached.detail.details == nil ? 30 : 120
-        return Date().timeIntervalSince(cached.loadedAt) < lifetime ? cached.detail : nil
+    fileprivate func cachedNote(for note: XiaohongshuMoodNote) -> CachedNote? {
+        notes[note]
     }
 
-    func note(id: String) async throws -> XiaohongshuNoteDetail {
-        if let cached = cachedNote(id: id) { return cached }
-        if let task = noteTasks[id] { return try await task.value }
-
-        let task = Task { try await service.xiaohongshuNote(id: id) }
-        noteTasks[id] = task
-        defer { noteTasks[id] = nil }
-        let detail = try await task.value
-        if notes.count >= 24, let oldest = notes.min(by: { $0.value.loadedAt < $1.value.loadedAt }) {
-            notes[oldest.key] = nil
+    fileprivate func detail(for note: XiaohongshuMoodNote) async throws -> XiaohongshuNoteDetail {
+        try Task.checkCancellation()
+        if let cached = notes[note], cached.isFresh { return cached.detail }
+        let consumer = UUID()
+        let task: Task<XiaohongshuNoteDetail, Error>
+        if let existing = noteRequests[note]?.task {
+            noteRequests[note]?.consumers.insert(consumer)
+            task = existing
+        } else {
+            task = Task { try await fetchDetail(for: note) }
+            noteRequests[note] = NoteRequest(task: task, consumers: [consumer])
         }
-        notes[id] = CachedNote(detail: detail, loadedAt: Date())
+        defer { release(consumer, for: note) }
+        let detail = try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            Task { @MainActor in self.release(consumer, for: note) }
+        }
+        try Task.checkCancellation()
         return detail
     }
 
-    private func prewarmNotes(_ board: XiaohongshuMoodBoard) {
-        let ids = board.notes.prefix(3).map(\.id)
-        Task(priority: .utility) {
-            await runWithLimitedConcurrency(ids, maximumConcurrentRequests: 2) { [weak self] id in
-                _ = try? await self?.note(id: id)
-            }
+    private func release(_ consumer: UUID, for note: XiaohongshuMoodNote) {
+        guard noteRequests[note]?.consumers.remove(consumer) != nil,
+              noteRequests[note]?.consumers.isEmpty == true else { return }
+        noteRequests.removeValue(forKey: note)?.task.cancel()
+    }
+
+    private func fetchDetail(for note: XiaohongshuMoodNote) async throws -> XiaohongshuNoteDetail {
+        let detail = try await service.xiaohongshuNote(id: note.id)
+        try Task.checkCancellation()
+        if notes[note] == nil, notes.count >= 24, let oldest = notes.min(by: { $0.value.loadedAt < $1.value.loadedAt }) {
+            notes[oldest.key] = nil
         }
+        notes[note] = CachedNote(detail: detail, loadedAt: Date())
+        return detail
     }
 }
 
@@ -457,17 +505,17 @@ private struct XiaohongshuCaptureHistory: View {
 
 private struct XiaohongshuNoteReader: View {
     let note: XiaohongshuMoodNote
-    let initialDetail: XiaohongshuNoteDetail?
+    let initialDetail: XiaohongshuMoodStore.CachedNote?
     let load: () async throws -> XiaohongshuNoteDetail
     let onClose: () -> Void
 
     @State private var loadedDetail: XiaohongshuNoteDetail?
-    @State private var failed = false
+    @State private var loadError: String?
     @State private var openFailed = false
     @State private var retry = 0
     @State private var contentHeight: CGFloat = 230
 
-    private var detail: XiaohongshuNoteDetail? { loadedDetail ?? initialDetail }
+    private var detail: XiaohongshuNoteDetail? { loadedDetail ?? initialDetail?.detail }
 
     var body: some View {
         ScrollView {
@@ -478,22 +526,27 @@ private struct XiaohongshuNoteReader: View {
                         .accessibilityAddTraits(.isHeader)
                 }
                 if let detail {
+                    if loadedDetail == nil, initialDetail?.isFresh == false {
+                        Text("上次读取的内容")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     article(detail)
-                } else if failed {
+                } else if !note.excerpt.isEmpty {
+                    Text(verbatim: note.excerpt)
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                }
+                if let loadError {
                     Button {
-                        failed = false
+                        self.loadError = nil
                         retry += 1
                     } label: {
-                        Label("详情加载失败，重试", systemImage: "arrow.clockwise")
+                        Label("\(loadError) · 重试", systemImage: "arrow.clockwise")
                             .font(.subheadline)
                             .frame(minHeight: 44)
                     }
-                } else {
-                    if !note.excerpt.isEmpty {
-                        Text(verbatim: note.excerpt)
-                            .font(.body)
-                            .foregroundStyle(.secondary)
-                    }
+                } else if detail == nil {
                     ProgressView("正在加载全文")
                         .font(.subheadline)
                 }
@@ -524,7 +577,8 @@ private struct XiaohongshuNoteReader: View {
             } catch is CancellationError {
                 return
             } catch {
-                failed = !Task.isCancelled
+                guard !Task.isCancelled else { return }
+                loadError = NetworkErrorPresentation.message(for: error)
             }
         }
     }

@@ -119,7 +119,7 @@ struct MarketService: Sendable {
 
     func xiaohongshuNote(id: String) async throws -> XiaohongshuNoteDetail {
         let url = baseURL.appending(path: "api/ios/v1/market/dashboard/xiaohongshu-mood/notes").appending(path: id)
-        return try await request(url, as: XiaohongshuNoteResponse.self).data
+        return try await request(url, as: XiaohongshuNoteResponse.self, bypassCache: true).data
     }
 
     func prewarmInvestorMoodVideos(_ items: [InvestorMoodItem]) async {

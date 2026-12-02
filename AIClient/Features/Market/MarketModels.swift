@@ -869,7 +869,7 @@ struct XiaohongshuMoodBoard: Codable, Equatable, Sendable {
     let runs: [XiaohongshuCapture]
 }
 
-struct XiaohongshuMoodNote: Codable, Equatable, Sendable, Identifiable {
+struct XiaohongshuMoodNote: Codable, Hashable, Sendable, Identifiable {
     let id: String
     let title: String
     let hasTitle: Bool

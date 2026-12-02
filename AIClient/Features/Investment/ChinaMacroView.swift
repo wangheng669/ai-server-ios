@@ -2,13 +2,27 @@ import Charts
 import Observation
 import SwiftUI
 
-private func chinaMacroTimestamp(_ date: Date?, includeYear: Bool = true) -> String {
-    guard let date else { return "尚未完成刷新" }
-    let formatter = DateFormatter()
-    formatter.locale = Locale(identifier: "zh_CN")
-    formatter.calendar = Calendar(identifier: .gregorian)
-    formatter.dateFormat = includeYear ? "yyyy-MM-dd HH:mm" : "MM-dd HH:mm"
-    return formatter.string(from: date)
+private func chinaMacroValue(_ value: Double) -> String {
+    value.formatted(.number.precision(.fractionLength(abs(value) >= 100 ? 1 : 2)))
+}
+
+private enum ChinaMacroTimestamp {
+    private static let full = formatter("yyyy-MM-dd HH:mm")
+    private static let short = formatter("MM-dd HH:mm")
+
+    static func string(_ date: Date?, includeYear: Bool = true) -> String {
+        guard let date else { return "尚未完成刷新" }
+        return (includeYear ? full : short).string(from: date)
+    }
+
+    private static func formatter(_ pattern: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = pattern
+        return formatter
+    }
 }
 
 struct ChinaMacroYear: Identifiable, Equatable {
@@ -38,10 +52,6 @@ struct ChinaMacroYear: Identifiable, Equatable {
     var periods: [ChinaMacroMetric: Period] = [:]
 
     var id: Int { year }
-
-    func periodLabel(for metric: ChinaMacroMetric) -> String {
-        periods[metric]?.label ?? "\(year) 年"
-    }
 }
 
 enum ChinaMacroMetric: String, CaseIterable, Identifiable {
@@ -234,7 +244,63 @@ struct ChinaMacroAPIObservation: Decodable {
     }
 }
 
+private struct ChinaMacroSeries {
+    struct Point: Identifiable {
+        let year: Int
+        let value: Double
+        let period: ChinaMacroYear.Period
+        let segment: Int
+
+        var id: Int { year }
+    }
+
+    let points: [Point]
+    let average: Double?
+    let minimum: Double?
+    let maximum: Double?
+    private let indices: [Int: Int]
+
+    init(metric: ChinaMacroMetric, newestFirst years: [ChinaMacroYear]) {
+        var points: [Point] = []
+        var indices: [Int: Int] = [:]
+        for year in years.reversed() {
+            guard let value = metric.value(in: year), let period = year.periods[metric] else { continue }
+            let segment = points.last.flatMap { $0.year == year.year - 1 ? $0.segment : nil } ?? year.year
+            indices[year.year] = points.count
+            points.append(Point(year: year.year, value: value, period: period, segment: segment))
+        }
+        self.points = points
+        self.indices = indices
+        let values = points.lazy.map(\.value)
+        average = points.isEmpty ? nil : values.reduce(0, +) / Double(points.count)
+        minimum = values.min()
+        maximum = values.max()
+    }
+
+    var yearDomain: ClosedRange<Int>? {
+        guard let first = points.first?.year, let last = points.last?.year else { return nil }
+        return first == last ? (first - 1)...(last + 1) : first...last
+    }
+
+    func index(nearest year: Int?) -> Int? {
+        guard let year else { return points.indices.last }
+        if let index = indices[year] { return index }
+        guard let next = points.firstIndex(where: { $0.year > year }) else { return points.indices.last }
+        guard next > 0 else { return next }
+        return year - points[next - 1].year <= points[next].year - year ? next - 1 : next
+    }
+
+    func point(nearest year: Int?) -> Point? {
+        index(nearest: year).map { points[$0] }
+    }
+
+    func isIsolated(_ point: Point) -> Bool {
+        indices[point.year - 1] == nil && indices[point.year + 1] == nil
+    }
+}
+
 struct ChinaMacroSnapshot {
+    fileprivate let series: [ChinaMacroMetric: ChinaMacroSeries]
     let years: [ChinaMacroYear]
     let latestGrowth: ChinaMacroAPIObservation?
     let latestInflation: ChinaMacroAPIObservation?
@@ -250,19 +316,22 @@ struct ChinaMacroService {
         self.appBaseURL = appBaseURL
     }
 
-    func history(onCached: @escaping @MainActor (ChinaMacroSnapshot) -> Void) async throws -> ChinaMacroSnapshot {
+    func history(onCached: (@MainActor (ChinaMacroSnapshot) -> Void)?) async throws -> ChinaMacroSnapshot {
         let url = appBaseURL.appending(path: "api/ios/v1/economy/china-macro")
         var request = URLRequest(url: url, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 8)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         return try await loadDisplayPage(request: request, session: session, onCached: onCached) { data in
             let snapshot = try JSONDecoder().decode(ChinaMacroAPIEnvelope.self, from: data).data
-            let years = Self.merge(snapshot.observations)
+            let newest = snapshot.observations.sorted { $0.periodDate > $1.periodDate }
+            let years = Self.merge(newestFirst: newest)
             guard !years.isEmpty, let generatedAt = Self.parseServerTimestamp(snapshot.generatedAt) else {
                 throw URLError(.cannotParseResponse)
             }
-            let newest = snapshot.observations.sorted { $0.periodDate > $1.periodDate }
+            let series = Dictionary(uniqueKeysWithValues: ChinaMacroMetric.allCases.map {
+                ($0, ChinaMacroSeries(metric: $0, newestFirst: years))
+            })
             return ChinaMacroSnapshot(
-                years: years,
+                series: series, years: years,
                 latestGrowth: newest.first { $0.metricKey == "gdp_growth_recent" },
                 latestInflation: newest.first { $0.metricKey == "inflation_recent" },
                 generatedAt: generatedAt
@@ -276,9 +345,9 @@ struct ChinaMacroService {
         return formatter.date(from: value)
     }
 
-    static func merge(_ observations: [ChinaMacroAPIObservation]) -> [ChinaMacroYear] {
+    private static func merge(newestFirst observations: [ChinaMacroAPIObservation]) -> [ChinaMacroYear] {
         var years: [Int: ChinaMacroYear] = [:]
-        for observation in observations.sorted(by: { $0.periodDate > $1.periodDate }) {
+        for observation in observations {
             guard let year = Int(observation.period.prefix(4)), year >= 2000,
                   let metric = ChinaMacroMetric(rawValue: observation.metricKey) else { continue }
             var item = years[year] ?? ChinaMacroYear(
@@ -342,13 +411,19 @@ struct ChinaMacroService {
 @MainActor
 @Observable
 final class ChinaMacroStore {
-    var years: [ChinaMacroYear] = []
+    private(set) var years: [ChinaMacroYear] = []
+    private var seriesByMetric: [ChinaMacroMetric: ChinaMacroSeries] = [:]
+
+    fileprivate func series(for metric: ChinaMacroMetric) -> ChinaMacroSeries {
+        seriesByMetric[metric] ?? ChinaMacroSeries(metric: metric, newestFirst: [])
+    }
     var isLoading = false
     var loadError = false
     var latestGrowth: ChinaMacroAPIObservation?
     var latestInflation: ChinaMacroAPIObservation?
     var lastUpdatedAt: Date?
     private var lastLoadedAt: Date?
+    @ObservationIgnored private var request: Task<Void, Never>?
     private let service: ChinaMacroService
 
     init(service: ChinaMacroService = ChinaMacroService()) {
@@ -356,19 +431,34 @@ final class ChinaMacroStore {
     }
 
     func loadIfNeeded() async {
-        if let lastLoadedAt, Date().timeIntervalSince(lastLoadedAt) < 300 { return }
+        if request == nil, let lastLoadedAt, Date().timeIntervalSince(lastLoadedAt) < 300 { return }
         await load()
     }
 
     func load() async {
-        guard !isLoading else { return }
+        guard !Task.isCancelled else { return }
+        if let request {
+            await request.value
+            return
+        }
+        let task = Task { await refresh() }
+        request = task
+        await task.value
+    }
+
+    private func refresh() async {
         isLoading = true
         loadError = false
-        defer { isLoading = false }
+        defer {
+            isLoading = false
+            request = nil
+        }
         do {
-            let snapshot = try await service.history { cached in
-                guard self.years.isEmpty else { return }
-                self.apply(cached)
+            let snapshot: ChinaMacroSnapshot
+            if years.isEmpty {
+                snapshot = try await service.history { cached in self.apply(cached) }
+            } else {
+                snapshot = try await service.history(onCached: nil)
             }
             apply(snapshot)
             loadError = years.isEmpty
@@ -381,6 +471,7 @@ final class ChinaMacroStore {
     }
     private func apply(_ snapshot: ChinaMacroSnapshot) {
         years = snapshot.years
+        seriesByMetric = snapshot.series
         latestGrowth = snapshot.latestGrowth
         latestInflation = snapshot.latestInflation
         lastUpdatedAt = snapshot.generatedAt
@@ -442,6 +533,16 @@ struct ChinaMacroView: View {
             LazyVStack(spacing: 14) {
                 sectionPicker
                 header
+                if store.loadError && !store.years.isEmpty {
+                    Button {
+                        Task { await store.load() }
+                    } label: {
+                        Label("更新失败，点按重试", systemImage: "arrow.clockwise")
+                            .font(.caption)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                }
                 if store.isLoading && store.years.isEmpty {
                     ContentLoadingPlaceholder(title: "正在读取宏观数据", layout: .chart)
                 } else if store.loadError && store.years.isEmpty {
@@ -463,6 +564,7 @@ struct ChinaMacroView: View {
         .task(id: rootTabIsActive && scenePhase == .active) {
             guard rootTabIsActive, scenePhase == .active else { return }
             await store.loadIfNeeded()
+            guard !Task.isCancelled else { return }
             if ProcessInfo.processInfo.arguments.contains("--china-macro-household-preview") {
                 presentation = ChinaMacroPresentation(metric: .householdLeverage, year: nil)
             } else if ProcessInfo.processInfo.arguments.contains("--china-macro-confidence-preview") {
@@ -476,21 +578,23 @@ struct ChinaMacroView: View {
                 presentation = ChinaMacroPresentation(metric: .gdpGrowth, year: nil)
             }
         }
-        .onChange(of: section) { _, newSection in
-            if let first = newSection.metrics.first { metric = first }
-            selectedYear = nil
-        }
-        .onChange(of: metric) { _, _ in selectedYear = nil }
         .appSheet(item: $presentation) { item in
             ChinaMacroMetricSheet(
                 metric: item.metric,
-                years: store.years,
+                series: store.series(for: item.metric),
                 initialYear: item.year,
                 updatedAt: store.lastUpdatedAt
             )
                 .appPresentationDetents([.large])
                 .appPresentationCornerRadius(24)
         }
+    }
+
+    private func selectSection(_ newSection: ChinaMacroSection) {
+        guard newSection != section else { return }
+        section = newSection
+        if let first = newSection.metrics.first { metric = first }
+        selectedYear = nil
     }
 
     private var header: some View {
@@ -503,7 +607,7 @@ struct ChinaMacroView: View {
                 systemImage: "calendar"
             )
             if let updatedAt = store.lastUpdatedAt {
-                Label(chinaMacroTimestamp(updatedAt, includeYear: false), systemImage: "arrow.clockwise")
+                Label(ChinaMacroTimestamp.string(updatedAt, includeYear: false), systemImage: "arrow.clockwise")
             }
             if store.isLoading && !store.years.isEmpty {
                 ProgressView().controlSize(.mini)
@@ -520,7 +624,7 @@ struct ChinaMacroView: View {
                 HStack(spacing: 5) {
                     ForEach(ChinaMacroSection.allCases) { item in
                         let selected = section == item
-                        Button { section = item } label: {
+                        Button { selectSection(item) } label: {
                             Text(item.rawValue)
                                 .font(.subheadline.weight(selected ? .semibold : .medium))
                                 .foregroundStyle(selected ? ResearchDesign.accent : .secondary)
@@ -547,7 +651,7 @@ struct ChinaMacroView: View {
     }
 
     private var snapshotBar: some View {
-        let lpr = latest(.mortgageRate)
+        let lpr = store.series(for: .mortgageRate).points.last
         let layout = dynamicTypeSize >= .xxxLarge
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
             : AnyLayout(HStackLayout(alignment: .top, spacing: 4))
@@ -556,8 +660,8 @@ struct ChinaMacroView: View {
             snapshotObservation("CPI 同比", observation: store.latestInflation, tint: ResearchDesign.accent)
             snapshotItem(
                 "五年以上 LPR",
-                value: lpr.flatMap { ChinaMacroMetric.mortgageRate.value(in: $0) },
-                period: lpr?.periodLabel(for: .mortgageRate),
+                value: lpr?.value,
+                period: lpr?.period.label,
                 tint: ResearchDesign.accent
             )
         }
@@ -580,7 +684,7 @@ struct ChinaMacroView: View {
     private func snapshotItem(_ title: String, value: Double?, period: String?, tint: Color) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title).font(.caption2).foregroundStyle(.secondary)
-            Text(value.map { "\(format($0))%" } ?? "—")
+            Text(value.map { "\(chinaMacroValue($0))%" } ?? "—")
                 .font(.title3.weight(.semibold).monospacedDigit())
                 .foregroundStyle(tint)
             Text(period ?? "等待数据")
@@ -655,7 +759,7 @@ struct ChinaMacroView: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 14) {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) { section = target }
+                    withAnimation(.easeInOut(duration: 0.18)) { selectSection(target) }
                 } label: {
                     HStack {
                     Label(target.title, systemImage: icon)
@@ -693,7 +797,7 @@ struct ChinaMacroView: View {
     }
 
     private func metricSummary(_ item: ChinaMacroMetric) -> some View {
-        let latest = latest(item)
+        let latest = store.series(for: item).points.last
         return Button {
             presentation = ChinaMacroPresentation(metric: item, year: latest?.year)
         } label: {
@@ -706,12 +810,12 @@ struct ChinaMacroView: View {
             }
             .font(.caption)
             .foregroundStyle(.secondary)
-            Text(latest.flatMap { item.value(in: $0) }.map { "\(format($0))\(item.unitSuffix)" } ?? "—")
+            Text(latest.map(\.value).map { "\(chinaMacroValue($0))\(item.unitSuffix)" } ?? "—")
                 .font(.system(size: 21, weight: .bold, design: .rounded))
                 .foregroundStyle(item.color)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
-            Text(latest.map { $0.periodLabel(for: item) } ?? "暂无数据")
+            Text(latest?.period.label ?? "暂无数据")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
             }
@@ -722,23 +826,30 @@ struct ChinaMacroView: View {
         .accessibilityHint("打开详细数据")
     }
 
+    @ViewBuilder
     private func sparkline(_ item: ChinaMacroMetric, tint: Color) -> some View {
-        let years = store.years
-            .filter { item.value(in: $0) != nil }
-            .sorted { $0.year < $1.year }
-        return Chart(years) { year in
-            if let value = item.value(in: year) {
-                LineMark(x: .value("年份", year.year), y: .value(item.title, value))
-                    .foregroundStyle(tint)
-                    .interpolationMethod(.monotone)
-                AreaMark(x: .value("年份", year.year), y: .value(item.title, value))
-                    .foregroundStyle(tint.opacity(0.08))
-                    .interpolationMethod(.monotone)
+        let series = store.series(for: item)
+        if let domain = series.yearDomain {
+            Chart(series.points) { point in
+                if series.isIsolated(point) {
+                    PointMark(x: .value("年份", point.year), y: .value(item.title, point.value))
+                        .foregroundStyle(tint)
+                        .symbolSize(12)
+                } else {
+                    LineMark(x: .value("年份", point.year), y: .value(item.title, point.value),
+                             series: .value("连续观测", point.segment))
+                        .foregroundStyle(tint)
+                        .interpolationMethod(.monotone)
+                    AreaMark(x: .value("年份", point.year), y: .value(item.title, point.value),
+                             series: .value("连续观测", point.segment))
+                        .foregroundStyle(tint.opacity(0.08))
+                        .interpolationMethod(.monotone)
+                }
             }
+            .chartXScale(domain: domain)
+            .chartXAxis(.hidden)
+            .chartYAxis(.hidden)
         }
-        .chartXScale(domain: (years.first?.year ?? 2000)...(years.last?.year ?? 2026))
-        .chartXAxis(.hidden)
-        .chartYAxis(.hidden)
     }
 
     private var detail: some View {
@@ -753,7 +864,12 @@ struct ChinaMacroView: View {
         ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 8) {
             ForEach(section.metrics) { item in
-                Button { metric = item } label: {
+                Button {
+                    if metric != item {
+                        metric = item
+                        selectedYear = nil
+                    }
+                } label: {
                     VStack(spacing: 5) {
                         Image(systemName: icon(for: item))
                         Text(item.title)
@@ -772,15 +888,15 @@ struct ChinaMacroView: View {
                     }
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(metric == item ? .isSelected : [])
             }
         }
         }
     }
 
     private var trendCard: some View {
-        let displayed = selectedYear.flatMap { selected in
-            store.years.first { $0.year == selected && metric.value(in: $0) != nil }
-        } ?? latest(metric)
+        let series = store.series(for: metric)
+        let displayed = series.point(nearest: selectedYear)
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -788,15 +904,15 @@ struct ChinaMacroView: View {
                     Text("历史走势 · 单位 \(metric.unitSuffix)").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                if let displayed, let value = metric.value(in: displayed) {
+                if let displayed {
                     Button {
                         presentation = ChinaMacroPresentation(metric: metric, year: displayed.year)
                     } label: {
                     VStack(alignment: .trailing, spacing: 2) {
-                        Text("\(format(value))\(metric.unitSuffix)")
+                        Text("\(chinaMacroValue(displayed.value))\(metric.unitSuffix)")
                             .font(.system(size: 25, weight: .bold, design: .rounded))
                             .foregroundStyle(metric.color)
-                        Text("\(displayed.periodLabel(for: metric)) · 查看详情")
+                        Text("\(displayed.period.label) · 查看详情")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -806,43 +922,42 @@ struct ChinaMacroView: View {
             }
             InteractiveMacroChart(
                 metric: metric,
-                years: store.years,
+                series: series,
                 selectedYear: $selectedYear,
                 height: 235
             )
-            Label("在曲线上左右滑动，数据会自动吸附到最近年份", systemImage: "hand.draw")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+            .id(metric)
         }
         .padding(16)
         .researchPanel()
     }
 
     private var recentValues: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let points = store.series(for: metric).points
+        return VStack(alignment: .leading, spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("历史数据").font(.headline)
-                    Text(historyRangeText)
+                    Text(historyRangeText(points))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Text("展示最近 \(min(metricYears.count, 12)) 年")
+                Text("展示最近 \(min(points.count, 12)) 年")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
             .padding(16)
-            ForEach(Array(metricYears.prefix(12))) { item in
+            ForEach(points.reversed().prefix(12)) { item in
                 Divider().padding(.leading, 16)
                 Button {
                     presentation = ChinaMacroPresentation(metric: metric, year: item.year)
                 } label: {
                     HStack {
-                    Text(item.periodLabel(for: metric))
+                    Text(item.period.label)
                         .font(.subheadline.weight(.semibold))
                     Spacer()
-                    Text(metric.value(in: item).map { "\(format($0))\(metric.unitSuffix)" } ?? "—")
+                    Text("\(chinaMacroValue(item.value))\(metric.unitSuffix)")
                         .font(.system(.subheadline, design: .rounded).weight(.semibold))
                         .foregroundStyle(metric.color)
                     Image(systemName: "chevron.up.chevron.down")
@@ -855,12 +970,12 @@ struct ChinaMacroView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
-            if metricYears.count > 12 {
+            if points.count > 12 {
                 Divider().padding(.leading, 16)
                 Button {
                     presentation = ChinaMacroPresentation(metric: metric, year: nil)
                 } label: {
-                    Label("在弹窗中查看全部 \(metricYears.count) 个年份", systemImage: "calendar.badge.clock")
+                    Label("在弹窗中查看全部 \(points.count) 个年份", systemImage: "calendar.badge.clock")
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
@@ -888,23 +1003,18 @@ struct ChinaMacroView: View {
     }
 
     private var latestYear: Int? { store.years.first?.year }
-    private var metricYears: [ChinaMacroYear] { store.years.filter { metric.value(in: $0) != nil } }
-    private var historyRangeText: String {
-        guard let newest = metricYears.first?.year, let oldest = metricYears.last?.year else { return "暂无年份" }
-        return "共 \(metricYears.count) 年 · \(String(oldest))—\(String(newest))"
+    private func historyRangeText(_ points: [ChinaMacroSeries.Point]) -> String {
+        guard let oldest = points.first?.year, let newest = points.last?.year else { return "暂无年份" }
+        return "共 \(points.count) 年 · \(String(oldest))—\(String(newest))"
     }
     private var updatedAtText: String {
-        chinaMacroTimestamp(store.lastUpdatedAt)
+        ChinaMacroTimestamp.string(store.lastUpdatedAt)
     }
-    private func latest(_ item: ChinaMacroMetric) -> ChinaMacroYear? { store.years.first { item.value(in: $0) != nil } }
 
     private var growthInsight: String {
         "观察经济增长与劳动力市场的长期变化"
     }
 
-    private func format(_ value: Double) -> String {
-        value.formatted(.number.precision(.fractionLength(abs(value) >= 100 ? 1 : 2)))
-    }
 
     private func icon(for metric: ChinaMacroMetric) -> String {
         switch metric {
@@ -930,70 +1040,89 @@ struct ChinaMacroView: View {
 
 private struct InteractiveMacroChart: View {
     let metric: ChinaMacroMetric
-    let years: [ChinaMacroYear]
+    let series: ChinaMacroSeries
     @Binding var selectedYear: Int?
     let height: CGFloat
 
-    private var points: [ChinaMacroYear] {
-        years
-            .filter { metric.value(in: $0) != nil }
-            .sorted { $0.year < $1.year }
-    }
-
-    private var selectedPoint: ChinaMacroYear? {
-        guard let selectedYear else { return nil }
-        return points.min { abs($0.year - selectedYear) < abs($1.year - selectedYear) }
-    }
-
     var body: some View {
+        if let domain = series.yearDomain, let point = series.point(nearest: selectedYear) {
+            VStack(alignment: .leading, spacing: 7) {
+                chart(domain: domain, selected: point)
+                Label("在曲线上左右滑动选择年份", systemImage: "hand.draw")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(metric.title)历史趋势")
+                    .accessibilityValue("\(point.period.label)，\(chinaMacroValue(point.value))\(metric.unitSuffix)")
+                    .accessibilityAdjustableAction { direction in
+                        guard let index = series.index(nearest: selectedYear) else { return }
+                        switch direction {
+                        case .increment where series.points.indices.contains(index + 1):
+                            selectedYear = series.points[index + 1].year
+                        case .decrement where index > 0:
+                            selectedYear = series.points[index - 1].year
+                        default: break
+                        }
+                    }
+            }
+        } else {
+            Text("暂无该指标的历史数据")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, minHeight: height)
+        }
+    }
+
+    private func chart(domain: ClosedRange<Int>, selected: ChinaMacroSeries.Point) -> some View {
         Chart {
-            ForEach(points) { item in
-                if let value = metric.value(in: item) {
+            ForEach(series.points) { point in
+                if series.isIsolated(point) {
+                    PointMark(x: .value("年份", point.year), y: .value(metric.title, point.value))
+                        .foregroundStyle(metric.color)
+                        .symbolSize(28)
+                } else {
                     AreaMark(
-                        x: .value("年份", item.year),
-                        y: .value(metric.title, value)
+                        x: .value("年份", point.year), y: .value(metric.title, point.value),
+                        series: .value("连续观测", point.segment)
                     )
                     .foregroundStyle(
                         LinearGradient(
                             colors: [metric.color.opacity(0.18), metric.color.opacity(0.02)],
-                            startPoint: .top,
-                            endPoint: .bottom
+                            startPoint: .top, endPoint: .bottom
                         )
                     )
                     .interpolationMethod(metric == .mortgageRate ? .stepEnd : .monotone)
-
                     LineMark(
-                        x: .value("年份", item.year),
-                        y: .value(metric.title, value)
+                        x: .value("年份", point.year), y: .value(metric.title, point.value),
+                        series: .value("连续观测", point.segment)
                     )
                     .foregroundStyle(metric.color)
                     .lineStyle(StrokeStyle(lineWidth: 2.6, lineCap: .round, lineJoin: .round))
                     .interpolationMethod(metric == .mortgageRate ? .stepEnd : .monotone)
                 }
             }
-
-            if let selectedPoint, let value = metric.value(in: selectedPoint) {
-                RuleMark(x: .value("选中年份", selectedPoint.year))
-                    .foregroundStyle(metric.color.opacity(0.35))
-                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
-                PointMark(
-                    x: .value("选中年份", selectedPoint.year),
-                    y: .value("选中数值", value)
-                )
+            RuleMark(x: .value("选中年份", selected.year))
+                .foregroundStyle(metric.color.opacity(0.35))
+                .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
+            PointMark(x: .value("选中年份", selected.year), y: .value("选中数值", selected.value))
                 .foregroundStyle(metric.color)
                 .symbolSize(70)
-            }
         }
-        .chartXScale(
-            domain: (points.first?.year ?? 2000)...(points.last?.year ?? 2026),
-            range: .plotDimension(startPadding: 8, endPadding: 8)
-        )
+        .chartXScale(domain: domain, range: .plotDimension(startPadding: 8, endPadding: 8))
         .chartYScale(range: .plotDimension(padding: 6))
         .chartXAxis {
-            AxisMarks(values: .automatic(desiredCount: 5)) {
-                AxisGridLine().foregroundStyle(.secondary.opacity(0.10))
-                AxisTick().foregroundStyle(.secondary.opacity(0.25))
-                AxisValueLabel().font(.caption2)
+            if series.points.count == 1 {
+                AxisMarks(values: [selected.year]) {
+                    AxisValueLabel { Text(String(selected.year)).font(.caption2) }
+                }
+            } else {
+                AxisMarks(values: .automatic(minimumStride: 1.0, desiredCount: 5)) { mark in
+                    AxisGridLine().foregroundStyle(.secondary.opacity(0.10))
+                    AxisTick().foregroundStyle(.secondary.opacity(0.25))
+                    if let year = mark.as(Int.self) {
+                        AxisValueLabel { Text(String(year)).font(.caption2) }
+                    }
+                }
             }
         }
         .chartYAxis {
@@ -1002,64 +1131,45 @@ private struct InteractiveMacroChart: View {
                 AxisValueLabel().font(.caption2)
             }
         }
-        .chartXSelection(value: $selectedYear)
+        .chartXSelection(value: Binding(
+            get: { selectedYear.flatMap { series.point(nearest: $0)?.year } },
+            set: { candidate in
+                guard let candidate, let year = series.point(nearest: candidate)?.year, year != selectedYear else { return }
+                selectedYear = year
+            }
+        ))
         .chartPlotStyle { plot in
-            plot
-                .background(metric.color.opacity(0.025), in: RoundedRectangle(cornerRadius: 8))
+            plot.background(metric.color.opacity(0.025), in: RoundedRectangle(cornerRadius: 8))
         }
         .frame(height: height)
-        .onChange(of: selectedYear) { _, candidate in
-            guard let candidate,
-                  let nearest = points.min(by: { abs($0.year - candidate) < abs($1.year - candidate) }),
-                  nearest.year != candidate else { return }
-            selectedYear = nearest.year
-        }
         .sensoryFeedback(.selection, trigger: selectedYear)
-        .accessibilityLabel("\(metric.title)历史趋势图，可左右滑动选择年份")
     }
 }
 
 private struct ChinaMacroMetricSheet: View {
     @Environment(\.dismissAppModal) private var dismissModal
     let metric: ChinaMacroMetric
-    let years: [ChinaMacroYear]
-    let initialYear: Int?
+    let series: ChinaMacroSeries
     let updatedAt: Date?
     @State private var selectedYear: Int?
 
-    private var points: [ChinaMacroYear] {
-        years
-            .filter { metric.value(in: $0) != nil }
-            .sorted { $0.year < $1.year }
+    init(metric: ChinaMacroMetric, series: ChinaMacroSeries, initialYear: Int?, updatedAt: Date?) {
+        self.metric = metric
+        self.series = series
+        self.updatedAt = updatedAt
+        _selectedYear = State(initialValue: initialYear)
     }
 
-    private var selectedPoint: ChinaMacroYear? {
-        guard let selectedYear else { return points.last }
-        return points.min { abs($0.year - selectedYear) < abs($1.year - selectedYear) }
-    }
-
-    private var selectedIndex: Int? {
-        guard let selectedPoint else { return nil }
-        return points.firstIndex(where: { $0.year == selectedPoint.year })
-    }
+    private var points: [ChinaMacroSeries.Point] { series.points }
+    private var selectedPoint: ChinaMacroSeries.Point? { series.point(nearest: selectedYear) }
 
     private var change: Double? {
-        guard let index = selectedIndex, index > points.startIndex,
-              points[index].periods[metric]?.isCumulative != true,
-              points[index - 1].periods[metric]?.isCumulative != true,
-              let current = metric.value(in: points[index]),
-              let previous = metric.value(in: points[index - 1]) else { return nil }
-        return current - previous
+        guard let index = series.index(nearest: selectedYear), index > 0 else { return nil }
+        let current = points[index]
+        let previous = points[index - 1]
+        guard current.year - previous.year == 1, !current.period.isCumulative, !previous.period.isCumulative else { return nil }
+        return current.value - previous.value
     }
-
-    private var average: Double? {
-        let values = points.compactMap { metric.value(in: $0) }
-        guard !values.isEmpty else { return nil }
-        return values.reduce(0, +) / Double(values.count)
-    }
-
-    private var minimum: Double? { points.compactMap { metric.value(in: $0) }.min() }
-    private var maximum: Double? { points.compactMap { metric.value(in: $0) }.max() }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1083,7 +1193,6 @@ private struct ChinaMacroMetricSheet: View {
                 .padding(12)
         }
         .background(Color(uiColor: .systemBackground))
-        .onAppear { selectedYear = initialYear ?? points.last?.year }
     }
 
     private var metricIntro: some View {
@@ -1096,7 +1205,7 @@ private struct ChinaMacroMetricSheet: View {
             HStack(spacing: 12) {
                 Label(metric.sourceName, systemImage: "building.columns")
                 Label(
-                    points.last.map { "最新 \($0.periodLabel(for: metric))" } ?? "暂无年份",
+                    points.last.map { "最新 \($0.period.label)" } ?? "暂无年份",
                     systemImage: "calendar"
                 )
             }
@@ -1111,25 +1220,25 @@ private struct ChinaMacroMetricSheet: View {
     private var selectedValueCard: some View {
         HStack(alignment: .bottom) {
             VStack(alignment: .leading, spacing: 5) {
-                Text(selectedPoint.map { $0.periodLabel(for: metric) } ?? "暂无数据")
+                Text(selectedPoint?.period.label ?? "暂无数据")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text(selectedPoint.flatMap { metric.value(in: $0) }.map { "\(format($0))\(metric.unitSuffix)" } ?? "—")
+                Text(selectedPoint.map(\.value).map { "\(chinaMacroValue($0))\(metric.unitSuffix)" } ?? "—")
                     .font(.system(size: 36, weight: .bold, design: .rounded))
                     .foregroundStyle(metric.color)
             }
             Spacer()
-            if let change {
-                let isFlat = abs(change) < 0.005
+            if let value = change {
+                let isFlat = abs(value) < 0.005
                 Label(
-                    isFlat ? "与上年基本持平" : "较上年 \(change > 0 ? "+" : "")\(format(change)) \(metric == .consumerConfidence ? "点" : "个百分点")",
-                    systemImage: isFlat ? "arrow.right" : change > 0 ? "arrow.up.right" : "arrow.down.right"
+                    isFlat ? "与上年基本持平" : "较上年 \(value > 0 ? "+" : "")\(chinaMacroValue(value)) \(metric == .consumerConfidence ? "点" : "个百分点")",
+                    systemImage: isFlat ? "arrow.right" : value > 0 ? "arrow.up.right" : "arrow.down.right"
                 )
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(isFlat ? Color.secondary : change > 0 ? Color.red : Color.green)
+                .foregroundStyle(isFlat ? Color.secondary : value > 0 ? Color.red : Color.green)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
-                .background((isFlat ? Color.secondary : change > 0 ? Color.red : Color.green).opacity(0.08))
+                .background((isFlat ? Color.secondary : value > 0 ? Color.red : Color.green).opacity(0.08))
                 .clipShape(Capsule())
             }
         }
@@ -1138,16 +1247,10 @@ private struct ChinaMacroMetricSheet: View {
 
     private var chartCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("历史趋势").font(.headline)
-                Spacer()
-                Label("滑动查看", systemImage: "hand.draw")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+            Text("历史趋势").font(.headline)
             InteractiveMacroChart(
                 metric: metric,
-                years: years,
+                series: series,
                 selectedYear: $selectedYear,
                 height: 220
             )
@@ -1157,16 +1260,16 @@ private struct ChinaMacroMetricSheet: View {
 
     private var statistics: some View {
         HStack(spacing: 8) {
-            statisticCell("区间均值", value: average)
-            statisticCell("历史低点", value: minimum)
-            statisticCell("历史高点", value: maximum)
+            statisticCell("区间均值", value: series.average)
+            statisticCell("历史低点", value: series.minimum)
+            statisticCell("历史高点", value: series.maximum)
         }
     }
 
     private func statisticCell(_ title: String, value: Double?) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(title).font(.caption2).foregroundStyle(.secondary)
-            Text(value.map { "\(format($0))\(metric.unitSuffix)" } ?? "—")
+            Text(value.map { "\(chinaMacroValue($0))\(metric.unitSuffix)" } ?? "—")
                 .font(.subheadline.weight(.bold))
                 .foregroundStyle(metric.color)
                 .lineLimit(1)
@@ -1177,7 +1280,8 @@ private struct ChinaMacroMetricSheet: View {
     }
 
     private var historyList: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let selected = selectedPoint?.year
+        return LazyVStack(alignment: .leading, spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("历史明细").font(.headline)
@@ -1191,22 +1295,23 @@ private struct ChinaMacroMetricSheet: View {
             }
             .padding(16)
             ForEach(points.reversed()) { item in
-                Divider().padding(.leading, 16)
                 Button { selectedYear = item.year } label: {
                     HStack {
-                        Text(item.periodLabel(for: metric))
+                        Text(item.period.label)
                         Spacer()
-                        Text(metric.value(in: item).map { "\(format($0))\(metric.unitSuffix)" } ?? "—")
+                        Text("\(chinaMacroValue(item.value))\(metric.unitSuffix)")
                             .font(.system(.body, design: .rounded).weight(.semibold))
                             .foregroundStyle(metric.color)
-                        Image(systemName: selectedPoint?.year == item.year ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(selectedPoint?.year == item.year ? metric.color : Color.secondary.opacity(0.35))
+                        Image(systemName: selected == item.year ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(selected == item.year ? metric.color : Color.secondary.opacity(0.35))
                     }
                     .contentShape(Rectangle())
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
                 }
                 .buttonStyle(.plain)
+                .overlay(alignment: .top) { Divider().padding(.leading, 16) }
+                .accessibilityAddTraits(selected == item.year ? .isSelected : [])
             }
         }
         .overlay(alignment: .top) { Divider() }
@@ -1216,10 +1321,10 @@ private struct ChinaMacroMetricSheet: View {
         VStack(alignment: .leading, spacing: 6) {
             Label("数据来源：\(sourceDetail)", systemImage: "checkmark.shield.fill")
                 .font(.footnote.weight(.semibold))
-            Text("指标数据覆盖 \(yearRangeText)，最新一期为 \(points.last.map { $0.periodLabel(for: metric) } ?? "—")。")
+            Text("指标数据覆盖 \(yearRangeText)，最新一期为 \(points.last?.period.label ?? "—")。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            if let url = selectedPoint?.periods[metric]?.sourceURL {
+            if let url = selectedPoint?.period.sourceURL {
                 Link("查看本期数据来源", destination: url)
                     .font(.caption)
             }
@@ -1247,12 +1352,9 @@ private struct ChinaMacroMetricSheet: View {
     }
 
     private var updatedAtText: String {
-        chinaMacroTimestamp(updatedAt)
+        ChinaMacroTimestamp.string(updatedAt)
     }
 
-    private func format(_ value: Double) -> String {
-        value.formatted(.number.precision(.fractionLength(abs(value) >= 100 ? 1 : 2)))
-    }
 }
 
 #Preview { ChinaMacroView() }
