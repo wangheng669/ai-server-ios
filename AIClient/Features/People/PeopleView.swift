@@ -14,7 +14,7 @@ struct PeopleView: View {
     var body: some View {
         NavigationStack {
             Group {
-                if !store.hasLoadedDirectory && store.errorMessage == nil {
+                if store.people.isEmpty && !store.hasLoadedDirectory && store.errorMessage == nil {
                     PeopleLoadingTimeline()
                 } else if let error = store.errorMessage, store.people.isEmpty {
                     ContentUnavailableView {
@@ -38,12 +38,20 @@ struct PeopleView: View {
             }
             .background(KnowledgePagePalette.canvas.ignoresSafeArea())
             .safeAreaInset(edge: .top, spacing: 0) {
-                KnowledgePageHeading(title: "人物", icon: "person.2")
-                    .frame(maxWidth: 610)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 12)
-                    .frame(maxWidth: .infinity)
-                    .background(KnowledgePagePalette.canvas)
+                VStack(spacing: 0) {
+                    KnowledgePageHeading(title: "人物", icon: "person.2")
+                    if let error = store.errorMessage, !store.people.isEmpty {
+                        InlineActionNotice(message: error, retry: {
+                            Task { await store.load(force: true) }
+                        }, dismiss: nil)
+                        .padding(.top, 8)
+                    }
+                }
+                .frame(maxWidth: 610)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity)
+                .background(KnowledgePagePalette.canvas)
             }
             .floatingSheetClose("关闭人物", action: dismiss.callAsFunction)
             .navigationBarHidden(true)

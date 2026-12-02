@@ -262,14 +262,8 @@ final class MarketStore {
         let delay = [1.5, 3.0, 5.0][attempt]
         chartRetryTasks[key] = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(delay)) }
-            catch {
-                self?.chartRetryTasks[key] = nil
-                return
-            }
-            guard !Task.isCancelled else {
-                self?.chartRetryTasks[key] = nil
-                return
-            }
+            catch { return }
+            guard !Task.isCancelled else { return }
             self?.chartRetryTasks[key] = nil
             await self?.loadChart(symbol: symbol, range: range, force: true)
         }
@@ -288,12 +282,19 @@ final class MarketStore {
     }
 
     func loadIndexConstituents(symbol: String, force: Bool = false) async {
+        guard !Task.isCancelled else { return }
         if !force, indexConstituents[symbol] != nil { return }
         guard loadingConstituentSymbols.insert(symbol).inserted else { return }
         constituentErrors[symbol] = nil
         defer { loadingConstituentSymbols.remove(symbol) }
         do {
-            let value = try await service.indexConstituents(symbol: symbol, refresh: force)
+            var value = try await service.indexConstituents(symbol: symbol, refresh: force)
+            try Task.checkCancellation()
+            for constituent in value.items {
+                if let update = latestRealtimeUpdates[constituent.quote.symbol] {
+                    value.merge(update)
+                }
+            }
             indexConstituents[symbol] = value
             rebuildConstituentIndex()
             constituentErrors[symbol] = nil

@@ -610,7 +610,7 @@ struct TodayWorldView: View {
         let hiddenCount = (report?.report.final?.failedItems ?? [])
             .filter { !$0.itemID.isEmpty && subscriberItemIDs.contains($0.itemID) }.count
         let missingCount = report?.generation?.unfinishedIssueCount.map { max(0, $0 - hiddenCount) }
-        let isPartial = report != nil && brief.isPartial
+        let isPartial = brief.isPartial
             && (hiddenCount == 0 || missingCount != 0 || !visibleIssues.isEmpty)
         guard message != nil || isPartial else { return nil }
         let reasons = visibleIssues.map { issue in

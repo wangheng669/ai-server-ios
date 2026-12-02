@@ -3,6 +3,7 @@ import Combine
 import CryptoKit
 
 struct FeedDiskSnapshot: Codable {
+    static let currentSchemaVersion = 2
     let schemaVersion: Int
     let savedAt: Date
     let source: String
@@ -53,7 +54,7 @@ actor FeedDiskCache {
         let fileURL = snapshotURL(source: source, flashCategory: flashCategory, serverURL: serverURL)
         guard let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe),
               let snapshot = try? JSONDecoder().decode(FeedDiskSnapshot.self, from: data),
-              snapshot.schemaVersion == 1,
+              snapshot.schemaVersion == FeedDiskSnapshot.currentSchemaVersion,
               snapshot.source == source.rawValue,
               snapshot.flashCategory == flashCategory,
               Date().timeIntervalSince(snapshot.savedAt) <= maximumAge else {
@@ -65,19 +66,15 @@ actor FeedDiskCache {
     }
 
     func save(_ snapshot: FeedDiskSnapshot, serverURL: URL) {
-        guard !snapshot.posts.isEmpty else { return }
+        guard let source = FeedSource(rawValue: snapshot.source) else { return }
+        if snapshot.posts.isEmpty {
+            remove(source: source, flashCategory: snapshot.flashCategory, serverURL: serverURL)
+            return
+        }
+        // Keep the last complete checkpoint so its page matches the saved rows.
+        guard snapshot.posts.count <= 100,
+              let data = try? JSONEncoder().encode(snapshot) else { return }
         prepareDirectory()
-        let bounded = FeedDiskSnapshot(
-            schemaVersion: 1,
-            savedAt: snapshot.savedAt,
-            source: snapshot.source,
-            flashCategory: snapshot.flashCategory,
-            posts: Array(snapshot.posts.prefix(100)),
-            page: snapshot.page,
-            canLoadMore: snapshot.canLoadMore
-        )
-        guard let source = FeedSource(rawValue: snapshot.source),
-              let data = try? JSONEncoder().encode(bounded) else { return }
         let fileURL = snapshotURL(source: source, flashCategory: snapshot.flashCategory, serverURL: serverURL)
         do {
             try data.write(to: fileURL, options: .atomic)
@@ -157,7 +154,7 @@ actor FeedPresentationPrewarmer {
 
 @MainActor
 final class NewsFeedViewModel: ObservableObject {
-    enum SelectedFeedFailure {
+    enum SelectedFeedFailure: Equatable {
         case firstPage
         case nextPage
     }
@@ -190,7 +187,9 @@ final class NewsFeedViewModel: ObservableObject {
     @Published private(set) var selectedXAuthor: String?
     @Published private(set) var selectedXueqiuFeedID: Int?
     @Published private(set) var xueqiuFeeds: [RSSFeedSource] = []
-    @Published var errorMessage: String?
+    @Published private(set) var errorMessage: String?
+    @Published private(set) var directoryErrors: [FeedSource: String] = [:]
+    private var failedPage: SelectedFeedFailure?
     @Published private(set) var source: FeedSource {
         didSet { UserDefaults.standard.set(source.rawValue, forKey: "feed.source") }
     }
@@ -419,8 +418,14 @@ final class NewsFeedViewModel: ObservableObject {
         guard forceRefresh || rssFeeds.isEmpty else { return }
         let task = Task {
             defer { rssDirectoryTask = nil }
-            if let feeds = try? await fetchRSSFeeds() {
-                rssFeeds = feeds
+            do {
+                rssFeeds = try await fetchRSSFeeds()
+                directoryErrors[.rss] = nil
+                directoryErrors[.wechat] = nil
+            } catch {
+                let message = NetworkErrorPresentation.message(for: error)
+                directoryErrors[.rss] = message
+                directoryErrors[.wechat] = message
             }
         }
         rssDirectoryTask = task
@@ -451,6 +456,18 @@ final class NewsFeedViewModel: ObservableObject {
             guard let last = selectedWeChatPosts.last else { return }
             await loadMoreSelectedWeChatIfNeeded(current: last)
         default:
+            break
+        }
+    }
+
+    func retryFailedPage() async {
+        switch failedPage {
+        case .firstPage:
+            await refresh()
+        case .nextPage:
+            guard let last = posts.last else { return }
+            await loadMoreIfNeeded(current: last)
+        case nil:
             break
         }
     }
@@ -593,6 +610,7 @@ final class NewsFeedViewModel: ObservableObject {
         guard source == .flash, selectedFlashCategory != category else { return }
         selectedFlashCategory = category
         posts = []
+        pendingRealtimePosts = []
         page = 1
         canLoadMore = true
         cache[.flash] = nil
@@ -615,12 +633,15 @@ final class NewsFeedViewModel: ObservableObject {
     func loadXFeedUsersIfNeeded() async {
         guard xFeedUsers.isEmpty else { return }
         do {
-            xFeedUsers = try await fetchXFeedUsers()
+            let users = try await fetchXFeedUsers()
+            guard !Task.isCancelled else { return }
+            xFeedUsers = users
+            directoryErrors[.x] = nil
         } catch is CancellationError {
             return
         } catch {
-            guard !Task.isCancelled, source == .x else { return }
-            errorMessage = NetworkErrorPresentation.message(for: error)
+            guard !Task.isCancelled else { return }
+            directoryErrors[.x] = NetworkErrorPresentation.message(for: error)
         }
     }
 
@@ -653,6 +674,7 @@ final class NewsFeedViewModel: ObservableObject {
                 let feeds = try await fetchXueqiuFeeds()
                 xueqiuFeeds = feeds
                 xueqiuDirectoryLoadedAt = Date()
+                directoryErrors[.xueqiu] = nil
                 if let selection = selectedXueqiuFeedID, !feeds.contains(where: { $0.id == selection }) {
                     if source == .xueqiu {
                         await selectXueqiuFeed(nil)
@@ -662,7 +684,7 @@ final class NewsFeedViewModel: ObservableObject {
                     }
                 }
             } catch {
-                if source == .xueqiu { errorMessage = NetworkErrorPresentation.message(for: error) }
+                directoryErrors[.xueqiu] = NetworkErrorPresentation.message(for: error)
             }
         }
         xueqiuDirectoryTask = task
@@ -1022,6 +1044,7 @@ final class NewsFeedViewModel: ObservableObject {
         isLoading = false
         isLoadingMore = false
         pendingRealtimePosts = []
+        failedPage = nil
         errorMessage = nil
         source = next
 
@@ -1221,6 +1244,7 @@ final class NewsFeedViewModel: ObservableObject {
         }
         isLoading = true
         isLoadingMore = false
+        failedPage = nil
         errorMessage = nil
         // The view and background preload share this request across tab visibility changes.
         let task = Task { await loadFirstPage(restoringSnapshot: restoringSnapshot, generation: generation) }
@@ -1268,7 +1292,8 @@ final class NewsFeedViewModel: ObservableObject {
             await restoration
             guard !Task.isCancelled, requestGeneration == generation else { return }
             let result = snapshot.posts
-            if requestedSource == .x, restoringSnapshot, !posts.isEmpty {
+            if requestedSource == .x, restoringSnapshot,
+               !Set(posts.map(\.id)).isDisjoint(with: result.map(\.id)) {
                 if preparedPages[requestedSource] != nil { preparedPages[requestedSource] = nil }
                 cache[requestedSource] = Snapshot(posts: posts, page: page, canLoadMore: canLoadMore)
                 isSwitchingSource = false
@@ -1297,6 +1322,7 @@ final class NewsFeedViewModel: ObservableObject {
             await restoration
             guard !Task.isCancelled, requestGeneration == generation else { return }
             isSwitchingSource = false
+            failedPage = .firstPage
             errorMessage = NetworkErrorPresentation.message(for: error)
             if let apiError = error as? APIError, case .sourceUnavailable = apiError {
                 posts = []
@@ -1314,6 +1340,7 @@ final class NewsFeedViewModel: ObservableObject {
         guard !Task.isCancelled,
               !isSwitchingSource,
               post.id == (thresholdPostID ?? posts.last?.id),
+              failedPage != .firstPage,
               canLoadMore,
               !isLoadingMore,
               !isLoading else { return }
@@ -1344,6 +1371,7 @@ final class NewsFeedViewModel: ObservableObject {
             posts += added
             page += 1
             canLoadMore = hasMorePages(requestedSource, count: result.count)
+            failedPage = nil
             errorMessage = nil
             cache[source] = .init(posts: posts, page: page, canLoadMore: canLoadMore)
             persistCurrentSnapshot()
@@ -1352,6 +1380,7 @@ final class NewsFeedViewModel: ObservableObject {
             }
         } catch is CancellationError { } catch {
             guard !Task.isCancelled, requestGeneration == generation else { return }
+            failedPage = .nextPage
             errorMessage = NetworkErrorPresentation.message(for: error)
         }
     }
@@ -1546,7 +1575,6 @@ final class NewsFeedViewModel: ObservableObject {
         }
         schedulePresentationPrewarm(for: [post])
         pretranslateTimeline([post])
-        errorMessage = nil
         if let index = existingIndex {
             posts[index] = post
         } else if let index = pendingRealtimePosts.firstIndex(where: { $0.id == post.id }) {
@@ -1591,7 +1619,7 @@ final class NewsFeedViewModel: ObservableObject {
               (source != .x || selectedXUserID == nil),
               (source != .xueqiu || selectedXueqiuFeedID == nil) else { return }
         let snapshot = FeedDiskSnapshot(
-            schemaVersion: 1,
+            schemaVersion: FeedDiskSnapshot.currentSchemaVersion,
             savedAt: Date(),
             source: source.rawValue,
             flashCategory: source == .flash ? selectedFlashCategory : nil,
@@ -1615,7 +1643,9 @@ final class NewsFeedViewModel: ObservableObject {
         case .xueqiu: return xueqiuFeeds.contains { post.source == "rss:\($0.id)" }
         case .rss: return post.isRSS && !post.hasDedicatedFeedTab
         case .laozhong: return post.isRSS && post.tagNames.contains("老中")
-        case .youtube: return post.isRSS && post.tagNames.contains("YouTube")
+        case .youtube:
+            // The server applies the person filter using channel metadata.
+            return selectedYouTubePerson == nil && post.isRSS && post.tagNames.contains("YouTube")
         case .flash:
             guard post.isFlash else { return false }
             guard let selectedFlashCategory else { return true }
@@ -1649,9 +1679,10 @@ final class WeiboFollowingFeedModel: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var isLoadingMore = false
     @Published private(set) var canLoadMore = true
-    @Published var errorMessage: String?
+    @Published private(set) var errorMessage: String?
 
     private var requestGeneration = UUID()
+    private var failedPage: NewsFeedViewModel.SelectedFeedFailure?
     private var page = 1
     private let pageSize: Int
     private let fetchPosts: (Int, Int, Int?) async throws -> [Post]
@@ -1682,6 +1713,7 @@ final class WeiboFollowingFeedModel: ObservableObject {
         requestGeneration = generation
         isLoadingMore = false
         isLoading = true
+        failedPage = nil
         errorMessage = nil
         defer {
             if requestGeneration == generation { isLoading = false }
@@ -1698,6 +1730,7 @@ final class WeiboFollowingFeedModel: ObservableObject {
             return
         } catch {
             guard !Task.isCancelled, requestGeneration == generation else { return }
+            failedPage = .firstPage
             errorMessage = NetworkErrorPresentation.message(for: error)
         }
     }
@@ -1715,7 +1748,8 @@ final class WeiboFollowingFeedModel: ObservableObject {
     }
 
     func loadMoreIfNeeded(current post: Post) async {
-        guard post.id == posts.last?.id,
+        guard !Task.isCancelled, post.id == posts.last?.id,
+              failedPage != .firstPage,
               canLoadMore, !isLoading, !isLoadingMore else { return }
         let generation = requestGeneration
         isLoadingMore = true
@@ -1730,12 +1764,26 @@ final class WeiboFollowingFeedModel: ObservableObject {
             if selectedFeedID == nil { directoryPosts = posts }
             page += 1
             canLoadMore = !result.isEmpty
+            failedPage = nil
             errorMessage = nil
         } catch is CancellationError {
             return
         } catch {
             guard !Task.isCancelled, requestGeneration == generation else { return }
+            failedPage = .nextPage
             errorMessage = NetworkErrorPresentation.message(for: error)
+        }
+    }
+
+    func retryFailedPage() async {
+        switch failedPage {
+        case .firstPage:
+            await refresh()
+        case .nextPage:
+            guard let last = posts.last else { return }
+            await loadMoreIfNeeded(current: last)
+        case nil:
+            break
         }
     }
 }

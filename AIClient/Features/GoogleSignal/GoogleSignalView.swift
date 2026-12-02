@@ -163,7 +163,8 @@ struct GoogleSignalService {
 
     private func send<Value: Decodable>(_ request: URLRequest) async throws -> Value {
         let (data, response) = try await session.data(for: request)
-        guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode) else { throw APIError.invalidResponse }
+        guard let response = response as? HTTPURLResponse else { throw APIError.invalidResponse }
+        guard (200..<300).contains(response.statusCode) else { throw APIError.httpStatus(response.statusCode) }
         let envelope = try JSONDecoder().decode(CompanyNewsEnvelope<Value>.self, from: data)
         guard envelope.success else { throw APIError.invalidResponse }
         return envelope.data
@@ -235,6 +236,7 @@ struct GoogleSignalView: View {
     @State private var error: String?
     @State private var generation = 0
     @State private var retry = 0
+    @State private var catalogRetry = 0
     @State private var loadedFilter: Filter?
     @State private var paginationFailed = false
     @State private var loadedAt: Date?
@@ -290,13 +292,25 @@ struct GoogleSignalView: View {
             else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        if let error = catalogError ?? error {
-                            InlineActionNotice(message: error, retry: {
-                                if paginationFailed { Task { await load(reset: false) } }
-                                else { retry += 1 }
-                            }) { self.error = nil; catalogError = nil }
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 8)
+                        if let catalogError {
+                            InlineActionNotice(
+                                message: catalogError, retry: { catalogRetry += 1 },
+                                dismiss: catalogLoaded ? { self.catalogError = nil } : nil
+                            )
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 8)
+                        }
+                        if let error {
+                            InlineActionNotice(
+                                message: error,
+                                retry: {
+                                    if paginationFailed { Task { await load(reset: false) } }
+                                    else { retry += 1 }
+                                },
+                                dismiss: items.isEmpty ? nil : { self.error = nil }
+                            )
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 8)
                         }
                         if loadingFilter == filter && !items.isEmpty {
                             Text("正在更新资讯")
@@ -305,7 +319,7 @@ struct GoogleSignalView: View {
                                 .padding(.horizontal, 18)
                                 .padding(.vertical, 8)
                         }
-                        if items.isEmpty && error == nil {
+                        if items.isEmpty && error == nil && catalogLoaded && catalogError == nil {
                             ContentUnavailableView("暂无相关资讯", systemImage: "newspaper", description: Text("新内容完成分析后会出现在这里"))
                         }
                         ForEach(items) { item in
@@ -355,7 +369,7 @@ struct GoogleSignalView: View {
         }
         .appSheet(item: $selected) { item in CompanyNewsDetail(item: item, companies: companies) }
         .onChange(of: sentiment) { _, _ in error = nil }
-        .task(id: "\(isActive)-\(retry)") {
+        .task(id: "\(isActive)-\(catalogRetry)") {
             guard isActive else { return }
             let service = GoogleSignalService()
             let key = service.baseURL.absoluteString + "|signal-catalog"
@@ -371,7 +385,9 @@ struct GoogleSignalView: View {
                 catalogError = nil
                 await DisplaySnapshotCache.pages.save(catalog, key: key, at: Date())
             } catch {
-                if !Task.isCancelled { catalogError = "公司目录读取失败，请重试" }
+                if !Task.isCancelled {
+                    catalogError = "公司目录读取失败。\(NetworkErrorPresentation.message(for: error))"
+                }
             }
         }
         .task(id: requestKey) {
@@ -469,7 +485,7 @@ struct GoogleSignalView: View {
             if reset { await DisplaySnapshotCache.pages.save(page, key: key, at: Date()) }
         } catch {
             guard !Task.isCancelled, isActive, current == generation, requestedFilter == filter else { return }
-            self.error = "资讯读取失败，请重试"
+            self.error = "资讯读取失败。\(NetworkErrorPresentation.message(for: error))"
             paginationFailed = !reset
         }
     }
