@@ -173,12 +173,15 @@ final class FocusSceneDelegate: NSObject, UIWindowSceneDelegate {
 
 enum PushNotificationContent {
     case post(Post)
+    case retailOpinionVideo(InvestorMoodItem)
+    case unavailableRetailOpinion(PushNotificationDetails)
     case detail(PushNotificationDetails)
 }
 
 struct PushNotificationDestination: Identifiable, Equatable {
     enum Target: Equatable {
         case post(Int)
+        case retailOpinion(UUID)
         case detail(UUID)
     }
 
@@ -200,8 +203,20 @@ struct PushNotificationDestination: Identifiable, Equatable {
 private extension PushNotificationDestination.Target {
     func fetch(using api: APIClient) async throws -> PushNotificationContent {
         switch self {
-        case .post(let id): .post(try await api.fetchPost(id: id))
-        case .detail(let id): .detail(try await api.fetchPushNotification(id: id))
+        case .post(let id):
+            return .post(try await api.fetchPost(id: id))
+        case .retailOpinion(let id):
+            let details = try await api.fetchPushNotification(id: id)
+            guard let contentID = details.contentID, !contentID.isEmpty else {
+                throw APIError.invalidResponse
+            }
+            let mood = try await MarketService(baseURL: api.baseURL).investorMood(refresh: true)
+            guard let video = mood.items.first(where: { $0.id == contentID }) else {
+                return .unavailableRetailOpinion(details)
+            }
+            return .retailOpinionVideo(video)
+        case .detail(let id):
+            return .detail(try await api.fetchPushNotification(id: id))
         }
     }
 }
@@ -218,10 +233,12 @@ struct PushNotificationDetails: Decodable {
     let imageURL: URL?
     let sec13f: Sec13FNotificationSnapshot?
     var report: NativeNotificationReport? = nil
+    var contentID: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case title, body, links, sec13f, report
         case imageURL = "image_url"
+        case contentID = "id"
     }
 }
 
@@ -263,6 +280,10 @@ struct PushNotificationDetailsView: View {
                 FeedPostSheetContent(
                     post: post, model: feedModel, loadsStoredDetail: false, autoplaysYouTube: false
                 )
+            case .retailOpinionVideo(let video):
+                InvestorMoodVideoDetailSheet(item: video)
+            case .unavailableRetailOpinion(let details):
+                content(details, notice: "今日散户样本中找不到这条视频，可查看抖音原视频。")
             case .detail(let details):
                 if let snapshot = details.sec13f {
                     Sec13FNotificationView(snapshot: snapshot)
@@ -270,8 +291,6 @@ struct PushNotificationDetailsView: View {
                     NativeReportNotificationView(report: report, links: details.links ?? [])
                 } else {
                     content(details)
-                        .contentMargins(.bottom, 48, for: .scrollContent)
-                        .floatingSheetClose("关闭通知详情", action: dismiss.callAsFunction)
                 }
             case nil:
                 preview
@@ -348,10 +367,13 @@ struct PushNotificationDetailsView: View {
         }
     }
 
-    private func content(_ details: PushNotificationDetails) -> some View {
+    private func content(_ details: PushNotificationDetails, notice: String? = nil) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 message(title: details.title, body: details.body)
+                if let notice {
+                    Text(notice).foregroundStyle(.secondary)
+                }
                 if let imageURL = details.imageURL {
                     Button {
                         gallerySelection = ImageGallerySelection(urls: [imageURL], initialIndex: 0)
@@ -376,6 +398,8 @@ struct PushNotificationDetailsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(20)
         }
+        .contentMargins(.bottom, 48, for: .scrollContent)
+        .floatingSheetClose("关闭通知详情", action: dismiss.callAsFunction)
     }
 }
 
@@ -453,7 +477,7 @@ final class PersonPushNavigationStore: ObservableObject {
             return .post(id)
         }
         guard let value = content.userInfo["notification_id"] as? String, let id = UUID(uuidString: value) else { return nil }
-        return .detail(id)
+        return kind == "retail-opinion-douyin" ? .retailOpinion(id) : .detail(id)
     }
 
     func prepare(_ content: UNNotificationContent) {
@@ -491,7 +515,8 @@ final class PersonPushNavigationStore: ObservableObject {
             target: target,
             title: content.title,
             summary: content.body,
-            prefersLargeSheet: kind == "post" || kind == "sec13f" || content.categoryIdentifier == "focus-report",
+            prefersLargeSheet: kind == "post" || kind == "sec13f" || kind == "retail-opinion-douyin"
+                || content.categoryIdentifier == "focus-report",
             initialLoad: initialLoad
         )
     }
