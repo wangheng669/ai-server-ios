@@ -67,17 +67,14 @@ struct AShareSentimentView: View {
             points.append(AShareSentimentPoint(day: reading.day, score: reading.score))
         }
         let visiblePoints = showsFullHistory ? points : Array(points.suffix(30))
-        let firstDay = visiblePoints.count >= 2 ? visiblePoints.first?.day : nil
-        let matchingIndex = (detail?.index.value ?? []).filter { quote in
-            (firstDay.map { quote.day >= $0 } ?? true) && quote.value > 0
-        }
-        let index = showsFullHistory ? matchingIndex : Array(matchingIndex.suffix(30))
+        let indexPoints = (detail?.index.value ?? []).filter { $0.value > 0 }
+        let index = showsFullHistory ? indexPoints : Array(indexPoints.suffix(30))
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 sectionTitle("历史走势")
                 Spacer()
-                if points.count > 30 || (points.count < 2 && matchingIndex.count > 30) {
+                if points.count > 30 || indexPoints.count > 30 {
                     Button(showsFullHistory ? "近 30 日" : "近一年") { showsFullHistory.toggle() }
                         .font(.caption.weight(.semibold))
                         .tint(InvestmentDesign.accent)
