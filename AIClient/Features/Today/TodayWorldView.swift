@@ -48,10 +48,6 @@ final class TodayWorldStore: ObservableObject {
     private let fetchReport: (URL) async throws -> TodayWorldYesterdayReportPayload
     private let fetchBalance: (Bool) async throws -> AliyunAccountBalance
 
-    var needsPublicationCheck: Bool {
-        errorMessage != nil || brief?.isPartial == true || brief?.date != Self.billingDate(daysAgo: 1)
-    }
-
     init(fetchBalance: ((Bool) async throws -> AliyunAccountBalance)? = nil,
          fetchReport: ((URL) async throws -> TodayWorldYesterdayReportPayload)? = nil) {
         let networkBalance = fetchBalance ?? { refresh in
@@ -121,6 +117,7 @@ final class TodayWorldStore: ObservableObject {
         let baseURL = ServerConfiguration.currentURL
         let editionDate = Self.billingDate(daysAgo: 1)
         let now = reportClock.now
+        let needsPublicationCheck = errorMessage != nil || brief?.isPartial == true || brief?.date != editionDate
         let interval = needsPublicationCheck ? Self.publicationCheckInterval : Self.publishedEditionRefreshInterval
         if !force, let lastReportCheck,
            lastReportCheck.serverURL == baseURL, lastReportCheck.editionDate == editionDate,
@@ -134,7 +131,6 @@ final class TodayWorldStore: ObservableObject {
 
     private func refreshReport(baseURL: URL, retrySources: Bool) async {
         isLoading = true
-        if errorMessage != nil { errorMessage = nil }
         defer {
             isLoading = false
             reportRequest = nil
@@ -166,6 +162,7 @@ final class TodayWorldStore: ObservableObject {
                 }
             }
             if loadedReport != report { report = loadedReport }
+            if errorMessage != nil { errorMessage = nil }
             if usesPublishedSnapshots, displayedEdition == nil {
                 await DisplaySnapshotCache.editions.remove(key: snapshotKey)
             }
@@ -396,7 +393,7 @@ struct TodayWorldView: View {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: TodayWorldStore.publicationCheckInterval) }
                 catch { return }
-                if store.needsPublicationCheck { await store.loadReport() }
+                await store.loadReport()
             }
         }
         .task(id: rootTabIsActive && scenePhase == .active) {
