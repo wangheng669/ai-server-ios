@@ -172,6 +172,7 @@ struct InAppBrowserSheet: View {
     }
 
     let url: URL
+    let onClose: () -> Void
     @State private var title = ""
     @State private var pageURL: URL?
     @State private var englishArticle: EnglishWebArticleCandidate?
@@ -183,7 +184,6 @@ struct InAppBrowserSheet: View {
     @State private var translatedBlocks: [String: String] = [:]
     @State private var translatedTitle = ""
     @State private var translatedTitleSource = ""
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.knowledgeReading) private var knowledgeReading
 
     private var displayedURL: URL { pageURL ?? url }
@@ -217,7 +217,7 @@ struct InAppBrowserSheet: View {
         .background((knowledgeReading ? KnowledgePagePalette.surface : Color(uiColor: .systemBackground)).ignoresSafeArea())
         .overlay(alignment: .bottomTrailing) {
             if !knowledgeReading {
-                DetailSheetCloseButton(action: dismiss.callAsFunction, accessibilityLabel: "关闭网页详情")
+                DetailSheetCloseButton(action: onClose, accessibilityLabel: "关闭网页详情")
                     .padding(16)
             }
         }
@@ -225,7 +225,7 @@ struct InAppBrowserSheet: View {
             if !knowledgeReading { translationControl.padding(16) }
         }
         .accessibilityIdentifier("in-app-browser")
-        .accessibilityAction(.escape) { dismiss() }
+        .accessibilityAction(.escape) { onClose() }
         .task(id: TranslationAttempt(articleIdentity: englishArticle?.identity, retry: translationRetry)) { [article = englishArticle] in
             guard let article else { return }
             await translate(article)
@@ -269,7 +269,7 @@ struct InAppBrowserSheet: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("分享网页链接")
-            DetailSheetCloseButton(action: dismiss.callAsFunction, accessibilityLabel: "关闭网页详情")
+            DetailSheetCloseButton(action: onClose, accessibilityLabel: "关闭网页详情")
         }
         .tint(KnowledgePagePalette.accent)
         .padding(.horizontal, 12)
@@ -743,38 +743,37 @@ final class ServerArticlePreviewCache {
 
 private struct InAppBrowserCoverModifier: ViewModifier {
     @Binding var destination: InAppBrowserDestination?
+    let abovePresentedContent: Bool
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        if horizontalSizeClass == .regular {
-            content.appFullScreenCover(item: $destination) { destination in
-                browser(for: destination)
-            }
-        } else {
-            content.appSheet(item: $destination) { destination in
-                browser(for: destination)
+        content.appModal(item: $destination, fullscreen: horizontalSizeClass == .regular,
+                         abovePresentedContent: abovePresentedContent) { destination in
+            browser(for: destination)
                 .appPresentationDetents([.large])
                 .appPresentationCornerRadius(28)
-            }
         }
     }
 
     @ViewBuilder
     private func browser(for destination: InAppBrowserDestination) -> some View {
         if let quote = destination.xueqiuQuote {
-            XueqiuQuotedPostBrowser(quote: quote)
+            XueqiuQuotedPostBrowser(quote: quote, onClose: close)
         } else if let source = destination.embeddedWebsiteSource {
-            EmbeddedWebPage(url: destination.url, source: source)
+            EmbeddedWebPage(url: destination.url, source: source, onClose: close)
         } else {
-            InAppBrowserSheet(url: destination.url)
+            InAppBrowserSheet(url: destination.url, onClose: close)
         }
+    }
+
+    private func close() {
+        destination = nil
     }
 }
 
 extension View {
-    func inAppBrowserCover(item: Binding<InAppBrowserDestination?>) -> some View {
-        modifier(InAppBrowserCoverModifier(destination: item))
+    func inAppBrowserCover(item: Binding<InAppBrowserDestination?>, abovePresentedContent: Bool = false) -> some View {
+        modifier(InAppBrowserCoverModifier(destination: item, abovePresentedContent: abovePresentedContent))
     }
 }
 
@@ -894,7 +893,7 @@ final class XueqiuQuoteLink: NSObject, ObservableObject, WKNavigationDelegate, W
 
 private struct XueqiuQuotedPostBrowser: View {
     @ObservedObject var quote: XueqiuQuoteLink
-    @Environment(\.dismiss) private var dismiss
+    let onClose: () -> Void
     @State private var page = Page.loading
     @State private var attempt = 0
 
@@ -937,7 +936,8 @@ private struct XueqiuQuotedPostBrowser: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(uiColor: .systemBackground))
-        .floatingSheetClose("关闭网页详情", action: dismiss.callAsFunction)
+        .floatingSheetClose("关闭网页详情", action: onClose)
+        .accessibilityAction(.escape) { onClose() }
         .onAppear { quote.prepare() }
     }
 
@@ -2464,9 +2464,9 @@ struct XFeedMediaView: View {
             }
 
             if showsQuotedPost, let quote = post.xQuotedPost {
-                XFeedQuotedPostCard(quote: quote, media: media.quotedMedia, availableWidth: availableWidth)
-                    .contentShape(Rectangle())
-                    .onTapGesture { onOpenQuote?() }
+                XFeedQuotedPostCard(
+                    quote: quote, media: media.quotedMedia, availableWidth: availableWidth, onOpen: onOpenQuote
+                )
             }
         }
     }
@@ -2513,8 +2513,30 @@ struct XFeedQuotedPostCard: View {
     var enablesTextSelection = false
     var isDetail = false
     var showsTranslationOnly = false
+    var onOpen: (() -> Void)?
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            openable(quotedContent)
+
+            ForEach(media, id: \.self) { item in
+                quotedMedia(item)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(
+            Color(uiColor: isDetail ? .systemBackground : .secondarySystemBackground),
+            in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .stroke(Color.secondary.opacity(0.18), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var quotedContent: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 7) {
                 if let avatarURL = quote.author?.profileImageURL.flatMap(URL.init(string:)) {
@@ -2548,20 +2570,19 @@ struct XFeedQuotedPostCard: View {
             } else if let text = quote.displayText {
                 quotedText(text)
             }
-
-            ForEach(media, id: \.self) { item in
-                quotedMedia(item)
-            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .background(
-            Color(uiColor: isDetail ? .systemBackground : .secondarySystemBackground),
-            in: RoundedRectangle(cornerRadius: 13, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .stroke(Color.secondary.opacity(0.18), lineWidth: 0.5)
+    }
+
+    @ViewBuilder
+    private func openable<Content: View>(_ view: Content) -> some View {
+        if let onOpen {
+            view
+                .contentShape(Rectangle())
+                .onTapGesture(perform: onOpen)
+                .accessibilityAction(named: Text(isDetail ? "打开引用的原帖" : "打开帖子详情")) { onOpen() }
+        } else {
+            view
         }
     }
 
@@ -2601,17 +2622,19 @@ struct XFeedQuotedPostCard: View {
             .frame(height: quotedMediaHeight(media))
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         } else if let imageURL = media.feedDisplayURL {
-            RemoteImage(
-                url: imageURL,
-                targetWidth: availableWidth - 24,
-                height: quotedMediaHeight(media),
-                cornerRadius: 8,
-                contentMode: .fit,
-                usesTimelinePlaceholder: true
+            openable(
+                RemoteImage(
+                    url: imageURL,
+                    targetWidth: availableWidth - 24,
+                    height: quotedMediaHeight(media),
+                    cornerRadius: 8,
+                    contentMode: .fit,
+                    usesTimelinePlaceholder: true
+                )
+                .frame(maxWidth: .infinity)
+                .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                .clipped()
             )
-            .frame(maxWidth: .infinity)
-            .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-            .clipped()
         }
     }
 
@@ -2678,6 +2701,7 @@ enum XVideoPlayerChromeStyle {
 
 struct XVideoPlayerView: View {
     private static let directFirstFrameTimeout: Duration = .seconds(3)
+    private static let firstFrameTimeout: Duration = .seconds(25)
 
     private enum PlaybackState {
         case idle
@@ -2710,7 +2734,7 @@ struct XVideoPlayerView: View {
     @State private var isMuted = true
     @State private var isFullscreenPresented = false
     @State private var showsFullscreenControls = true
-    @State private var playbackFallbackTask: Task<Void, Never>?
+    @State private var playbackStartupTask: Task<Void, Never>?
     @State private var observationSessionID: String?
     @State private var observationStartedAt: Date?
     @Environment(\.scenePhase) private var scenePhase
@@ -2801,6 +2825,7 @@ struct XVideoPlayerView: View {
             }
             .appFullScreenCover(isPresented: $isFullscreenPresented) {
                 playbackSurface(fullscreen: true, source: source)
+                    .videoFullscreenClose(alignment: .topLeading)
                     .statusBarHidden()
                     .appPresentationBackground(.black)
             }
@@ -2849,16 +2874,7 @@ struct XVideoPlayerView: View {
                 }
             }
 
-            if fullscreen {
-                VideoControlButton(
-                    symbol: "xmark",
-                    label: "退出全屏",
-                    action: { isFullscreenPresented = false }
-                )
-                .background(.black.opacity(0.56), in: Circle())
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .padding(.horizontal, 16)
-            } else if hasPosterSource, thumbnailFailed, playbackState == .idle, chromeStyle == .standard {
+            if !fullscreen, hasPosterSource, thumbnailFailed, playbackState == .idle, chromeStyle == .standard {
                 Button {
                     loadedPoster = nil
                     posterAttempt += 1
@@ -2949,12 +2965,16 @@ struct XVideoPlayerView: View {
     private func fullscreenTapArea(skip seconds: Double) -> some View {
         Color.clear
             .contentShape(Rectangle())
-            .onTapGesture(count: 2) { skip(by: seconds) }
-            .onTapGesture {
-                withAnimation(.easeOut(duration: 0.16)) {
-                    showsFullscreenControls.toggle()
+            .gesture(TapGesture(count: 2).exclusively(before: TapGesture()).onEnded { tap in
+                switch tap {
+                case .first:
+                    skip(by: seconds)
+                case .second:
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        showsFullscreenControls.toggle()
+                    }
                 }
-            }
+            })
             .accessibilityHidden(true)
     }
 
@@ -3018,7 +3038,7 @@ struct XVideoPlayerView: View {
         isPlaying = true
         playbackState = .preparing
         XVideoPlaybackSession.shared.play(player, url: sourceURL, restoringPosition: true)
-        scheduleFallbackIfNeeded(from: sourceURL)
+        scheduleStartupTimeout(from: sourceURL)
     }
 
     @MainActor
@@ -3038,8 +3058,8 @@ struct XVideoPlayerView: View {
     }
 
     private func stopPlayback(resetObservation: Bool = true) {
-        playbackFallbackTask?.cancel()
-        playbackFallbackTask = nil
+        playbackStartupTask?.cancel()
+        playbackStartupTask = nil
         if let player {
             XVideoPlaybackSession.shared.pause(player, url: playbackURL)
         }
@@ -3057,8 +3077,8 @@ struct XVideoPlayerView: View {
     private func markVideoReady() {
         guard playbackState == .preparing else { return }
         reportPlaybackEvent("first_frame", route: playbackRoute(for: playbackURL))
-        playbackFallbackTask?.cancel()
-        playbackFallbackTask = nil
+        playbackStartupTask?.cancel()
+        playbackStartupTask = nil
         withAnimation(.easeOut(duration: 0.15)) {
             playbackState = .ready
         }
@@ -3094,14 +3114,19 @@ struct XVideoPlayerView: View {
         return messages.joined(separator: " ← ").prefix(480).description
     }
 
-    private func scheduleFallbackIfNeeded(from sourceURL: URL) {
-        playbackFallbackTask?.cancel()
-        guard let fallbackURL, !hasUsedFallback, sourceURL != fallbackURL else { return }
-        playbackFallbackTask = Task { @MainActor in
-            try? await Task.sleep(for: Self.directFirstFrameTimeout)
+    private func scheduleStartupTimeout(from sourceURL: URL) {
+        playbackStartupTask?.cancel()
+        let fallback = hasUsedFallback || sourceURL == fallbackURL ? nil : fallbackURL
+        let timeout = fallback == nil ? Self.firstFrameTimeout : Self.directFirstFrameTimeout
+        playbackStartupTask = Task { @MainActor in
+            try? await Task.sleep(for: timeout)
             guard !Task.isCancelled, playbackState == .preparing else { return }
-            reportPlaybackEvent("fallback_timeout", route: "direct", message: "首帧等待超过 3 秒")
-            switchToFallback(fallbackURL)
+            if let fallback {
+                reportPlaybackEvent("fallback_timeout", route: "direct", message: "首帧等待超过 3 秒")
+                switchToFallback(fallback)
+            } else {
+                markPlaybackFailed(URLError(.timedOut))
+            }
         }
     }
 
@@ -3215,6 +3240,31 @@ private struct VideoControlButton: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+    }
+}
+
+extension View {
+    func videoFullscreenClose(alignment: Alignment = .topTrailing) -> some View {
+        modifier(VideoFullscreenClose(alignment: alignment))
+    }
+}
+
+private struct VideoFullscreenClose: ViewModifier {
+    let alignment: Alignment
+    @Environment(\.dismissAppModal) private var dismiss
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(alignment: alignment) {
+                VideoControlButton(symbol: "xmark", label: "退出全屏", action: close)
+                    .background(.black.opacity(0.56), in: Circle())
+                    .padding(16)
+            }
+            .accessibilityAction(.escape, close)
+    }
+
+    private func close() {
+        dismiss?()
     }
 }
 
@@ -3579,121 +3629,13 @@ private enum XBookmarkStore {
 
 extension View {
     func imageGallery(item: Binding<ImageGallerySelection?>) -> some View {
-        modifier(ImageGalleryPresentationModifier(selection: item))
-    }
-}
-
-private struct ImageGalleryPresentationModifier: ViewModifier {
-    @Binding var selection: ImageGallerySelection?
-
-    func body(content: Content) -> some View {
-        content.background {
-            if selection != nil {
-                ImageGalleryPresentationBridge(selection: $selection)
-                    .frame(width: 0, height: 0)
-            }
-        }
-    }
-}
-
-private struct ImageGalleryPresentationBridge: UIViewControllerRepresentable {
-    @Binding var selection: ImageGallerySelection?
-    @Environment(\.knowledgeReading) private var knowledgeReading
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(selection: $selection)
-    }
-
-    func makeUIViewController(context: Context) -> UIViewController {
-        let controller = UIViewController()
-        controller.view.backgroundColor = .clear
-        controller.view.isUserInteractionEnabled = false
-        return controller
-    }
-
-    func updateUIViewController(_ controller: UIViewController, context: Context) {
-        context.coordinator.selection = $selection
-        context.coordinator.knowledgeReading = knowledgeReading
-        guard let selection else {
-            context.coordinator.dismiss(animated: false)
-            return
-        }
-        context.coordinator.present(selection, from: controller)
-    }
-
-    static func dismantleUIViewController(
-        _ controller: UIViewController,
-        coordinator: Coordinator
-    ) {
-        coordinator.dismiss(animated: false)
-    }
-
-    @MainActor
-    final class Coordinator {
-        var selection: Binding<ImageGallerySelection?>
-        var knowledgeReading = false
-        private var hostingController: UIViewController?
-        private var presentedSelectionID: UUID?
-        private var pendingSelectionID: UUID?
-        private var isDismissing = false
-
-        init(selection: Binding<ImageGallerySelection?>) {
-            self.selection = selection
-        }
-
-        func present(_ selection: ImageGallerySelection, from controller: UIViewController) {
-            guard presentedSelectionID != selection.id, hostingController == nil else { return }
-            guard controller.viewIfLoaded?.window != nil else {
-                guard pendingSelectionID != selection.id else { return }
-                pendingSelectionID = selection.id
-                DispatchQueue.main.async { [weak self, weak controller] in
-                    guard let self, let controller else { return }
-                    self.pendingSelectionID = nil
-                    guard controller.viewIfLoaded?.window != nil,
-                          let selection = self.selection.wrappedValue else { return }
-                    self.present(selection, from: controller)
-                }
-                return
-            }
-
-            pendingSelectionID = nil
-            presentedSelectionID = selection.id
-            let gallery = ImageGalleryView(
+        appFullScreenCover(item: item) { selection in
+            ImageGalleryView(
                 urls: selection.urls,
                 initialIndex: selection.initialIndex,
-                previews: selection.previews,
-                knowledgeReading: knowledgeReading
-            ) { [weak self] in
-                self?.dismiss(animated: true)
-            }
-            let hostingController = UIHostingController(rootView: gallery)
-            hostingController.view.backgroundColor = .clear
-            hostingController.modalPresentationStyle = .overFullScreen
-            hostingController.modalTransitionStyle = .crossDissolve
-            self.hostingController = hostingController
-            controller.present(hostingController, animated: true)
-        }
-
-        func dismiss(animated: Bool) {
-            guard !isDismissing else { return }
-            guard let hostingController else {
-                presentedSelectionID = nil
-                return
-            }
-
-            isDismissing = true
-            let dismissedSelectionID = presentedSelectionID
-            hostingController.dismiss(animated: animated) { [weak self] in
-                guard let self else { return }
-                self.hostingController = nil
-                self.presentedSelectionID = nil
-                self.isDismissing = false
-                // UIKit can finish synchronously while SwiftUI is dismantling the bridge.
-                Task { @MainActor [weak self] in
-                    guard let self, self.selection.wrappedValue?.id == dismissedSelectionID else { return }
-                    self.selection.wrappedValue = nil
-                }
-            }
+                previews: selection.previews
+            )
+            .appPresentationBackground(.black)
         }
     }
 }
@@ -3701,25 +3643,20 @@ private struct ImageGalleryPresentationBridge: UIViewControllerRepresentable {
 struct ImageGalleryView: View {
     let urls: [URL]
     private let previews: [URL: UIImage]
-    private let onDismiss: (() -> Void)?
-    private let knowledgeReading: Bool
-    @Environment(\.dismiss) private var environmentDismiss
+    @Environment(\.knowledgeReading) private var knowledgeReading
+    @Environment(\.dismissAppModal) private var dismiss
     @State private var selectedIndex: Int
 
     init(
         urls: [URL],
         initialIndex: Int = 0,
-        previews: [URL: UIImage],
-        knowledgeReading: Bool = false,
-        onDismiss: (() -> Void)? = nil
+        previews: [URL: UIImage]
     ) {
         let requestedURL = urls.indices.contains(initialIndex) ? urls[initialIndex] : urls.first
         var seen: Set<URL> = []
         let uniqueURLs = urls.filter { seen.insert($0).inserted }
         self.urls = uniqueURLs
         self.previews = previews
-        self.onDismiss = onDismiss
-        self.knowledgeReading = knowledgeReading
         _selectedIndex = State(
             initialValue: requestedURL.flatMap(uniqueURLs.firstIndex(of:)) ?? 0
         )
@@ -3776,7 +3713,6 @@ struct ImageGalleryView: View {
             }
         }
         .statusBarHidden()
-        .interactiveDismissDisabled()
         .accessibilityAction(.escape, requestDismiss)
     }
 
@@ -3821,11 +3757,7 @@ struct ImageGalleryView: View {
     }
 
     private func requestDismiss() {
-        if let onDismiss {
-            onDismiss()
-        } else {
-            environmentDismiss()
-        }
+        dismiss?()
     }
 }
 

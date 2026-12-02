@@ -588,7 +588,7 @@ private struct CompanyNewsDetail: View {
     let companies: [CompanyNewsCompany]
     @State private var originalArticle: String?
     @State private var browser: InAppBrowserDestination?
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissAppModal) private var dismissModal
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
@@ -625,9 +625,7 @@ private struct CompanyNewsDetail: View {
                     .padding(.bottom, 76)
             }
         }
-        .overlay(alignment: .bottomTrailing) {
-            DetailSheetControls(closeLabel: "完成", onClose: dismiss.callAsFunction).padding(12)
-        }
+        .floatingSheetClose("关闭公司资讯") { dismissModal?() }
         .inAppBrowserCover(item: $browser)
         .task(id: item.id) {
             guard item.source != "x", let url = item.sourceWebURL,
@@ -654,15 +652,22 @@ struct GoogleSignalFilterOverlay: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             Color.black.opacity(0.12).ignoresSafeArea().onTapGesture { isPresented = false }
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 12) {
-                Text("公司资讯筛选").font(.headline)
+                HStack {
+                    Text("公司资讯筛选").font(.headline)
+                    Spacer()
+                    DetailSheetCloseButton(action: { isPresented = false }, accessibilityLabel: "关闭筛选")
+                }
                 ForEach(GoogleSignalSentimentFilter.allCases) { value in
                     Button { sentiment = value; isPresented = false } label: {
                         HStack { Text(value.title); Spacer(); if sentiment == value { Image(systemName: "checkmark") } }.padding(.vertical, 6)
                     }
                 }
             }.padding(18).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18)).padding(.horizontal, 18).padding(.bottom, 130)
-        }.accessibilityAddTraits(.isModal)
+        }
+        .accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape) { isPresented = false }
     }
 }
 enum GoogleSignalDateParser {

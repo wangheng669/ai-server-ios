@@ -1,4 +1,3 @@
-import AVKit
 import Observation
 import SwiftUI
 
@@ -683,40 +682,64 @@ private struct XiaohongshuNoteEngagement: View {
 }
 
 private struct XiaohongshuNoteVideo: View {
+    private enum Playback {
+        case idle, loading, ready, failed
+    }
+
     let url: URL
     let cover: URL?
-    @State private var player: AVPlayer?
+    @State private var playback = Playback.idle
 
     var body: some View {
-        Group {
-            if let player {
-                VideoPlayer(player: player)
-            } else {
-                Button {
-                    let video = AVPlayer(url: url)
-                    player = video
-                    video.play()
-                } label: {
-                    ZStack {
-                        Color.black
-                        if let cover {
-                            RemoteImage(url: cover, contentMode: .fit)
-                        }
-                        Image(systemName: "play.fill")
-                            .font(.title3.weight(.semibold))
+        ZStack {
+            Color.black
+            if playback == .loading || playback == .ready {
+                NativeVideoPlayer(
+                    source: VideoPlaybackSource(url: url, label: nil, httpHeaders: [:]),
+                    onReady: { playback = .ready },
+                    onFailed: { playback = .failed }
+                )
+            }
+            if playback != .ready {
+                ZStack {
+                    Color.black
+                    if let cover {
+                        RemoteImage(url: cover, contentMode: .fit)
+                            .allowsHitTesting(false)
+                    }
+                    if playback == .loading {
+                        ProgressView("正在加载视频")
                             .foregroundStyle(.white)
-                            .frame(width: 54, height: 54)
-                            .background(.black.opacity(0.72), in: Circle())
+                            .tint(.white)
+                    } else {
+                        Button {
+                            playback = .loading
+                        } label: {
+                            if playback == .failed {
+                                Label("视频加载失败，重试", systemImage: "arrow.clockwise")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14)
+                                    .frame(minHeight: 44)
+                                    .background(.black.opacity(0.72), in: Capsule())
+                            } else {
+                                Image(systemName: "play.fill")
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 54, height: 54)
+                                    .background(.black.opacity(0.72), in: Circle())
+                                    .contentShape(Rectangle())
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(playback == .failed ? "重试加载视频" : "播放视频")
+                        .accessibilityIdentifier("xiaohongshu-note-play-video")
                     }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("播放视频")
-                .accessibilityIdentifier("xiaohongshu-note-play-video")
             }
         }
         .aspectRatio(4.0 / 3.0, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 12))
-        .onDisappear { player?.pause() }
     }
 }
 

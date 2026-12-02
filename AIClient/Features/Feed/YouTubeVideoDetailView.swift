@@ -79,29 +79,32 @@ actor YouTubePlaybackSourceCache {
 
 struct YouTubeVideoDetailView: View {
     let video: YouTubeVideoDetailModel
-    var presentedAsSheet = true
     var startsAutomatically = false
     var translatesRSSLocally = false
+    let onClose: () -> Void
 
     @State private var cues: [VideoSubtitleCue] = []
     @State private var subtitleStatus = "loading"
     @State private var subtitleError: String?
     @State private var currentMS: Int64 = 0
+    @State private var playbackPositionMS: Int64 = 0
     @State private var isFullscreen = false
-    @State private var isPlaying = false
+    @State private var isFullscreenPlayerActive = false
+    @State private var playbackReady = false
     @State private var playbackFailed = false
     @State private var playbackError: String?
     @State private var playbackSource: VideoPlaybackSource?
     @State private var isResolvingPlayback = false
-    @State private var activePlayerInstance: String?
+    @State private var playbackRequest = 0
     @State private var playbackGeneration = 0
+    @State private var playbackStartMS: Int64 = 0
+    @State private var shouldPlay = true
     @State private var isDescriptionExpanded = false
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
 
     var body: some View {
         VStack(spacing: 0) {
-            player(instanceID: "youtube-detail-inline")
+            player(fullscreen: false)
                 .aspectRatio(16 / 9, contentMode: .fit)
                 .frame(maxWidth: .infinity)
                 .background(Color.black)
@@ -119,34 +122,18 @@ struct YouTubeVideoDetailView: View {
                     if !video.videoID.isEmpty {
                         subtitleSection
                     }
-                    Color.clear.frame(height: presentedAsSheet ? 64 : 32)
+                    Color.clear.frame(height: 64)
                 }
             }
         }
         .background(Color(uiColor: .systemBackground))
-        .floatingSheetClose("关闭视频详情", isVisible: presentedAsSheet, action: dismiss.callAsFunction)
-        .navigationTitle(presentedAsSheet ? "" : "视频详情")
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationBarBackButtonHidden(true)
-        .toolbar(.hidden, for: .tabBar)
-        .toolbar {
-            if !presentedAsSheet {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button { dismiss() } label: {
-                        Image(systemName: "chevron.left")
-                    }
-                    .accessibilityLabel("返回")
-                }
-            }
+        .floatingSheetClose("关闭视频详情", action: onClose)
+        .accessibilityAction(.escape, onClose)
+        .task(id: video.id) { await loadSubtitles() }
+        .task(id: playbackRequest) {
+            if startsAutomatically || playbackRequest > 0 { await loadPlaybackSource() }
         }
-        .task(id: video.id) {
-            async let subtitles: Void = loadSubtitles()
-            if startsAutomatically {
-                await startPlayback(instanceID: "youtube-detail-inline")
-            }
-            await subtitles
-        }
-        .appFullScreenCover(isPresented: $isFullscreen) {
+        .appFullScreenCover(isPresented: $isFullscreen, onDismiss: finishFullscreen) {
             fullscreenPlayer
         }
     }
@@ -200,8 +187,8 @@ struct YouTubeVideoDetailView: View {
                 Button { openOriginal() } label: { actionLabel("原视频", symbol: "arrow.up.right.square") }
                     .buttonStyle(.plain)
                     .disabled(video.originalURL == nil)
-                if isPlaying {
-                    Button { Task { await startPlayback(instanceID: "youtube-detail-inline") } } label: {
+                if playbackReady {
+                    Button { requestPlayback(at: 0) } label: {
                         actionLabel("重新播放", symbol: "arrow.counterclockwise")
                     }
                     .buttonStyle(.plain)
@@ -270,46 +257,58 @@ struct YouTubeVideoDetailView: View {
         .padding(.top, 24)
     }
 
-    private func player(instanceID: String, showsFullscreenButton: Bool = true) -> some View {
-        ZStack(alignment: .topTrailing) {
-            if activePlayerInstance == instanceID, let playbackSource {
+    private func player(fullscreen: Bool) -> some View {
+        let isActive = fullscreen == isFullscreenPlayerActive
+        let generation = playbackGeneration
+        return ZStack(alignment: .topTrailing) {
+            if isActive, let playbackSource, !playbackFailed {
                 NativeVideoPlayer(
                     source: playbackSource,
-                    startsAt: Double(currentMS) / 1_000,
-                    onReady: { isPlaying = true; playbackFailed = false; playbackError = nil },
+                    startsAt: Double(playbackStartMS) / 1_000,
+                    autoplays: shouldPlay,
+                    onReady: {
+                        guard isCurrentPlayer(fullscreen: fullscreen, generation: generation) else { return }
+                        playbackReady = true
+                    },
                     onFailed: {
+                        guard isCurrentPlayer(fullscreen: fullscreen, generation: generation) else { return }
                         playbackFailed = true
-                        isPlaying = false
+                        playbackReady = false
                         playbackError = "视频加载失败，请重试或查看原视频。"
                     },
                     onTime: { seconds in
-                    let isFullPlayer = instanceID == "youtube-detail-full"
-                    guard isFullPlayer == isFullscreen else { return }
-                    updatePlaybackTime(seconds)
+                        guard isCurrentPlayer(fullscreen: fullscreen, generation: generation) else { return }
+                        updatePlaybackTime(seconds)
+                    },
+                    onPlaybackChange: { playing in
+                        guard isCurrentPlayer(fullscreen: fullscreen, generation: generation) else { return }
+                        shouldPlay = playing
                     }
                 )
-                .id("\(instanceID)-\(playbackGeneration)")
+                .id(generation)
             }
-            if activePlayerInstance != instanceID || playbackSource == nil || !isPlaying {
-                videoPoster(instanceID: instanceID)
+            if !isActive || !playbackReady {
+                videoPoster
             }
-            if showsFullscreenButton {
+            if !fullscreen {
                 Button { enterFullscreen() } label: {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
                         .foregroundStyle(.white)
-                        .padding(10)
+                        .frame(width: 44, height: 44)
                         .background(.black.opacity(0.62), in: Circle())
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel("横屏全屏播放")
                 .padding(10)
             }
         }
         .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("youtube-player-\(instanceID)")
+        .accessibilityIdentifier(fullscreen ? "youtube-player-youtube-detail-full" : "youtube-player-youtube-detail-inline")
         .accessibilityValue("\(currentMS / 1_000)")
     }
 
-    private func videoPoster(instanceID: String) -> some View {
+    private var videoPoster: some View {
         let screen = UIScreen.main
         let request = video.coverURL.map {
             ImageLoader.request(
@@ -326,17 +325,20 @@ struct YouTubeVideoDetailView: View {
             }
             LinearGradient(colors: [.black.opacity(0.08), .black.opacity(0.42)], startPoint: .top, endPoint: .bottom)
             VStack(spacing: 10) {
-                Button { Task { await startPlayback(instanceID: instanceID) } } label: {
-                    if isWaitingForPlayback {
-                        ProgressView().tint(.white)
-                    } else {
-                        Image(systemName: playbackFailed ? "arrow.clockwise" : "play.fill")
-                            .font(.system(size: 24, weight: .bold))
-                            .foregroundStyle(.white)
+                Button { requestPlayback(at: playbackPositionMS) } label: {
+                    Group {
+                        if isWaitingForPlayback {
+                            ProgressView().tint(.white)
+                        } else {
+                            Image(systemName: playbackFailed ? "arrow.clockwise" : "play.fill")
+                                .font(.system(size: 24, weight: .bold))
+                                .foregroundStyle(.white)
+                        }
                     }
+                    .frame(width: 62, height: 62)
+                    .background(.black.opacity(0.68), in: Circle())
+                    .contentShape(Rectangle())
                 }
-                .frame(width: 62, height: 62)
-                .background(.black.opacity(0.68), in: Circle())
                 .buttonStyle(.plain)
                 .disabled(isWaitingForPlayback)
                 .accessibilityLabel(isWaitingForPlayback ? "正在解析视频" : (playbackFailed ? "重新加载视频" : "播放视频"))
@@ -358,44 +360,32 @@ struct YouTubeVideoDetailView: View {
     }
 
     private var isWaitingForPlayback: Bool {
-        isResolvingPlayback || (playbackSource != nil && !isPlaying && !playbackFailed)
+        isResolvingPlayback || (playbackSource != nil && !playbackReady && !playbackFailed)
     }
 
     private var fullscreenPlayer: some View {
-        ZStack {
-                Color.black.ignoresSafeArea()
-                player(instanceID: "youtube-detail-full", showsFullscreenButton: false)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
-                if let cue = activeCue {
-                    Text(cue.text)
-                        .font(.system(size: 22, weight: .semibold))
-                        .multilineTextAlignment(.center)
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 22)
-                        .padding(.vertical, 10)
-                        .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 8))
-                        .padding(.horizontal, 34)
-                        .padding(.bottom, 34)
-                        .frame(maxHeight: .infinity, alignment: .bottom)
-                }
+        ZStack(alignment: .bottom) {
+            Color.black.ignoresSafeArea()
+            player(fullscreen: true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+            if let cue = activeCue {
+                Text(cue.text)
+                    .font(.system(size: 22, weight: .semibold))
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 10)
+                    .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.horizontal, 34)
+                    .padding(.bottom, 60)
+                    .allowsHitTesting(false)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .ignoresSafeArea()
-            .overlay(alignment: .bottomTrailing) {
-                Button { exitFullscreen() } label: {
-                    Image(systemName: "xmark")
-                        .font(.headline)
-                        .foregroundStyle(.white)
-                        .frame(width: 44, height: 44)
-                        .background(.black.opacity(0.55), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("退出全屏播放")
-                .padding(18)
-            }
+        }
+        .videoFullscreenClose()
+        .statusBarHidden()
+        .appPresentationBackground(.black)
         .onAppear { AppOrientationController.shared.setVideoFullscreen(true) }
-        .onDisappear { AppOrientationController.shared.setVideoFullscreen(false) }
     }
 
     @ViewBuilder private func subtitleRows(excluding cueID: VideoSubtitleCue.ID?) -> some View {
@@ -457,64 +447,75 @@ struct YouTubeVideoDetailView: View {
     private func updatePlaybackTime(_ seconds: Double) {
         guard seconds.isFinite, seconds >= 0 else { return }
         let nextMS = Int64(seconds * 1_000)
-        // Keep playback position current even when no subtitle cue is available.
+        playbackPositionMS = nextMS
         guard nextMS / 1_000 != currentMS / 1_000
             || cue(at: nextMS)?.id != activeCue?.id else { return }
         currentMS = nextMS
     }
 
     private func seek(to cue: VideoSubtitleCue) {
-        currentMS = cue.startMS
-        playbackGeneration += 1
+        requestPlayback(at: cue.startMS)
     }
 
-    private func startPlayback(instanceID: String) async {
-        guard !isResolvingPlayback else { return }
+    private func requestPlayback(at milliseconds: Int64) {
+        currentMS = milliseconds
+        playbackPositionMS = milliseconds
+        playbackStartMS = milliseconds
+        playbackReady = false
         playbackFailed = false
         playbackError = nil
-        activePlayerInstance = instanceID
-        guard playbackSource == nil else {
-            playbackGeneration += 1
-            return
-        }
+        shouldPlay = true
+        playbackGeneration += 1
+        playbackRequest += 1
+    }
+
+    private func loadPlaybackSource() async {
+        guard playbackSource == nil else { return }
+        let request = playbackRequest
         guard let url = video.originalURL else {
             playbackFailed = true
             playbackError = "此视频暂时无法在应用内播放。"
             return
         }
         isResolvingPlayback = true
-        defer { isResolvingPlayback = false }
+        defer {
+            if request == playbackRequest { isResolvingPlayback = false }
+        }
         do {
             let source = try await YouTubePlaybackSourceCache.shared.source(
                 url: url, title: video.title, baseURL: ServerConfiguration.currentURL
             )
             try Task.checkCancellation()
+            guard request == playbackRequest else { return }
             playbackSource = source
-            playbackGeneration += 1
         } catch is CancellationError {
             return
         } catch {
+            guard !Task.isCancelled, request == playbackRequest else { return }
             playbackFailed = true
             playbackError = NetworkErrorPresentation.message(for: error)
         }
     }
 
     private func enterFullscreen() {
-        isPlaying = false
-        activePlayerInstance = "youtube-detail-full"
-        playbackGeneration += 1
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) { isFullscreen = true }
+        transferPlayback(fullscreen: true)
+        isFullscreen = true
     }
 
-    private func exitFullscreen() {
-        isPlaying = false
-        activePlayerInstance = "youtube-detail-inline"
+    private func finishFullscreen() {
+        AppOrientationController.shared.setVideoFullscreen(false)
+        transferPlayback(fullscreen: false)
+    }
+
+    private func transferPlayback(fullscreen: Bool) {
+        playbackStartMS = playbackPositionMS
+        playbackReady = false
         playbackGeneration += 1
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) { isFullscreen = false }
+        isFullscreenPlayerActive = fullscreen
+    }
+
+    private func isCurrentPlayer(fullscreen: Bool, generation: Int) -> Bool {
+        fullscreen == isFullscreenPlayerActive && generation == playbackGeneration
     }
 
     private func openOriginal() {

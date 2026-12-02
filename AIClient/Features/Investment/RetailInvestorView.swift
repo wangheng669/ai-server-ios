@@ -380,7 +380,8 @@ struct InvestorMoodVideoDetailSheet: View {
     private static let playbackPreparationTimeout: Duration = .seconds(6)
 
     let item: InvestorMoodItem
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissAppModal) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var player = AVPlayer()
     @State private var isPlaybackReady = false
     @State private var playbackFailed = false
@@ -430,16 +431,33 @@ struct InvestorMoodVideoDetailSheet: View {
                 .padding(.bottom, 48)
             }
             .toolbar(.hidden, for: .navigationBar)
-            .overlay(alignment: .bottomTrailing) {
-                DetailSheetCloseButton(action: dismiss.callAsFunction, accessibilityLabel: "关闭视频详情")
-                    .padding(16)
-            }
+            .floatingSheetClose("关闭视频详情", action: close)
         }
+        .accessibilityAction(.escape, close)
         .task(id: "\(item.id)-\(playbackAttempt)") {
             guard item.directPlaybackURL != nil else { return }
             await startPlayback()
         }
+        .onReceive(
+            NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime)
+                .receive(on: DispatchQueue.main)
+        ) { notification in
+            guard isPlaybackReady, let failed = notification.object as? AVPlayerItem,
+                  failed === player.currentItem else { return }
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+            isPlaybackReady = false
+            playbackFailed = true
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { player.pause() }
+        }
         .onDisappear { player.pause() }
+    }
+
+    private func close() {
+        player.pause()
+        dismiss?()
     }
 
     private func readingSection(_ title: String, text: String) -> some View {

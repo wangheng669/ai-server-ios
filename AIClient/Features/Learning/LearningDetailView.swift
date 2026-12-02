@@ -7,7 +7,7 @@ struct LearningDetailView: View {
     let repository: LearningContentRepository
     let progressStore: LearningProgressStore
     let position: LearningLessonPosition?
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissAppModal) private var dismissModal
     @Environment(\.openURL) private var openURL
 
     var body: some View {
@@ -50,7 +50,6 @@ struct LearningDetailView: View {
         .overlay(alignment: .bottomTrailing) { detailActions.padding(12) }
         .background(KnowledgePagePalette.canvas.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
-        .background(InteractivePopGestureEnabler())
         .simultaneousGesture(edgeBackGesture)
         .task { await repository.load(id: topic.id) }
     }
@@ -58,7 +57,7 @@ struct LearningDetailView: View {
     private var detailActions: some View {
         DetailSheetControls(
             closeLabel: "关闭学习详情",
-            onClose: dismiss.callAsFunction
+            onClose: { dismissModal?() }
         ) {
             Button { openURL(topic.url) } label: {
                 Image(systemName: "safari")
@@ -70,7 +69,7 @@ struct LearningDetailView: View {
 
     private func completeLesson() {
         progressStore.markCompleted(topic.id)
-        dismiss()
+        dismissModal?()
     }
 
     private var edgeBackGesture: some Gesture {
@@ -82,7 +81,7 @@ struct LearningDetailView: View {
                       abs(horizontalDistance) > abs(value.translation.height) else {
                     return
                 }
-                dismiss()
+                dismissModal?()
             }
     }
 }

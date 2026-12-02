@@ -427,7 +427,6 @@ struct TodayBriefGroupBar: View {
 }
 
 private struct TodaySourceReader: View {
-    @Environment(\.dismiss) private var dismiss
     @State private var selectedSourceID: Int?
 
     let sources: [TodaySourcePresentation]
@@ -435,10 +434,13 @@ private struct TodaySourceReader: View {
     let isLoading: Bool
     let retryReport: () async -> Void
     let feedModel: NewsFeedViewModel?
+    let onClose: () -> Void
 
     var body: some View {
         if let source = sources.first(where: { $0.id == selectedSourceID }) ?? sources.first {
-            FeedPostSheetContent(post: source.post, model: feedModel, showsXTranslationsOnly: true)
+            FeedPostSheetContent(
+                post: source.post, model: feedModel, onClose: onClose, showsXTranslationsOnly: true
+            )
                 .id(source.id)
                 .safeAreaInset(edge: .top, spacing: 0) {
                     if sources.count > 1 || sources.count < referenceCount {
@@ -450,7 +452,8 @@ private struct TodaySourceReader: View {
                 sourceStatus
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .floatingSheetClose("关闭阅读", action: dismiss.callAsFunction)
+            .floatingSheetClose("关闭阅读", action: onClose)
+            .accessibilityAction(.escape) { onClose() }
         }
     }
 
@@ -614,11 +617,13 @@ private struct TodayBriefDeck: View {
                         referenceCount: postIDs.count,
                         isLoading: isLoadingSources,
                         retryReport: retryReport,
-                        feedModel: feedModel
+                        feedModel: feedModel,
+                        onClose: { reading = nil }
                     )
                 case let .activity(post):
                     FeedPostSheetContent(
-                        post: post, model: feedModel, requiresStoredDetail: true, showsXTranslationsOnly: true
+                        post: post, model: feedModel, onClose: { reading = nil },
+                        requiresStoredDetail: true, showsXTranslationsOnly: true
                     )
                 }
             }
@@ -720,7 +725,9 @@ private struct TodayBriefDeck: View {
                         if shuffle == nil { reading = .card(card.id) }
                     },
                     openStock: { stock in
-                        presentedStock = MarketDetailRoute(symbol: stock.symbol, companyName: stock.name)
+                        if shuffle == nil {
+                            presentedStock = MarketDetailRoute(symbol: stock.symbol, companyName: stock.name)
+                        }
                     }
                 )
                 .frame(width: width)

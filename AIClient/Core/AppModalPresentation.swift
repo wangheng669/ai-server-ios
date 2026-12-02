@@ -6,6 +6,10 @@ enum AppModalMotion {
     static var animation: Animation { .easeOut(duration: UIAccessibility.isReduceMotionEnabled ? 0.12 : duration) }
 }
 
+extension EnvironmentValues {
+    @Entry var dismissAppModal: (() -> Void)?
+}
+
 extension View {
     func appSheet<Item: Identifiable, Sheet: View>(
         item: Binding<Item?>,
@@ -41,14 +45,17 @@ extension View {
         appModal(isPresented: isPresented, fullscreen: true, onDismiss: onDismiss, content: content)
     }
 
-    private func appModal<Item: Identifiable, Sheet: View>(
+    func appModal<Item: Identifiable, Sheet: View>(
         item: Binding<Item?>,
         fullscreen: Bool,
-        onDismiss: (() -> Void)?,
-        content: @escaping (Item) -> Sheet
+        abovePresentedContent: Bool = false,
+        onDismiss: (() -> Void)? = nil,
+        @ViewBuilder content: @escaping (Item) -> Sheet
     ) -> some View {
-        modifier(AppModalModifier(selection: item, dismissedSelection: nil, fullscreen: fullscreen, onDismiss: onDismiss) {
-            $0.map { item in (AnyHashable(item.id), content(item)) }
+        modifier(AppModalModifier(selection: item, dismissedSelection: nil, fullscreen: fullscreen,
+                                  abovePresentedContent: abovePresentedContent,
+                                  onDismiss: onDismiss, identity: { $0.map { AnyHashable($0.id) } }) {
+            $0.map(content)
         })
     }
 
@@ -60,8 +67,9 @@ extension View {
         content: @escaping () -> Sheet
     ) -> some View {
         modifier(AppModalModifier(selection: isPresented, dismissedSelection: false, fullscreen: fullscreen,
-                                  initialContentHeight: initialContentHeight, onDismiss: onDismiss) {
-            $0 ? (AnyHashable(true), content()) : nil
+                                  initialContentHeight: initialContentHeight, onDismiss: onDismiss,
+                                  identity: { $0 ? AnyHashable(true) : nil }) {
+            $0 ? content() : nil
         })
     }
 }
@@ -72,19 +80,21 @@ private struct AppModalModifier<Selection, Sheet: View>: ViewModifier {
     @Binding var selection: Selection
     let dismissedSelection: Selection
     let fullscreen: Bool
+    var abovePresentedContent = false
     var initialContentHeight: CGFloat? = nil
     let onDismiss: (() -> Void)?
-    let presentation: (Selection) -> (id: AnyHashable, view: Sheet)?
+    let identity: (Selection) -> AnyHashable?
+    let presentation: (Selection) -> Sheet?
 
     func body(content: Content) -> some View {
-        let presented = presentation(selection)
-        return content.background(AppModalPresenter(
-            identity: presented?.id,
+        content.background(AppModalPresenter(
+            identity: identity(selection),
             fullscreen: fullscreen,
+            abovePresentedContent: abovePresentedContent,
             initialContentHeight: initialContentHeight,
-            content: presented?.view,
-            onDismiss: {
-                selection = dismissedSelection
+            content: presentation(selection),
+            onDismiss: { closedIdentity, clearsSelection in
+                if clearsSelection, identity(selection) == closedIdentity { selection = dismissedSelection }
                 onDismiss?()
             }
         ))
@@ -94,9 +104,10 @@ private struct AppModalModifier<Selection, Sheet: View>: ViewModifier {
 private struct AppModalPresenter<Sheet: View>: UIViewControllerRepresentable {
     let identity: AnyHashable?
     let fullscreen: Bool
+    let abovePresentedContent: Bool
     let initialContentHeight: CGFloat?
     let content: Sheet?
-    let onDismiss: () -> Void
+    let onDismiss: (AnyHashable, Bool) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeUIViewController(context: Context) -> Anchor {
@@ -110,34 +121,34 @@ private struct AppModalPresenter<Sheet: View>: UIViewControllerRepresentable {
     func updateUIViewController(_ anchor: Anchor, context: Context) {
         let coordinator = context.coordinator
         coordinator.fullscreen = fullscreen
+        coordinator.abovePresentedContent = abovePresentedContent
         coordinator.initialContentHeight = initialContentHeight
-        let openURL = context.environment.openURL
-        let scenePhase = context.environment.scenePhase
-        let knowledgeReading = context.environment.knowledgeReading
-        coordinator.content = content.map { content in
-            ContentView(
+        if let content, let identity {
+            coordinator.content = PresentedContent(
                 content: content,
                 identity: identity,
-                openURL: openURL,
-                scenePhase: scenePhase,
-                knowledgeReading: knowledgeReading
-            ) { [weak coordinator] options in
-                coordinator?.updateOptions(options)
-            }
+                openURL: context.environment.openURL,
+                scenePhase: context.environment.scenePhase,
+                knowledgeReading: context.environment.knowledgeReading
+            )
+        } else {
+            coordinator.content = nil
         }
         coordinator.onDismiss = onDismiss
         coordinator.update(from: anchor)
     }
     static func dismantleUIViewController(_ anchor: Anchor, coordinator: Coordinator) {
-        if let host = coordinator.host, !host.isBeingDismissed { host.dismiss(animated: false) }
+        coordinator.dismantle()
     }
 
     final class Anchor: UIViewController {
         var onReady: (() -> Void)?
-        var presentationOwner: UIViewController {
+        func presentationOwner(abovePresentedContent: Bool) -> UIViewController {
             var owner: UIViewController = self
             while let parent = owner.parent { owner = parent }
-            while let presented = owner.presentedViewController { owner = presented }
+            if abovePresentedContent {
+                while let presented = owner.presentedViewController { owner = presented }
+            }
             return owner
         }
         override func loadView() {
@@ -151,21 +162,28 @@ private struct AppModalPresenter<Sheet: View>: UIViewControllerRepresentable {
         }
     }
 
-    struct ContentView: View {
+    struct PresentedContent {
         let content: Sheet
-        let identity: AnyHashable?
+        let identity: AnyHashable
         let openURL: OpenURLAction
         let scenePhase: ScenePhase
         let knowledgeReading: Bool
+    }
+
+    struct ContentView: View {
+        let presentation: PresentedContent
+        let onClose: () -> Void
         let onOptions: (AppModalOptions) -> Void
+
         var body: some View {
-            content
-                .id(identity)
+            presentation.content
+                .id(presentation.identity)
                 .scrollBounceBehavior(.basedOnSize, axes: [.vertical, .horizontal])
                 .onPreferenceChange(AppModalOptionsKey.self, perform: onOptions)
-                .environment(\.openURL, openURL)
-                .environment(\.scenePhase, scenePhase)
-                .environment(\.knowledgeReading, knowledgeReading)
+                .environment(\.dismissAppModal, onClose)
+                .environment(\.openURL, presentation.openURL)
+                .environment(\.scenePhase, presentation.scenePhase)
+                .environment(\.knowledgeReading, presentation.knowledgeReading)
                 .environment(\.rootTabIsActive, true)
                 .environment(\.rootBottomChromeHeight, 0)
         }
@@ -174,13 +192,17 @@ private struct AppModalPresenter<Sheet: View>: UIViewControllerRepresentable {
     final class Host: UIHostingController<ContentView> {
         var onClosed: (() -> Void)?
         private var start: CFTimeInterval = 0
+        override func accessibilityPerformEscape() -> Bool {
+            rootView.onClose()
+            return true
+        }
         override func viewWillAppear(_ animated: Bool) { super.viewWillAppear(animated); start = CACurrentMediaTime() }
         override func viewDidAppear(_ animated: Bool) { super.viewDidAppear(animated); record("present") }
         override func viewWillDisappear(_ animated: Bool) { super.viewWillDisappear(animated); start = CACurrentMediaTime() }
         override func viewDidDisappear(_ animated: Bool) {
             super.viewDidDisappear(animated)
             record("dismiss")
-            if isBeingDismissed || presentingViewController == nil { onClosed?() }
+            if isBeingDismissed || presentingViewController?.isBeingDismissed != false { onClosed?() }
         }
         private func record(_ phase: String) {
             #if DEBUG
@@ -205,13 +227,18 @@ private struct AppModalPresenter<Sheet: View>: UIViewControllerRepresentable {
             .init("app-content-height")
         }
 
-        var content: ContentView?
+        var content: PresentedContent?
         var fullscreen = false
+        var abovePresentedContent = false
         var initialContentHeight: CGFloat?
         private var options = AppModalOptions()
         private var allowsCompactReading: Bool?
-        var onDismiss: (() -> Void)?
-        var host: Host?
+        var onDismiss: ((AnyHashable, Bool) -> Void)?
+        private weak var anchor: Anchor?
+        private var host: Host?
+        private var presentationID: UUID?
+        private var presentationScheduled = false
+        private var dismissalRequested = false
         private var closing = false
 
         private var contentHeight: CGFloat? {
@@ -219,48 +246,113 @@ private struct AppModalPresenter<Sheet: View>: UIViewControllerRepresentable {
         }
 
         func update(from anchor: Anchor) {
-            guard anchor.viewIfLoaded?.window != nil else { return }
-            guard let content else {
-                if let host, !closing {
-                    closing = true
-                    if host.presentingViewController == nil { host.onClosed?() }
-                    else { host.dismiss(animated: true) }
+            self.anchor = anchor
+            reconcile()
+        }
+
+        private func reconcile() {
+            if let host, let presentationID {
+                guard !closing, !host.isBeingDismissed else { return }
+                let sameSelection = content?.identity == host.rootView.presentation.identity
+                if dismissalRequested || !sameSelection {
+                    guard !host.isBeingPresented else { return }
+                    dismiss(host, clearsSelection: dismissalRequested && sameSelection)
+                } else if let content {
+                    host.rootView = hostedContent(content, id: presentationID)
                 }
                 return
             }
-            if let host {
-                if !closing {
-                    if host.rootView.identity != content.identity { allowsCompactReading = nil }
-                    host.rootView = content
-                }
+
+            guard content != nil, !presentationScheduled else { return }
+            presentationScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                self?.presentIfPossible()
+            }
+        }
+
+        private func presentIfPossible() {
+            presentationScheduled = false
+            guard host == nil, let content, let anchor, let window = anchor.viewIfLoaded?.window else { return }
+            let owner = anchor.presentationOwner(abovePresentedContent: abovePresentedContent)
+            if let transition = owner.transitionCoordinator,
+               transition.animate(alongsideTransition: nil, completion: { [weak self] _ in self?.reconcile() }) {
                 return
             }
-            guard anchor.presentationOwner.presentedViewController == nil else { return }
-            let host = Host(rootView: content)
+            guard owner.presentedViewController == nil, !owner.isBeingDismissed else { return }
+
+            let id = UUID()
+            let host = Host(rootView: hostedContent(content, id: id))
+            presentationID = id
+            self.host = host
             host.modalPresentationStyle = .custom
             host.transitioningDelegate = self
             host.view.backgroundColor = .systemBackground
             host.view.accessibilityViewIsModal = true
-            host.onClosed = { [weak self] in
-                guard let self else { return }
-                self.host = nil
-                self.closing = false
-                self.allowsCompactReading = nil
-                self.options.readingContentHeight = nil
-                self.options.contentHeight = nil
-                self.onDismiss?()
+            host.onClosed = { [weak self, weak host] in
+                DispatchQueue.main.async {
+                    guard let self, let host, !self.closing else { return }
+                    self.finishDismissal(of: host, clearsSelection: true)
+                }
             }
-            self.host = host
             host.modalPresentationCapturesStatusBarAppearance = true
-            host.view.frame = anchor.view.window?.bounds ?? anchor.view.bounds
-            DispatchQueue.main.async { [weak self, weak anchor, weak host] in
-                guard let self, let anchor, let host, self.content != nil, !self.closing,
-                      anchor.viewIfLoaded?.window != nil else { return }
-                anchor.presentationOwner.present(host, animated: true)
+            host.view.frame = window.bounds
+            owner.present(host, animated: true) { [self] in
+                reconcile()
             }
         }
 
-        func updateOptions(_ updated: AppModalOptions) {
+        private func hostedContent(_ content: PresentedContent, id: UUID) -> ContentView {
+            ContentView(presentation: content) { [weak self] in
+                guard let self, self.presentationID == id else { return }
+                self.dismissalRequested = true
+                self.reconcile()
+            } onOptions: { [weak self] options in
+                guard let self, self.presentationID == id else { return }
+                self.updateOptions(options)
+            }
+        }
+
+        private func dismiss(_ host: Host, clearsSelection: Bool) {
+            closing = true
+            guard let presenter = host.presentingViewController else {
+                finishDismissal(of: host, clearsSelection: clearsSelection)
+                return
+            }
+            presenter.dismiss(animated: anchor != nil) { [self] in
+                finishDismissal(of: host, clearsSelection: clearsSelection)
+            }
+        }
+
+        private func finishDismissal(of host: Host, clearsSelection: Bool) {
+            guard self.host === host else { return }
+            let closedIdentity = host.rootView.presentation.identity
+            self.host = nil
+            presentationID = nil
+            closing = false
+            dismissalRequested = false
+            allowsCompactReading = nil
+            options = AppModalOptions()
+            let shouldClear = clearsSelection && anchor != nil
+            if shouldClear, content?.identity == closedIdentity { content = nil }
+            onDismiss?(closedIdentity, shouldClear)
+            reconcile()
+        }
+
+        func dismantle() {
+            anchor = nil
+            content = nil
+            guard let host, !closing, !host.isBeingPresented else { return }
+            DispatchQueue.main.async { [self] in
+                guard self.host === host, !closing else { return }
+                if host.isBeingDismissed || host.presentingViewController?.isBeingDismissed == true {
+                    finishDismissal(of: host, clearsSelection: false)
+                } else {
+                    dismiss(host, clearsSelection: false)
+                }
+            }
+        }
+
+        private func updateOptions(_ updated: AppModalOptions) {
             let previous = options
             let previousContentHeight = contentHeight
             options = updated
@@ -356,6 +448,19 @@ private struct AppModalPresenter<Sheet: View>: UIViewControllerRepresentable {
                   let detent = options.detents?.first(where: { $0.identifier == id }) else { return }
             options.onSelectionChange?(detent)
         }
+
+        func presentationControllerWillDismiss(_ presentationController: UIPresentationController) {
+            guard let host, presentationController.presentedViewController === host, !closing else { return }
+            host.transitionCoordinator?.animate(alongsideTransition: nil) { [weak self] context in
+                if context.isCancelled { self?.reconcile() }
+            }
+        }
+
+        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+            guard let host, presentationController.presentedViewController === host, !closing else { return }
+            finishDismissal(of: host, clearsSelection: true)
+        }
+
         func animationController(forPresented presented: UIViewController, presenting: UIViewController, source: UIViewController) -> UIViewControllerAnimatedTransitioning? {
             AppModalAnimator(presenting: true)
         }
@@ -575,14 +680,14 @@ struct AppModalContractPreview: View {
 }
 
 private struct AppModalContractChild: View {
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissAppModal) private var dismiss
     var body: some View {
         VStack(spacing: 0) {
             Text("子弹窗内容")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .overlay(alignment: .bottomTrailing) {
-            DetailSheetControls(closeLabel: "关闭子弹窗", onClose: dismiss.callAsFunction).padding(12)
+            DetailSheetControls(closeLabel: "关闭子弹窗", onClose: { dismiss?() }).padding(12)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("modal-contract-child")
