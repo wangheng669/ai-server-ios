@@ -945,7 +945,7 @@ private struct MarketInstrumentDetailView: View {
     private var stockLogo: some View {
         let size: CGFloat = 40
         if let quote {
-            MarketInstrumentLogo(quote: quote, path: companyLogoPath, size: size)
+            MarketInstrumentLogo(symbol: quote.symbol, name: quote.presentationName, path: companyLogoPath, size: size)
         } else {
             let monogram = Text(String(symbol.prefix(3)))
                 .font(.caption.weight(.semibold))
@@ -1046,7 +1046,7 @@ private struct MarketInstrumentDetailView: View {
     private var detailToolbar: some View {
         HStack(spacing: 9) {
             if let quote {
-                MarketInstrumentLogo(quote: quote, path: companyLogoPath, size: 37)
+                MarketInstrumentLogo(symbol: quote.symbol, name: quote.presentationName, path: companyLogoPath, size: 37)
                     .accessibilityHidden(true)
             }
             VStack(alignment: .leading, spacing: 3) {
@@ -3036,7 +3036,7 @@ private struct MarketConstituentRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            CompanyLogo(quote: quote, path: logoPath)
+            CompanyLogo(name: quote.presentationName, path: logoPath)
             VStack(alignment: .leading, spacing: 4) {
                 Text(quote.presentationName).font(.system(size: 14, weight: .semibold)).lineLimit(1)
                 HStack(spacing: 5) {
@@ -3081,18 +3081,23 @@ private struct MarketConstituentRow: View {
 }
 
 struct MarketInstrumentLogo: View {
-    let quote: MarketQuote
+    let symbol: String
+    let name: String
     let path: String?
     var size: CGFloat = 40
 
+    var usesLocalArtwork: Bool {
+        symbol == "^VIX" || CommodityLogoKind(symbol: symbol) != nil
+    }
+
     @ViewBuilder
     var body: some View {
-        if quote.symbol == "^VIX" {
+        if symbol == "^VIX" {
             VIXLogo(size: size)
-        } else if let commodity = CommodityLogoKind(symbol: quote.symbol) {
+        } else if let commodity = CommodityLogoKind(symbol: symbol) {
             CommodityLogo(kind: commodity, size: size)
         } else {
-            CompanyLogo(quote: quote, path: path, size: size)
+            CompanyLogo(name: name, path: path, size: size)
         }
     }
 }
@@ -3179,7 +3184,7 @@ private struct CommodityLogo: View {
 }
 
 private struct CompanyLogo: View {
-    let quote: MarketQuote
+    let name: String
     let path: String?
     var size: CGFloat = 40
 
@@ -3197,8 +3202,8 @@ private struct CompanyLogo: View {
     }
 
     private var fallback: some View {
-        Text(String(quote.presentationName.prefix(2)))
-            .font(.system(size: size * 0.25, weight: .semibold, design: .rounded))
+        Text(String(name.prefix(2)))
+            .font(.system(size: max(8, size * 0.25), weight: .semibold, design: .rounded))
             .foregroundStyle(.secondary)
             .minimumScaleFactor(0.7)
     }

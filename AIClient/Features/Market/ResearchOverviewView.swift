@@ -316,6 +316,7 @@ struct ResearchHomeView: View {
             ResearchBreadthTable(rows: [
                 ResearchBreadthRow(
                     title: "全 A 股",
+                    icon: "chart.bar.xaxis",
                     breadth: market?.breadth,
                     unit: "家",
                     emptyLabel: isLoadingMarket || store.isRetrying ? "加载中" : "暂无数据",
@@ -323,6 +324,7 @@ struct ResearchHomeView: View {
                 ),
                 ResearchBreadthRow(
                     title: "申万行业",
+                    icon: "square.grid.2x2.fill",
                     breadth: industry?.breadth,
                     unit: "个",
                     emptyLabel: industry == nil && !store.industryQuotesUnavailable ? "加载中" : "暂无数据"
@@ -503,12 +505,13 @@ private struct ResearchGlobalMarketSnapshot: View {
     ) -> some View {
         lineButton("research-market-\(symbol)", action: { onOpenQuote(symbol) }) {
             columns {
-                HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    ResearchInstrumentImage(symbol: symbol, name: title, size: 22, store: store)
                     rowTitle(title, detail: detail)
                     if trend.count > 1 {
                         ResearchSparkline(values: trend, color: tint)
                             .equatable()
-                            .frame(width: 35, height: trendHeight)
+                            .frame(width: 25, height: trendHeight)
                             .accessibilityHidden(true)
                     }
                 }
@@ -534,7 +537,10 @@ private struct ResearchGlobalMarketSnapshot: View {
         let movement = change.map { String(format: "%+.1f 分", $0) } ?? "—"
         return lineButton("research-sentiment", action: onOpenSentiment) {
             columns {
-                rowTitle("CNN 市场情绪", detail: detail)
+                HStack(spacing: 5) {
+                    ResearchPictogram(symbol: "gauge.with.dots.needle.50percent", size: 22)
+                    rowTitle("CNN 市场情绪", detail: detail)
+                }
             } price: {
                 Text(sentiment.map { String(format: "%.1f 分", $0.score) } ?? "—")
                     .font(.subheadline.weight(.semibold).monospacedDigit())
@@ -552,6 +558,7 @@ private struct ResearchGlobalMarketSnapshot: View {
         } ?? "暂无数据"
         return lineButton("research-china-market-structure", action: onOpenChinaMarketStructure) {
             HStack(spacing: 8) {
+                ResearchPictogram(symbol: "chart.pie", size: 22)
                 rowTitle("资金与杠杆", detail: detail)
                 Image(systemName: "chevron.right")
                     .font(.caption2.weight(.semibold))
@@ -625,8 +632,40 @@ private struct ResearchGlobalMarketSnapshot: View {
     }
 }
 
+private struct ResearchInstrumentImage: View {
+    let symbol: String
+    let name: String
+    let size: CGFloat
+    let store: MarketStore
+
+    var body: some View {
+        let logo = MarketInstrumentLogo(symbol: symbol, name: name, path: store.companyLogoPaths[symbol], size: size)
+        logo
+            .task(id: symbol) {
+                guard !logo.usesLocalArtwork else { return }
+                await store.loadCompanyLogo(symbol: symbol, name: name)
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+private struct ResearchPictogram: View {
+    let symbol: String
+    let size: CGFloat
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: size * 0.53, weight: .medium))
+            .foregroundStyle(ResearchDesign.accent)
+            .frame(width: size, height: size)
+            .background(ResearchDesign.selection, in: RoundedRectangle(cornerRadius: size * 0.25))
+            .accessibilityHidden(true)
+    }
+}
+
 private struct ResearchBreadthRow: Identifiable {
     let title: String
+    let icon: String
     let breadth: MarketBreadth?
     let unit: String
     let emptyLabel: String
@@ -703,9 +742,7 @@ private struct ResearchBreadthTable: View {
 
             ForEach(rows) { row in
                 GridRow {
-                    Text(row.title)
-                        .font(.footnote.weight(.semibold))
-                        .accessibilityAddTraits(.isHeader)
+                    rowTitle(row)
                     if let breadth = row.breadth, row.classifiedCount > 0 {
                         ForEach(ResearchBreadthDirection.allCases, id: \.self) { direction in
                             count(direction, breadth: breadth, unit: row.unit)
@@ -733,9 +770,7 @@ private struct ResearchBreadthTable: View {
         VStack(alignment: .leading, spacing: 10) {
             ForEach(rows) { row in
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(row.title)
-                        .font(.footnote.weight(.semibold))
-                        .accessibilityAddTraits(.isHeader)
+                    rowTitle(row)
                     if let breadth = row.breadth, row.classifiedCount > 0 {
                         ForEach(ResearchBreadthDirection.allCases, id: \.self) { direction in
                             LabeledContent {
@@ -756,6 +791,14 @@ private struct ResearchBreadthTable: View {
                 }
             }
         }
+    }
+
+    private func rowTitle(_ row: ResearchBreadthRow) -> some View {
+        HStack(spacing: 5) {
+            ResearchPictogram(symbol: row.icon, size: 18)
+            Text(row.title).font(.footnote.weight(.semibold))
+        }
+        .accessibilityAddTraits(.isHeader)
     }
 
     private func details(_ row: ResearchBreadthRow) -> some View {
@@ -882,19 +925,16 @@ private struct ResearchIndustryTreemap: View {
             selectedID = tile.id
         } label: {
             ViewThatFits {
-                VStack(spacing: 2) {
-                    Text(quote.name)
-                        .font(.caption.weight(.semibold))
-                        .fixedSize()
-                    Text(quote.industryChangeLabel)
-                        .font(.caption2.monospacedDigit())
-                        .fixedSize()
-                }
-                .padding(3)
+                tileLabel(quote, showsIcon: true)
+                tileLabel(quote, showsIcon: false)
                 Text(quote.name)
                     .font(.caption2.weight(.semibold))
                     .fixedSize()
                     .padding(2)
+                Image(systemName: quote.industryIcon)
+                    .font(.system(size: 10))
+                    .fixedSize()
+                    .accessibilityHidden(true)
                 Color.clear.frame(width: 0, height: 0)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -914,6 +954,24 @@ private struct ResearchIndustryTreemap: View {
         .position(x: rect.midX, y: rect.midY)
         .accessibilityLabel("\(quote.name)，\(quote.industryChangeLabel)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func tileLabel(_ quote: MarketAShareIndustryQuote, showsIcon: Bool) -> some View {
+        VStack(spacing: 2) {
+            HStack(spacing: 3) {
+                if showsIcon {
+                    Image(systemName: quote.industryIcon)
+                        .font(.system(size: 10, weight: .medium))
+                        .accessibilityHidden(true)
+                }
+                Text(quote.name)
+                    .font(.caption.weight(.semibold))
+            }
+            Text(quote.industryChangeLabel)
+                .font(.caption2.monospacedDigit())
+        }
+        .fixedSize()
+        .padding(3)
     }
 }
 
@@ -997,7 +1055,8 @@ private struct ResearchIndustryRanking: View {
                 VStack(alignment: .leading, spacing: 10) {
                     ResearchBreadthTable(rows: [
                         ResearchBreadthRow(
-                            title: "申万行业", breadth: snapshot.breadth, unit: "个", emptyLabel: "暂无数据"
+                            title: "申万行业", icon: "square.grid.2x2.fill", breadth: snapshot.breadth,
+                            unit: "个", emptyLabel: "暂无数据"
                         ),
                     ])
                     Picker("排序", selection: $gainFirst) {
@@ -1068,6 +1127,43 @@ private struct ResearchIndustryQuoteStatus: View {
 }
 
 private extension MarketAShareIndustryQuote {
+    var industryIcon: String {
+        switch code {
+        case "801010": "leaf.fill"
+        case "801030": "testtube.2"
+        case "801040": "hammer.fill"
+        case "801050": "hexagon.fill"
+        case "801080": "cpu"
+        case "801110": "washer.fill"
+        case "801120": "fork.knife"
+        case "801130": "tshirt.fill"
+        case "801140": "shippingbox.fill"
+        case "801150": "cross.case.fill"
+        case "801160": "drop.fill"
+        case "801170": "tram.fill"
+        case "801180": "house.fill"
+        case "801200": "cart.fill"
+        case "801210": "person.2.fill"
+        case "801230": "square.grid.2x2.fill"
+        case "801710": "cube.fill"
+        case "801720": "paintbrush.fill"
+        case "801730": "bolt.fill"
+        case "801740": "shield.fill"
+        case "801750": "desktopcomputer"
+        case "801760": "film.fill"
+        case "801770": "antenna.radiowaves.left.and.right"
+        case "801780": "building.columns.fill"
+        case "801790": "briefcase.fill"
+        case "801880": "car.fill"
+        case "801890": "gearshape.2.fill"
+        case "801950": "mountain.2.fill"
+        case "801960": "fuelpump.fill"
+        case "801970": "arrow.3.trianglepath"
+        case "801980": "sparkles"
+        default: "square.grid.2x2.fill"
+        }
+    }
+
     var industryChangeLabel: String {
         changePercent.map {
             ($0 / 100).formatted(.percent.precision(.fractionLength(2)).sign(strategy: .always(includingZero: false)))
@@ -1090,11 +1186,14 @@ private struct ResearchIndustryQuoteRow: View {
             : AnyLayout(HStackLayout(spacing: 10))
 
         layout {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(quote.name)
-                    .font(.subheadline.weight(.semibold))
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(quote.code).font(.caption.monospaced()).foregroundStyle(ResearchStyle.muted)
+            HStack(spacing: 7) {
+                ResearchPictogram(symbol: quote.industryIcon, size: 22)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(quote.name)
+                        .font(.subheadline.weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(quote.code).font(.caption.monospaced()).foregroundStyle(ResearchStyle.muted)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -1191,7 +1290,8 @@ private struct ResearchStockQuotes: View {
                     ResearchStockRow(
                         entry: entry,
                         region: region,
-                        price: store.coreStockPrice(for: entry, includesExtendedHours: includesExtendedHours(entry))
+                        price: store.coreStockPrice(for: entry, includesExtendedHours: includesExtendedHours(entry)),
+                        store: store
                     )
                 }
                 .buttonStyle(.plain)
@@ -1223,6 +1323,7 @@ private struct ResearchStockRow: View {
     let entry: MarketDashboardQuoteEntry
     let region: MarketRegion
     let price: MarketStockPrice?
+    let store: MarketStore
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -1241,33 +1342,33 @@ private struct ResearchStockRow: View {
     var body: some View {
         let amount = price?.formattedAmount(symbol: entry.id)
         let change = price?.changePercent.map(marketFormattedChangePercent)
-        let layout = dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
-            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 4))
         return VStack(alignment: .leading, spacing: 2) {
-            layout {
+            HStack(spacing: 5) {
+                ResearchInstrumentImage(symbol: entry.id, name: entry.stockName, size: 20, store: store)
                 Text(entry.stockName)
                     .font(.footnote.weight(.semibold))
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Text(change ?? (amount == nil ? "—" : "涨跌暂缺"))
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(price?.changeColor ?? ResearchStyle.muted)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .accessibilityLabel(change.map { "涨跌幅 \($0)" } ?? "涨跌幅暂缺")
             }
-            layout {
-                Text(code)
-                    .font(.caption2)
-                    .foregroundStyle(ResearchStyle.muted)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Text(amount ?? "—")
-                    .font(.caption.weight(.medium))
-                    .fixedSize(horizontal: true, vertical: false)
-                    .accessibilityLabel(amount.map { "价格 \($0)" } ?? "价格暂缺")
+            let amountText = Text(amount ?? "—")
+                .font(.caption.weight(.medium))
+                .accessibilityLabel(amount.map { "价格 \($0)" } ?? "价格暂缺")
+            let changeText = Text(change ?? (amount == nil ? "—" : "涨跌暂缺"))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(price?.changeColor ?? ResearchStyle.muted)
+                .accessibilityLabel(change.map { "涨跌幅 \($0)" } ?? "涨跌幅暂缺")
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    amountText.fixedSize()
+                    Spacer(minLength: 0)
+                    changeText.fixedSize()
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    amountText
+                    changeText
+                }
             }
-            Text(price?.label ?? status)
+            Text("\(code) · \(price?.label ?? status)")
                 .font(.caption2)
                 .foregroundStyle(ResearchStyle.muted)
                 .fixedSize(horizontal: false, vertical: true)
