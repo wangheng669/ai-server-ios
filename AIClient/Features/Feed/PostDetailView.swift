@@ -24,9 +24,9 @@ struct PostDetailView: View {
     private let initialNewYorkTimesLink: URL?
     private let initialNewYorkTimesCoverURL: URL?
     private let rssAvatarURL: URL?
+    private let videoAspectRatio: CGFloat
     @State private var post: Post
     @State private var player: AVPlayer?
-    @State private var detectedVideoAspectRatio: CGFloat?
     @State private var showsOriginal = false
     @State private var isDescriptionExpanded = false
     @State private var videoPlaybackFailed = false
@@ -101,6 +101,8 @@ struct PostDetailView: View {
         self.autoplaysYouTube = autoplaysYouTube
         self.rssAvatarURL = rssAvatarURL
         let initialPost = preloadedNewYorkTimesPost ?? post
+        let video = initialPost.videos?.first
+        self.videoAspectRatio = PostImageDimensions(video?.width, video?.height)?.aspectRatio ?? (16.0 / 9.0)
         let hasStoredDetail = post.isNewYorkTimes && (preloadedNewYorkTimesPost != nil || !loadsStoredDetail)
         self.hasInitialNewYorkTimesDetail = hasStoredDetail
         self.initialNewYorkTimesLink = post.isNewYorkTimes ? post.linkURL : nil
@@ -202,11 +204,6 @@ struct PostDetailView: View {
         .task(id: xDetailTranslationInput) { [input = xDetailTranslationInput] in
             await loadXDetailTranslation(input)
         }
-        .task(id: xLiveDetail?.videoURL) { [videoURL = xLiveDetail?.videoURL] in
-            guard let videoURL, post.videoURLs.isEmpty, detectedVideoAspectRatio == nil,
-                  xVideoMetadataAspectRatio == nil else { return }
-            await detectVideoAspectRatio(url: videoURL)
-        }
         .task(id: newYorkTimesLoadAttempt) {
             guard post.isNewYorkTimes else { return }
             await loadNewYorkTimesDetail()
@@ -228,7 +225,7 @@ struct PostDetailView: View {
             guard let readerInput else { return }
             let leadImage = readerInput.originalHTML == nil ? readerInput.post.rssReaderLeadImage : nil
             let articleImage = leadImage.map(MediaURL.articleImage)
-            let size = isWeChatArticle ? WeChatArticleImage.decodingSize : RSSArticleImage.decodingSize
+            let size = RSSArticleImage.decodingSize(isWeChat: isWeChatArticle)
             async let preparedImage = ImageLoader.load(articleImage, targetSize: size)
             let blocks = await Task.detached(priority: .userInitiated) {
                 readerInput.post.rssArticleBlocks(overridingContent: readerInput.originalHTML)
@@ -620,13 +617,19 @@ struct PostDetailView: View {
                 )
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-        case .image(let url):
-            if isWeChat {
-                WeChatArticleImage(url: url)
-            } else {
-                RSSArticleImage(url: url)
-            }
+        case .image(let url, let dimensions):
+            rssReaderImage(url, dimensions: dimensions, isWeChat: isWeChat)
         }
+    }
+
+    private func rssReaderImage(_ url: URL, dimensions: PostImageDimensions?, isWeChat: Bool = false) -> some View {
+        Button {
+            imageGallerySelection = ImageGallerySelection(urls: [MediaURL.articleImage(url)], initialIndex: 0)
+        } label: {
+            RSSArticleImage(url: url, dimensions: dimensions, isWeChat: isWeChat)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("查看文章配图")
     }
 
     private func rssReaderParagraphText(_ text: String) -> String {
@@ -691,8 +694,7 @@ struct PostDetailView: View {
                         if let videoURL = post.videoURLs.first {
                             XVideoPlayerView(
                                 url: videoURL,
-                                thumbnailURL: post.previewURL,
-                                onAspectRatioResolved: { detectedVideoAspectRatio = $0 }
+                                thumbnailURL: post.previewURL
                             )
                             .id(videoURL)
                             .frame(height: weiboVideoHeight)
@@ -784,15 +786,7 @@ struct PostDetailView: View {
 
     private var weiboVideoHeight: CGFloat {
         let availableWidth = max(UIScreen.main.bounds.width - 32, 240)
-        let metadataAspectRatio: CGFloat? = post.videos?.first.flatMap { video in
-            guard let width = video.width,
-                  let height = video.height,
-                  width > 0,
-                  height > 0 else { return nil }
-            return CGFloat(width) / CGFloat(height)
-        }
-        let aspectRatio = max(detectedVideoAspectRatio ?? metadataAspectRatio ?? (16.0 / 9.0), 0.2)
-        return min(max(availableWidth / aspectRatio, 180), 620)
+        return min(max(availableWidth / max(videoAspectRatio, 0.2), 180), 620)
     }
 
     private var weiboNavigationBar: some View {
@@ -1443,8 +1437,8 @@ struct PostDetailView: View {
                     switch block {
                     case .paragraph(let text, _):
                         Text(text).font(.system(size: 16)).lineSpacing(7).textSelection(.enabled)
-                    case .image(let url):
-                        RSSArticleImage(url: url)
+                    case .image(let url, let dimensions):
+                        rssReaderImage(url, dimensions: dimensions)
                     }
                 }
             } else {
@@ -2351,10 +2345,7 @@ struct PostDetailView: View {
                 thumbnailURL: xDetailVideoPreviewURL,
                 generatesThumbnailWhenMissing: false,
                 reportsPlaybackEvents: true,
-                observationSurface: "x-detail",
-                onAspectRatioResolved: xVideoMetadataAspectRatio == nil
-                    ? { detectedVideoAspectRatio = $0 }
-                    : nil
+                observationSurface: "x-detail"
             )
                 .id(videoURL)
                 .frame(height: xVideoHeight)
@@ -2408,21 +2399,7 @@ struct PostDetailView: View {
     }
 
     private var xVideoHeight: CGFloat {
-        let availableWidth = UIScreen.main.bounds.width - 30
-        let aspectRatio = detectedVideoAspectRatio ?? xVideoMetadataAspectRatio ?? (16.0 / 9.0)
-        return min(availableWidth / aspectRatio, 620)
-    }
-
-    private var xVideoMetadataAspectRatio: CGFloat? {
-        let dimensions = post.videos?.first.map { ($0.width, $0.height) }
-            ?? xLiveDetail?.videoMedia.map { ($0.width, $0.height) }
-        return dimensions.flatMap { dimensions in
-            guard let width = dimensions.0,
-                  let height = dimensions.1,
-                  width > 0,
-                  height > 0 else { return nil }
-            return CGFloat(width) / CGFloat(height)
-        }
+        min((UIScreen.main.bounds.width - 30) / max(videoAspectRatio, 0.2), 620)
     }
 
     private func compactCount(_ value: Int) -> String {
@@ -2480,8 +2457,7 @@ struct PostDetailView: View {
             return
         }
 
-        let initialPost = post
-        async let initialVideoLayout: Void = prepareInitialVideoLayout(for: initialPost)
+        startDetailVideoIfNeeded()
 
         if loadsStoredDetail, post.sourceName != "X" || post.needsXStoredDetailRefresh,
            let detail = try? await client.fetchPost(id: post.id) {
@@ -2524,22 +2500,16 @@ struct PostDetailView: View {
             isLoadingXFullText = false
         }
         await replyContextTask?.value
-        await initialVideoLayout
         guard !Task.isCancelled else { return }
         if post.isYouTube || post.isBilibili || post.isWeiboRSS {
             player?.pause()
             player = nil
-        } else if post.sourceName != "X",
-                  player == nil,
-                  let video = post.videoURLs.first {
-            startVideoPlayback(url: video)
-            await detectVideoAspectRatio(url: video)
-        } else if let video = post.videoURLs.first, detectedVideoAspectRatio == nil {
-            await detectVideoAspectRatio(url: video)
+        } else {
+            startDetailVideoIfNeeded()
         }
     }
 
-    private func prepareInitialVideoLayout(for post: Post) async {
+    private func startDetailVideoIfNeeded() {
         if !post.isYouTube,
            !post.isBilibili,
            !post.isWeiboRSS,
@@ -2547,11 +2517,6 @@ struct PostDetailView: View {
            player == nil,
            let video = post.videoURLs.first {
             startVideoPlayback(url: video)
-            await detectVideoAspectRatio(url: video)
-        } else if post.sourceName == "X",
-                  xVideoMetadataAspectRatio == nil,
-                  let video = post.videoURLs.first {
-            await detectVideoAspectRatio(url: video)
         }
     }
 
@@ -2716,13 +2681,6 @@ struct PostDetailView: View {
             paragraphIndex += 1
         }
         wikipediaEntitiesByParagraph = blockEntities
-    }
-
-    @MainActor
-    private func detectVideoAspectRatio(url: URL) async {
-        guard let aspectRatio = await videoTrackAspectRatio(for: url), !Task.isCancelled,
-              post.videoURLs.contains(url) || xLiveDetail?.videoURL == url else { return }
-        detectedVideoAspectRatio = aspectRatio
     }
 
     @MainActor
@@ -3725,69 +3683,37 @@ private enum RSSBookmarkStore {
 
 private struct RSSArticleImage: View {
     let url: URL
-    @State private var aspectRatio: CGFloat = 4 / 3
+    let dimensions: PostImageDimensions?
+    let isWeChat: Bool
 
-    static var decodingSize: CGSize {
-        CGSize(width: max(UIScreen.main.bounds.width - 40, 240), height: 520)
+    static func decodingSize(isWeChat: Bool) -> CGSize {
+        CGSize(width: max(UIScreen.main.bounds.width - (isWeChat ? 36 : 40), 240), height: isWeChat ? 760 : 520)
     }
 
-    private var displayHeight: CGFloat {
-        min(max(Self.decodingSize.width / max(aspectRatio, 0.35), 150), 520)
-    }
-
-    var body: some View {
-        RemoteImage(
-            url: MediaURL.articleImage(url),
-            height: displayHeight,
-            cornerRadius: 12,
-            contentMode: .fit,
-            onImageLoaded: { image in
-                guard image.size.width > 0, image.size.height > 0 else { return }
-                aspectRatio = image.size.width / image.size.height
-            },
-            decodingSize: Self.decodingSize
-        )
-        .frame(maxWidth: .infinity)
-        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .animation(.easeOut(duration: 0.16), value: aspectRatio)
-    }
-}
-
-private struct WeChatArticleImage: View {
-    let url: URL
-    @State private var aspectRatio: CGFloat = 1.5
-    @State private var isCompactAsset = false
-
-    static var decodingSize: CGSize {
-        CGSize(width: max(UIScreen.main.bounds.width - 36, 240), height: 760)
-    }
-
-    private var displayWidth: CGFloat {
-        isCompactAsset ? min(140, Self.decodingSize.width) : Self.decodingSize.width
-    }
-
-    private var displayHeight: CGFloat {
-        max(isCompactAsset ? 44 : 120, displayWidth / aspectRatio)
+    private var isCompactAsset: Bool {
+        guard isWeChat, let dimensions else { return false }
+        return max(dimensions.width, dimensions.height) <= 480 && (0.55...1.8).contains(dimensions.aspectRatio)
     }
 
     var body: some View {
-        RemoteImage(
-            url: MediaURL.articleImage(url),
-            height: displayHeight,
-            contentMode: .fit,
-            onImageLoaded: { image in
-                guard image.size.width > 0, image.size.height > 0 else { return }
-                aspectRatio = image.size.width / image.size.height
-                let pixelWidth = CGFloat(image.cgImage?.width ?? Int(image.size.width * image.scale))
-                let pixelHeight = CGFloat(image.cgImage?.height ?? Int(image.size.height * image.scale))
-                let ratio = pixelWidth / max(pixelHeight, 1)
-                isCompactAsset = max(pixelWidth, pixelHeight) <= 480 && (0.55...1.8).contains(ratio)
-            },
-            decodingSize: Self.decodingSize
-        )
-        .frame(width: displayWidth, height: displayHeight, alignment: .leading)
-        .animation(.easeOut(duration: 0.16), value: isCompactAsset)
+        let aspectRatio = min(max(dimensions?.aspectRatio ?? (isWeChat ? 1.5 : 4 / 3), 0.35), 4)
+        Color.clear
+            .aspectRatio(aspectRatio, contentMode: .fit)
+            .frame(maxWidth: isCompactAsset ? 140 : .infinity, maxHeight: isWeChat ? 760 : 520)
+            .overlay {
+                GeometryReader { geometry in
+                    RemoteImage(
+                        url: MediaURL.articleImage(url),
+                        height: geometry.size.height,
+                        contentMode: .fit,
+                        decodingSize: Self.decodingSize(isWeChat: isWeChat)
+                    )
+                }
+            }
+            .background(isWeChat ? .clear : Color(uiColor: .secondarySystemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: isWeChat ? 0 : 12))
+            .contentShape(Rectangle())
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -3799,14 +3725,13 @@ private struct WeiboDetailImage: View {
     var compactHeight: CGFloat = 172
     var initialAspectRatio: CGFloat?
     let onOpen: () -> Void
-    @State private var loadedAspectRatio: CGFloat?
 
     private var availableWidth: CGFloat {
         max(UIScreen.main.bounds.width - 32, 240)
     }
 
     private var aspectRatio: CGFloat {
-        loadedAspectRatio ?? initialAspectRatio ?? 4 / 3
+        initialAspectRatio ?? 4 / 3
     }
 
     private var isLongImage: Bool {
@@ -3827,10 +3752,7 @@ private struct WeiboDetailImage: View {
                 height: imageHeight,
                 cornerRadius: 8,
                 contentMode: (isLongImage || isCompact) ? .fill : .fit
-            ) { image in
-                guard image.size.width > 0, image.size.height > 0 else { return }
-                loadedAspectRatio = image.size.width / image.size.height
-            }
+            )
 
             if isLongImage {
                 HStack(spacing: 5) {

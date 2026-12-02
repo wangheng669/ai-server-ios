@@ -209,6 +209,7 @@ private struct AppModalPresenter<Sheet: View>: UIViewControllerRepresentable {
         var fullscreen = false
         var initialContentHeight: CGFloat?
         private var options = AppModalOptions()
+        private var allowsCompactReading: Bool?
         var onDismiss: (() -> Void)?
         var host: Host?
         private var closing = false
@@ -228,7 +229,10 @@ private struct AppModalPresenter<Sheet: View>: UIViewControllerRepresentable {
                 return
             }
             if let host {
-                if !closing { host.rootView = content }
+                if !closing {
+                    if host.rootView.identity != content.identity { allowsCompactReading = nil }
+                    host.rootView = content
+                }
                 return
             }
             guard anchor.presentationOwner.presentedViewController == nil else { return }
@@ -241,6 +245,7 @@ private struct AppModalPresenter<Sheet: View>: UIViewControllerRepresentable {
                 guard let self else { return }
                 self.host = nil
                 self.closing = false
+                self.allowsCompactReading = nil
                 self.options.readingContentHeight = nil
                 self.options.contentHeight = nil
                 self.onDismiss?()
@@ -274,15 +279,20 @@ private struct AppModalPresenter<Sheet: View>: UIViewControllerRepresentable {
             contentHeightChanged: Bool = false,
             animateResize: Bool = false
         ) {
+            let shouldAnimate = animateResize && !UIAccessibility.isReduceMotionEnabled
             if contentHeight != nil {
                 let identifier = Self.contentDetent
                 if sheet.detents.first?.identifier != identifier {
-                    sheet.detents = [.custom(identifier: identifier) { [weak self] context in
-                        min(self?.contentHeight ?? context.maximumDetentValue, context.maximumDetentValue)
-                    }]
-                    sheet.selectedDetentIdentifier = identifier
+                    let updateDetent = {
+                        sheet.detents = [.custom(identifier: identifier) { [weak self] context in
+                            min(self?.contentHeight ?? context.maximumDetentValue, context.maximumDetentValue)
+                        }]
+                        sheet.selectedDetentIdentifier = identifier
+                    }
+                    if shouldAnimate { sheet.animateChanges(updateDetent) }
+                    else { updateDetent() }
                 } else if contentHeightChanged {
-                    if animateResize && !UIAccessibility.isReduceMotionEnabled {
+                    if shouldAnimate {
                         sheet.animateChanges { sheet.invalidateDetents() }
                     } else {
                         sheet.invalidateDetents()
@@ -290,7 +300,7 @@ private struct AppModalPresenter<Sheet: View>: UIViewControllerRepresentable {
                 }
                 sheet.prefersScrollingExpandsWhenScrolledToEdge = false
             } else {
-                applyStandardDetents(to: sheet, animateResize: animateResize)
+                applyStandardDetents(to: sheet, animateResize: shouldAnimate)
             }
 
             if let radius = options.cornerRadius { sheet.preferredCornerRadius = radius }
@@ -300,20 +310,29 @@ private struct AppModalPresenter<Sheet: View>: UIViewControllerRepresentable {
         private func applyStandardDetents(to sheet: UISheetPresentationController, animateResize: Bool) {
             var supportedDetents = options.detents ?? [.large]
             var scrollExpandsSheet = !options.scrollsWithoutExpanding
-            // The window height keeps the cutoff stable after the sheet resizes.
-            if supportedDetents == [.large], let height = options.readingContentHeight,
-               sheet.presentingViewController.traitCollection.verticalSizeClass != .compact,
-               let windowHeight = sheet.presentingViewController.viewIfLoaded?.window?.bounds.height,
-               height <= windowHeight * 0.45 {
-                supportedDetents.insert(.medium)
-                scrollExpandsSheet = true
+            var selectsCompactReading = false
+            if supportedDetents == [.large], sheet.presentingViewController.traitCollection.verticalSizeClass != .compact {
+                if allowsCompactReading == nil, let height = options.readingContentHeight,
+                   let windowHeight = sheet.presentingViewController.viewIfLoaded?.window?.bounds.height {
+                    allowsCompactReading = height <= windowHeight * 0.45
+                    selectsCompactReading = allowsCompactReading == true
+                }
+                if allowsCompactReading == true {
+                    supportedDetents.insert(.medium)
+                    scrollExpandsSheet = true
+                }
             }
             let detents = supportedDetents.sorted { $0.rawValue < $1.rawValue }
             let identifiers = detents.map(\.identifier)
             if sheet.detents.map(\.identifier) != identifiers {
+                let previousSelection = allowsCompactReading == nil ? nil : sheet.selectedDetentIdentifier
                 let updateDetents = {
                     sheet.detents = detents.map(\.native)
-                    if self.options.selection == nil { sheet.selectedDetentIdentifier = detents.first?.identifier }
+                    if self.options.selection == nil {
+                        sheet.selectedDetentIdentifier = selectsCompactReading ? .medium : previousSelection.flatMap {
+                            identifiers.contains($0) ? $0 : nil
+                        } ?? detents.first?.identifier
+                    }
                 }
                 if animateResize { sheet.animateChanges(updateDetents) }
                 else { updateDetents() }

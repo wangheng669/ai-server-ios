@@ -3110,23 +3110,13 @@ private struct WeiboFollowingRow: View {
 private struct WeiboFollowingSingleImage: View {
     let post: Post
     let url: URL
-    @State private var loadedAspectRatio: CGFloat?
 
     private var availableWidth: CGFloat {
         max(UIScreen.main.bounds.width - 74, 240)
     }
 
-    private var sourceAspectRatio: CGFloat? {
-        guard let image = post.images?.first(where: { MediaURL.image($0.url) == url }),
-              let width = image.width,
-              let height = image.height,
-              width > 0,
-              height > 0 else { return nil }
-        return CGFloat(width) / CGFloat(height)
-    }
-
     private var aspectRatio: CGFloat {
-        loadedAspectRatio ?? sourceAspectRatio ?? 4 / 3
+        post.weiboImageAspectRatio(for: url) ?? 4 / 3
     }
 
     private var isLongImage: Bool {
@@ -3154,10 +3144,7 @@ private struct WeiboFollowingSingleImage: View {
             height: imageSize.height,
             cornerRadius: 5,
             contentMode: isLongImage ? .fill : .fit
-        ) { image in
-            guard image.size.width > 0, image.size.height > 0 else { return }
-            loadedAspectRatio = image.size.width / image.size.height
-        }
+        )
         .frame(width: imageSize.width)
         .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 5))
         .frame(maxWidth: .infinity, alignment: .leading)

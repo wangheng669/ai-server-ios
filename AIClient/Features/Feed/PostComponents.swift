@@ -1363,7 +1363,6 @@ struct RemoteImage: View {
     var height: CGFloat? = nil
     var cornerRadius: CGFloat = 0
     var contentMode: ContentMode = .fill
-    var onImageLoaded: ((UIImage) -> Void)? = nil
     var usesTimelinePlaceholder = false
     var decodingSize: CGSize? = nil
     @State private var result: (request: ImageLoader.Request, image: UIImage?)?
@@ -1408,7 +1407,6 @@ struct RemoteImage: View {
             let loadedImage = await ImageLoader.shared.image(for: request)
             guard !Task.isCancelled else { return }
             result = (request, loadedImage)
-            if let loadedImage { onImageLoaded?(loadedImage) }
         }
     }
 
@@ -2210,21 +2208,25 @@ struct PostMediaGrid: View {
     var onImageTap: (() -> Void)? = nil
     var imageTapLabel: String? = nil
     @State private var gallerySelection: ImageGallerySelection?
-    @State private var compactImageURLs: Set<URL> = []
-    @State private var loadedSingleImageAspectRatio: CGFloat?
-    @State private var loadedVideoAspectRatio: CGFloat?
 
     private var isXTimelinePreview: Bool { usesFeedSizedImages && post.source == "x" }
 
     private var knownCompactImageURLs: Set<URL> {
         guard post.isRSS else { return [] }
-        let knownURLs = Set((post.images ?? []).filter(\.isKnownInlineAsset).compactMap { MediaURL.image($0.url) })
+        let knownURLs = Set((post.images ?? []).filter { image in
+            if image.isKnownInlineAsset { return true }
+            guard let size = PostImageDimensions(image.width, image.height) else { return false }
+            let ratio = size.aspectRatio
+            return (max(size.width, size.height) <= 192 && (0.5...2).contains(ratio))
+                || (size.height <= 96 && size.width <= 360 && ratio > 2)
+        }.compactMap { MediaURL.image($0.url) })
         return knownURLs.union(post.htmlInlineAssetURLs)
     }
 
     private var allContentImageURLs: [URL] {
-        (imageURLs ?? (usesFeedSizedImages ? post.feedImageURLs : post.imageURLs))
-            .filter { !knownCompactImageURLs.contains($0) && !compactImageURLs.contains($0) }
+        let compactURLs = knownCompactImageURLs
+        return (imageURLs ?? (usesFeedSizedImages ? post.feedImageURLs : post.imageURLs))
+            .filter { !compactURLs.contains($0) }
             .filter {
                 XueqiuMediaDisplayPolicy.shouldDisplay(
                     $0,
@@ -2253,26 +2255,16 @@ struct PostMediaGrid: View {
         return ImageLoader.newYorkTimesCoverSize(screenWidth: UIScreen.main.bounds.width)
     }
 
-    private var resolvedSingleImageHeight: CGFloat {
+    private func resolvedSingleImageHeight(for url: URL) -> CGFloat {
         if let singleImageHeight { return singleImageHeight }
         let resolvedWidth = availableWidth ?? UIScreen.main.bounds.width - 28
-        if let loadedSingleImageAspectRatio, loadedSingleImageAspectRatio > 0 {
-            return min(resolvedWidth / loadedSingleImageAspectRatio, singleImageMaxHeight ?? 560)
-        }
-        guard let image = post.images?.first(where: { !post.isRSS || !$0.isKnownInlineAsset }),
-              let width = image.width,
-              let height = image.height,
-              width > 0,
-              height > 0 else {
+        guard let size = post.imageDimensions(for: url) else {
             return min(210, singleImageMaxHeight ?? 210)
         }
-        return min(resolvedWidth * CGFloat(height) / CGFloat(width), singleImageMaxHeight ?? 560)
+        return min(resolvedWidth / size.aspectRatio, singleImageMaxHeight ?? 560)
     }
 
     private var resolvedVideoAspectRatio: CGFloat {
-        if let loadedVideoAspectRatio, loadedVideoAspectRatio > 0 {
-            return loadedVideoAspectRatio
-        }
         if let video = post.videos?.first,
            let width = video.width,
            let height = video.height,
@@ -2291,24 +2283,6 @@ struct PostMediaGrid: View {
         let widthForHeightLimit = videoMaxHeight.map { $0 * resolvedVideoAspectRatio } ?? resolvedWidth
         let width = min(resolvedWidth, widthForHeightLimit)
         return CGSize(width: width, height: width / resolvedVideoAspectRatio)
-    }
-
-    private func recordLoadedImage(_ image: UIImage, at url: URL, isSingleImage: Bool) {
-        if isSingleImage, !isXTimelinePreview, image.size.width > 0, image.size.height > 0 {
-            loadedSingleImageAspectRatio = image.size.width / image.size.height
-        }
-
-        guard post.isRSS, let cgImage = image.cgImage else { return }
-        let width = CGFloat(cgImage.width)
-        let height = CGFloat(cgImage.height)
-        guard width > 0, height > 0 else { return }
-
-        let aspectRatio = width / height
-        let isSmallIcon = max(width, height) <= 192 && (0.5...2).contains(aspectRatio)
-        let isShortBadge = height <= 96 && width <= 360 && aspectRatio > 2
-        guard isSmallIcon || isShortBadge else { return }
-
-        compactImageURLs.insert(url)
     }
 
     private func showGallery(startingAt url: URL, urls: [URL]) {
@@ -2332,12 +2306,6 @@ struct PostMediaGrid: View {
         }
     }
 
-    @MainActor
-    private func loadVideoAspectRatio(for url: URL) async {
-        guard let aspectRatio = await videoTrackAspectRatio(for: url) else { return }
-        loadedVideoAspectRatio = aspectRatio
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             let urls = contentImageURLs
@@ -2359,10 +2327,9 @@ struct PostMediaGrid: View {
                     RemoteImage(
                         url: url,
                         targetWidth: availableWidth,
-                        height: resolvedSingleImageHeight,
+                        height: resolvedSingleImageHeight(for: url),
                         cornerRadius: cornerRadius,
                         contentMode: singleImageContentMode,
-                        onImageLoaded: isXTimelinePreview ? nil : { recordLoadedImage($0, at: url, isSingleImage: true) },
                         usesTimelinePlaceholder: isXTimelinePreview,
                         decodingSize: coverDecodingSize(for: url)
                     )
@@ -2380,7 +2347,6 @@ struct PostMediaGrid: View {
                                 height: multiImageHeight,
                                 cornerRadius: 6,
                                 contentMode: .fit,
-                                onImageLoaded: isXTimelinePreview ? nil : { recordLoadedImage($0, at: url, isSingleImage: false) },
                                 usesTimelinePlaceholder: isXTimelinePreview,
                                 decodingSize: coverDecodingSize(for: url)
                             )
@@ -2395,7 +2361,7 @@ struct PostMediaGrid: View {
                     RemoteImage(
                         url: preview,
                         targetWidth: availableWidth,
-                        height: resolvedSingleImageHeight,
+                        height: resolvedSingleImageHeight(for: preview),
                         cornerRadius: cornerRadius,
                         contentMode: singleImageContentMode,
                         usesTimelinePlaceholder: isXTimelinePreview,
@@ -2408,18 +2374,6 @@ struct PostMediaGrid: View {
         }
         .frame(maxWidth: availableWidth ?? .infinity, alignment: .leading)
         .clipped()
-        .task(id: displaysVideoPlayer ? post.videoURLs.first : nil) {
-            guard displaysVideoPlayer else { return }
-            if let video = post.videos?.first,
-               let width = video.width,
-               let height = video.height,
-               width > 0,
-               height > 0 {
-                return
-            }
-            guard let videoURL = post.videoURLs.first else { return }
-            await loadVideoAspectRatio(for: videoURL)
-        }
         .imageGallery(item: $gallerySelection)
     }
 }
@@ -2751,7 +2705,6 @@ struct XVideoPlayerView: View {
     private let usesTimelinePoster: Bool
     private let generatesThumbnailWhenMissing: Bool
     private let reportsPlaybackEvents: Bool
-    private let onAspectRatioResolved: ((CGFloat) -> Void)?
     private let observationSurface: String
 
     private var hasPosterSource: Bool {
@@ -2792,8 +2745,7 @@ struct XVideoPlayerView: View {
         isPlaybackActive: Bool = true,
         generatesThumbnailWhenMissing: Bool = true,
         reportsPlaybackEvents: Bool = false,
-        observationSurface: String = "x-video",
-        onAspectRatioResolved: ((CGFloat) -> Void)? = nil
+        observationSurface: String = "x-video"
     ) {
         _playbackURL = State(initialValue: url)
         self.fallbackURL = fallbackURL == url ? nil : fallbackURL
@@ -2806,7 +2758,6 @@ struct XVideoPlayerView: View {
         self.generatesThumbnailWhenMissing = generatesThumbnailWhenMissing
         self.reportsPlaybackEvents = reportsPlaybackEvents
         self.observationSurface = observationSurface
-        self.onAspectRatioResolved = onAspectRatioResolved
     }
 
     var body: some View {
@@ -2814,13 +2765,7 @@ struct XVideoPlayerView: View {
             .frame(maxWidth: .infinity)
             .clipped()
             .task(id: playbackURL) {
-                if onAspectRatioResolved != nil {
-                    async let thumbnailLoad: Void = loadThumbnail()
-                    async let aspectRatioLoad: Void = loadVideoAspectRatio()
-                    _ = await (thumbnailLoad, aspectRatioLoad)
-                } else {
-                    await loadThumbnail()
-                }
+                await loadThumbnail()
             }
             .task(id: "\(isPlaybackActive):\(playbackURL.absoluteString)") {
                 guard chromeStyle == .minimal, isPlaybackActive else { return }
@@ -3214,11 +3159,6 @@ struct XVideoPlayerView: View {
         }
     }
 
-    @MainActor
-    private func loadVideoAspectRatio() async {
-        guard let aspectRatio = await videoTrackAspectRatio(for: playbackURL) else { return }
-        onAspectRatioResolved?(aspectRatio)
-    }
 }
 
 private struct VideoStartControls: View {
@@ -4040,17 +3980,4 @@ struct PostActionRow: View {
     private func action(_ icon: String, _ text: String) -> some View {
         Label(text, systemImage: icon).font(.caption).foregroundStyle(.secondary)
     }
-}
-
-func videoTrackAspectRatio(for url: URL) async -> CGFloat? {
-    let asset = AVURLAsset(url: url)
-    guard let track = try? await asset.loadTracks(withMediaType: .video).first,
-          let naturalSize = try? await track.load(.naturalSize),
-          let preferredTransform = try? await track.load(.preferredTransform),
-          !Task.isCancelled else { return nil }
-    let displayedSize = naturalSize.applying(preferredTransform)
-    let width = abs(displayedSize.width)
-    let height = abs(displayedSize.height)
-    guard width > 0, height > 0 else { return nil }
-    return width / height
 }

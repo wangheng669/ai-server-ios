@@ -178,7 +178,20 @@ struct WeiboInlineEmoji: Hashable {
 
 enum RSSArticleBlock: Hashable {
     case paragraph(text: String, emojis: [WeiboInlineEmoji])
-    case image(URL)
+    case image(URL, PostImageDimensions?)
+}
+
+struct PostImageDimensions: Hashable {
+    let width: Int
+    let height: Int
+
+    init?(_ width: Int?, _ height: Int?) {
+        guard let width, let height, width > 0, height > 0 else { return nil }
+        self.width = width
+        self.height = height
+    }
+
+    var aspectRatio: CGFloat { CGFloat(width) / CGFloat(height) }
 }
 
 enum QbitAIArticleParser {
@@ -1242,6 +1255,15 @@ struct Post: Codable, Identifiable, Hashable {
         imageURLs
     }
 
+    func imageDimensions(for url: URL) -> PostImageDimensions? {
+        guard let image = images?.first(where: {
+            MediaURL.image($0.url) == url
+                || $0.preview.flatMap(MediaURL.image) == url
+                || MediaURL.feedImage($0.url, variant: .single) == url
+        }) else { return nil }
+        return PostImageDimensions(image.width, image.height)
+    }
+
     private func xueqiuImageURLs(in html: String) -> [URL] {
         var seen = Set<URL>()
         return htmlImageTags(in: html).compactMap { tag in
@@ -1348,7 +1370,11 @@ struct Post: Codable, Identifiable, Hashable {
                     pendingEmojis.append(.init(token: token, url: url))
                 } else {
                     flushParagraphs()
-                    blocks.append(.image(url))
+                    let dimensions = imageDimensions(for: url) ?? PostImageDimensions(
+                        htmlAttribute("width", in: tag).flatMap(Int.init),
+                        htmlAttribute("height", in: tag).flatMap(Int.init)
+                    )
+                    blocks.append(.image(url, dimensions))
                 }
             }
             cursor = NSMaxRange(match.range)
@@ -1358,7 +1384,7 @@ struct Post: Codable, Identifiable, Hashable {
 
         if !blocks.contains(where: { if case .image = $0 { true } else { false } }) {
             blocks.insert(
-                contentsOf: imageURLs.map(RSSArticleBlock.image),
+                contentsOf: imageURLs.map { .image($0, imageDimensions(for: $0)) },
                 at: 0
             )
         }
@@ -1492,12 +1518,7 @@ struct Post: Codable, Identifiable, Hashable {
         return weiboFollowingImageURLs.filter(galleryURLs.contains)
     }
     func weiboImageAspectRatio(for url: URL) -> CGFloat? {
-        guard let image = (images ?? []).first(where: { MediaURL.image($0.url) == url }),
-              let width = image.width,
-              let height = image.height,
-              width > 0,
-              height > 0 else { return nil }
-        return CGFloat(width) / CGFloat(height)
+        imageDimensions(for: url)?.aspectRatio
     }
     var isWeiboRSS: Bool {
         guard isRSS else { return false }

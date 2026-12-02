@@ -371,7 +371,6 @@ struct TodayWorldView: View {
     @State private var waitingForRechargeReturn = false
     @State private var showsStatus = false
     @State private var showsTools = false
-    @State private var statusHeight: CGFloat = 0
     @State private var cardSelection: (date: String, index: Int)?
     @State private var groupJump: TodayBriefGroupJump?
 
@@ -437,7 +436,6 @@ struct TodayWorldView: View {
                         )
                         .frame(maxWidth: TodayBriefStyle.maximumCardWidth)
                         .padding(.horizontal, TodayBriefStyle.horizontalInset)
-                        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { statusHeight = $0 }
                     }
                     if let brief = store.brief {
                         TodayBriefOverviewView(
@@ -446,7 +444,6 @@ struct TodayWorldView: View {
                             viewport: CGSize(
                                 width: viewport.width,
                                 height: readingHeight - topInset - headingHeight - 8
-                                    - (showsStatus && editionNotice != nil ? statusHeight + 8 : 0)
                             ),
                             isLoadingSources: store.isLoadingSources,
                             retryReport: { await store.loadReport(force: true) },

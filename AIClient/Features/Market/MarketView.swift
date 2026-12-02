@@ -2065,6 +2065,7 @@ private struct MarketDetailChart: View {
     let usesStockLayout: Bool
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .caption2) private var timelineHeight: CGFloat = 14
     @State private var selectedPointIndex: Int?
     @State private var showsChartData = false
     @State private var showsMinutePeriods = false
@@ -2174,19 +2175,20 @@ private struct MarketDetailChart: View {
         VStack(alignment: .leading, spacing: 7) {
             chartContext
             chartPlot
-            if !points.isEmpty {
-                timeline
+            Color.clear.frame(height: timelineHeight).overlay {
+                if !points.isEmpty { timeline }
             }
-            if let presentation, presentation.hasVolume {
-                VolumeBars(
-                    points: presentation.points,
-                    xFractions: presentation.xFractions,
-                    volumeCeiling: presentation.volumeCeiling,
-                    fractionGap: presentation.volumeFractionGap
-                )
-                .frame(height: 26)
-                .padding(.trailing, 48)
-                .accessibilityLabel("成交量")
+            Color.clear.frame(height: 26).overlay {
+                if let presentation, presentation.hasVolume {
+                    VolumeBars(
+                        points: presentation.points,
+                        xFractions: presentation.xFractions,
+                        volumeCeiling: presentation.volumeCeiling,
+                        fractionGap: presentation.volumeFractionGap
+                    )
+                    .padding(.trailing, 48)
+                    .accessibilityLabel("成交量")
+                }
             }
         }
         .padding(usesStockLayout ? 11 : 0)

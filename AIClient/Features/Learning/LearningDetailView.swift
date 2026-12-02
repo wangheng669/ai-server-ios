@@ -157,6 +157,7 @@ private struct LearningArticleView: View {
     @State private var playbackState = PlaybackState.idle
     @State private var playbackGeneration = 0
     @State private var playbackSeconds = 0
+    @State private var imageSelection: ImageGallerySelection?
 
     var body: some View {
         ScrollView {
@@ -189,7 +190,9 @@ private struct LearningArticleView: View {
                         topic: topic,
                         block: block,
                         headingNumber: headingNumber(at: index)
-                    )
+                    ) { url in
+                        imageSelection = ImageGallerySelection(urls: [url], initialIndex: 0)
+                    }
                 }
 
                 finishSection
@@ -209,6 +212,7 @@ private struct LearningArticleView: View {
         }
         .scrollIndicators(.hidden)
         .accessibilityIdentifier("learning-article-scroll")
+        .imageGallery(item: $imageSelection)
         .onDisappear {
             playbackState = .idle
         }
@@ -633,6 +637,7 @@ private struct LearningBlockView: View {
     let topic: LearningTopic
     let block: LearningBlock
     let headingNumber: Int?
+    let onOpenImage: (URL) -> Void
 
     var body: some View {
         switch block.type {
@@ -684,24 +689,33 @@ private struct LearningBlockView: View {
             .padding(.bottom, 20)
 
         case "image":
-            AsyncImage(url: topic.imageURL(block.imageURLValue)) { phase in
-                if let image = phase.image {
-                    image
-                        .resizable()
-                        .scaledToFit()
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            if let url = topic.imageURL(block.imageURLValue) {
+                Button {
+                    onOpenImage(url)
+                } label: {
+                    KnowledgePagePalette.surface
+                        .aspectRatio(4 / 3, contentMode: .fit)
                         .overlay {
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(KnowledgePagePalette.stroke, lineWidth: 0.8)
+                            AsyncImage(url: url) { phase in
+                                if let image = phase.image {
+                                    image.resizable().scaledToFit()
+                                } else if phase.error != nil {
+                                    ContentUnavailableView("图片暂不可用", systemImage: "photo")
+                                } else {
+                                    ProgressView()
+                                }
+                            }
                         }
-                } else if phase.error != nil {
-                    ContentUnavailableView("图片暂不可用", systemImage: "photo")
-                        .frame(height: 160)
-                } else {
-                    ProgressView().frame(maxWidth: .infinity).frame(height: 160)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel(block.alt ?? "查看配图")
+                .padding(.vertical, 10)
+            } else {
+                ContentUnavailableView("图片暂不可用", systemImage: "photo")
+                    .frame(height: 160)
+                    .padding(.vertical, 10)
             }
-            .padding(.vertical, 10)
 
         default:
             EmptyView()
