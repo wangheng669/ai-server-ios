@@ -3,6 +3,7 @@ import SwiftUI
 private enum ResearchTopic: String, Identifiable {
     case company = "公司", industry = "行业", macro = "宏观", viewpoints = "机构观点", sentiment = "市场情绪"
 
+    case aShareSentiment = "A 股中长线恐贪"
     case agenda = "大事日历"
     case industryQuotes = "全部行业"
     case chinaMarketStructure = "中国市场结构"
@@ -20,6 +21,7 @@ private enum ResearchTopic: String, Identifiable {
         case .agenda: "大事日历"
         case .viewpoints: "机构观点"
         case .sentiment: "CNN 恐慌与贪婪指数"
+        case .aShareSentiment: rawValue
         case .chinaMarketStructure: "资金与杠杆信号"
         }
     }
@@ -32,7 +34,7 @@ private enum ResearchTopic: String, Identifiable {
         case .macro: "chart.line.uptrend.xyaxis"
         case .agenda: "calendar"
         case .viewpoints: "text.bubble"
-        case .sentiment: "gauge.with.dots.needle.50percent"
+        case .sentiment, .aShareSentiment: "gauge.with.dots.needle.50percent"
         case .chinaMarketStructure: "chart.pie"
         }
     }
@@ -75,6 +77,8 @@ struct ResearchHomeView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var selectedPage: ResearchPage = .globalMarkets
     @State private var stockRegion: MarketRegion = .unitedStates
+    @State private var aShareSentiment: AShareSentimentSummary?
+    @State private var aShareSentimentUnavailable = false
     @State private var presentedTopic: ResearchTopic? = {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--company-preview") { return .company }
@@ -84,6 +88,10 @@ struct ResearchHomeView: View {
 
     private var isLoadingMarket: Bool { store.dashboard == nil && store.errorMessage == nil }
     private var shouldRefreshCharts: Bool { rootTabIsActive && scenePhase == .active && presentedTopic == nil }
+    private var shouldRefreshAShareSentiment: Bool {
+        rootTabIsActive && scenePhase == .active && selectedPage == .globalMarkets
+            && (presentedTopic == nil || presentedTopic == .aShareSentiment)
+    }
     private var shouldRefreshIndustryQuotes: Bool {
         rootTabIsActive && scenePhase == .active && (presentedTopic == nil || presentedTopic == .industryQuotes)
     }
@@ -127,6 +135,8 @@ struct ResearchHomeView: View {
                     NavigationStack { InstitutionResearchView(store: researchStore) }
                 case .sentiment:
                     ResearchSentimentView(store: store)
+                case .aShareSentiment:
+                    AShareSentimentView(summary: aShareSentiment, summaryUnavailable: aShareSentimentUnavailable)
                 case .chinaMarketStructure:
                     ScrollView {
                         ChinaMarketStructurePanel(structure: store.dashboard?.marketStructure)
@@ -139,6 +149,21 @@ struct ResearchHomeView: View {
             .appPresentationCornerRadius(28)
             .appPresentationBackground(InvestmentDesign.surface)
             .appPresentationScrollsWithoutExpanding()
+        }
+        .task(id: shouldRefreshAShareSentiment) {
+            guard shouldRefreshAShareSentiment else { return }
+            let service = AShareSentimentService()
+            while !Task.isCancelled {
+                do {
+                    aShareSentiment = try await service.summary()
+                    aShareSentimentUnavailable = false
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    aShareSentimentUnavailable = true
+                }
+                do { try await Task.sleep(for: .seconds(60)) }
+                catch { return }
+            }
         }
         .task(id: shouldRefreshIndustryQuotes) {
             guard shouldRefreshIndustryQuotes else { return }
@@ -303,6 +328,9 @@ struct ResearchHomeView: View {
                 store: store,
                 onOpenQuote: onOpenMarketDetail,
                 onOpenSentiment: { presentedTopic = .sentiment },
+                aShareSentiment: aShareSentiment,
+                aShareSentimentUnavailable: aShareSentimentUnavailable,
+                onOpenAShareSentiment: { presentedTopic = .aShareSentiment },
                 onOpenChinaMarketStructure: { presentedTopic = .chinaMarketStructure }
             )
         }
@@ -386,6 +414,9 @@ private struct ResearchGlobalMarketSnapshot: View {
     let store: MarketStore
     let onOpenQuote: (String) -> Void
     let onOpenSentiment: () -> Void
+    let aShareSentiment: AShareSentimentSummary?
+    let aShareSentimentUnavailable: Bool
+    let onOpenAShareSentiment: () -> Void
     let onOpenChinaMarketStructure: () -> Void
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -433,6 +464,7 @@ private struct ResearchGlobalMarketSnapshot: View {
                 metric(item.title, symbol: item.symbol, isYield: item.isYield)
             }
             sentiment
+            aShareSentimentRow
             if let dashboard = store.dashboard {
                 chinaMarketStructure(dashboard.marketStructure)
                 moreButton
@@ -545,6 +577,31 @@ private struct ResearchGlobalMarketSnapshot: View {
                 Text(sentiment.map { String(format: "%.1f 分", $0.score) } ?? "—")
                     .font(.subheadline.weight(.semibold).monospacedDigit())
             } movement: {
+                changeText(movement, tint: ResearchStyle.muted)
+                    .accessibilityLabel(change == nil ? "较前收变动暂缺" : "较前收变动 \(movement)")
+            }
+        }
+    }
+
+    private var aShareSentimentRow: some View {
+        let reading = aShareSentiment?.reading
+        let detail = [reading?.rating, reading?.timestamp, aShareSentimentUnavailable ? "待更新" : nil]
+            .compactMap { $0 }.joined(separator: " · ")
+        let change = aShareSentiment?.change
+        return lineButton("research-ashare-sentiment", action: onOpenAShareSentiment) {
+            columns {
+                HStack(spacing: 5) {
+                    ResearchPictogram(symbol: ResearchTopic.aShareSentiment.icon, size: 22)
+                    rowTitle(
+                        ResearchTopic.aShareSentiment.title,
+                        detail: reading == nil ? (aShareSentimentUnavailable ? "暂无数据" : "加载中") : detail
+                    )
+                }
+            } price: {
+                Text(reading.map { "\($0.displayScore) 分" } ?? "—")
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+            } movement: {
+                let movement = change.map { String(format: "%+.1f 分", $0) } ?? "—"
                 changeText(movement, tint: ResearchStyle.muted)
                     .accessibilityLabel(change == nil ? "较前收变动暂缺" : "较前收变动 \(movement)")
             }
