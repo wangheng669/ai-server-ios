@@ -4,12 +4,27 @@ import Observation
 @MainActor
 @Observable
 final class FamousHoldingsStore {
-    private(set) var holdings: FamousHoldings?
+    struct Overview {
+        let managers: [HoldingsPortfolioReport]
+        let disclaimer: String
+
+        init(_ source: FamousHoldings) {
+            managers = source.managers.map(HoldingsPortfolioReport.init)
+            disclaimer = source.disclaimer
+        }
+    }
+
+    private(set) var holdings: Overview?
     private(set) var isLoading = false
     private(set) var errorMessage: String?
-    private var managerDetails: [FamousHoldingsReportIdentity: FamousHoldingsManager] = [:]
-    private var detailErrors: [FamousHoldingsReportIdentity: String] = [:]
-    @ObservationIgnored private var detailTasks: [FamousHoldingsReportIdentity: Task<Void, Never>] = [:]
+    private struct Detail {
+        let summaryLoadID: UUID
+        let report: HoldingsPortfolioReport
+    }
+
+    private var managerDetails: [FamousHoldingsReportIdentity: Detail] = [:]
+    private var detailErrors: [UUID: String] = [:]
+    @ObservationIgnored private var detailTasks: [UUID: Task<Void, Never>] = [:]
 
     private let service: MarketService
     private var lastLoadedAt: Date?
@@ -40,7 +55,7 @@ final class FamousHoldingsStore {
         }
         if !hasLoadedCache {
             let cached = await Task.detached(priority: .userInitiated) {
-                FamousHoldingsCache.load()
+                FamousHoldingsCache.load().map(Overview.init)
             }.value
             guard !Task.isCancelled else { return }
             holdings = cached
@@ -49,7 +64,13 @@ final class FamousHoldingsStore {
         do {
             let value = try await service.famousHoldings()
             guard !Task.isCancelled else { return }
-            holdings = value
+            let overview = await Task.detached(priority: .userInitiated) { Overview(value) }.value
+            guard !Task.isCancelled else { return }
+            for task in detailTasks.values { task.cancel() }
+            let currentReports = Set(overview.managers.map(\.manager.reportIdentity))
+            managerDetails = managerDetails.filter { currentReports.contains($0.key) }
+            detailErrors.removeAll()
+            holdings = overview
             lastLoadedAt = Date()
             await Task.detached(priority: .utility) { FamousHoldingsCache.save(value) }.value
             errorMessage = nil
@@ -61,47 +82,57 @@ final class FamousHoldingsStore {
         }
     }
 
-    func detail(for manager: FamousHoldingsManager) -> FamousHoldingsManager? {
-        managerDetails[manager.reportIdentity] ?? (manager.hasCompletePositions ? manager : nil)
+    func report(for summary: HoldingsPortfolioReport) -> HoldingsPortfolioReport {
+        let manager = summary.manager
+        guard let downloaded = managerDetails[manager.reportIdentity]?.report,
+              !manager.hasCompletePositions || downloaded.manager.reportIdentity != manager.reportIdentity else { return summary }
+        return downloaded
     }
 
-    func detailError(for manager: FamousHoldingsManager) -> String? {
-        detailErrors[manager.reportIdentity]
+    func detailError(for summary: HoldingsPortfolioReport) -> String? {
+        detailErrors[summary.loadID]
     }
 
-    func loadDetail(for manager: FamousHoldingsManager) async {
-        let requested = manager.reportIdentity
-        guard !Task.isCancelled, detail(for: manager) == nil else { return }
-        if let task = detailTasks[requested] {
+    func loadDetail(for summary: HoldingsPortfolioReport) async {
+        guard !Task.isCancelled, isCurrent(summary), !summary.manager.hasCompletePositions,
+              managerDetails[summary.manager.reportIdentity]?.summaryLoadID != summary.loadID else { return }
+        if let task = detailTasks[summary.loadID] {
             await task.value
             return
         }
-        detailErrors[requested] = nil
+        detailErrors[summary.loadID] = nil
         let task = Task { [weak self] in
             guard let self else { return }
-            await self.fetchDetail(requested)
+            await self.fetchDetail(for: summary)
         }
-        detailTasks[requested] = task
+        detailTasks[summary.loadID] = task
         await task.value
     }
 
-    private func fetchDetail(_ requested: FamousHoldingsReportIdentity) async {
-        defer { detailTasks[requested] = nil }
+    private func fetchDetail(for summary: HoldingsPortfolioReport) async {
+        let requested = summary.manager.reportIdentity
+        defer { detailTasks[summary.loadID] = nil }
         do {
             let payload = try await service.famousHoldings(managerKey: requested.managerKey)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, isCurrent(summary) else { return }
             guard let detail = payload.managers.first(where: { $0.reportIdentity.covers(requested) }),
                   detail.hasCompletePositions else {
-                detailErrors[requested] = "完整持仓暂未返回"
+                detailErrors[summary.loadID] = "完整持仓暂未返回"
                 return
             }
-            managerDetails[requested] = detail
+            let report = await Task.detached(priority: .userInitiated) { HoldingsPortfolioReport(detail) }.value
+            guard !Task.isCancelled, isCurrent(summary) else { return }
+            managerDetails[requested] = Detail(summaryLoadID: summary.loadID, report: report)
         } catch is CancellationError {
             return
         } catch {
-            guard !Task.isCancelled else { return }
-            detailErrors[requested] = NetworkErrorPresentation.message(for: error)
+            guard !Task.isCancelled, isCurrent(summary) else { return }
+            detailErrors[summary.loadID] = NetworkErrorPresentation.message(for: error)
         }
+    }
+
+    private func isCurrent(_ summary: HoldingsPortfolioReport) -> Bool {
+        holdings?.managers.contains(where: { $0.loadID == summary.loadID }) == true
     }
 }
 

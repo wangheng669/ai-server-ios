@@ -129,6 +129,39 @@ private enum CityContentLoad<Value> {
     case failed
 }
 
+@MainActor
+@Observable
+private final class CityRegionContent<Value> {
+    private var recent: [(adcode: Int, value: Value)] = []
+    private var failedAdcode: Int?
+
+    func state(for adcode: Int) -> CityContentLoad<Value> {
+        if let item = recent.first(where: { $0.adcode == adcode }) { return .loaded(item.value) }
+        return failedAdcode == adcode ? .failed : .loading
+    }
+
+    func load(_ adcode: Int, using fetch: (Int) async throws -> Value) async {
+        guard !Task.isCancelled else { return }
+        if let index = recent.firstIndex(where: { $0.adcode == adcode }) {
+            if index > 0 {
+                let item = recent.remove(at: index)
+                recent.insert(item, at: 0)
+            }
+            return
+        }
+
+        failedAdcode = nil
+        do {
+            let value = try await fetch(adcode)
+            try Task.checkCancellation()
+            recent.insert((adcode, value), at: 0)
+            if recent.count > 4 { recent.removeLast() }
+        } catch {
+            if !Task.isCancelled { failedAdcode = adcode }
+        }
+    }
+}
+
 private enum CityMapNavigationDirection {
     case forward
     case backward
@@ -177,8 +210,9 @@ private struct CityObservationView: View {
     @State private var showsList = false
     @State private var fullScreenMap: MapDestination?
     @State private var mapNavigationDirection: CityMapNavigationDirection = .forward
-    @State private var mapRetry = 0
-    @State private var mapState: (scope: Int, result: CityContentLoad<[CityMapFeature]>)?
+    @State private var retry = 0
+    @State private var boundaries = CityRegionContent<[CityMapFeature]>()
+    @State private var statistics = CityRegionContent<CityObservationStatistics>()
     private let service = CityObservationService()
 
     init(root: CityRegion) {
@@ -200,6 +234,9 @@ private struct CityObservationView: View {
         let region = journey.current
         let scope = journey.mapScope
         let selected = selectedRegion(in: scope.children)
+        let request: RegionRequest = selectedTab.showsMap
+            ? .boundaries(scope.adcode, retry: retry)
+            : .statistics(region.adcode, retry: retry)
 
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -209,7 +246,7 @@ private struct CityObservationView: View {
                 if selectedTab.showsMap {
                     mapSection(scope: scope, selected: selected)
                 } else {
-                    CityStatisticsView(adcode: region.adcode, tab: selectedTab, service: service)
+                    CityStatisticsView(tab: selectedTab, state: statistics.state(for: region.adcode)) { retry += 1 }
                         .id(region.adcode)
                 }
             }
@@ -225,15 +262,12 @@ private struct CityObservationView: View {
         .sensoryFeedback(.selection, trigger: selectedID)
         .sensoryFeedback(.impact(weight: .light), trigger: journey.current.id)
         .accessibilityIdentifier("city-region-screen")
-        .task(id: MapRequest(adcode: scope.adcode, retry: mapRetry)) {
-            let adcode = scope.adcode
-            mapState = (adcode, .loading)
-            do {
-                let features = try await service.boundaries(for: adcode)
-                try Task.checkCancellation()
-                mapState = (adcode, .loaded(features))
-            } catch {
-                if !Task.isCancelled { mapState = (adcode, .failed) }
+        .task(id: request) {
+            switch request {
+            case let .boundaries(adcode, _):
+                await boundaries.load(adcode, using: service.boundaries(for:))
+            case let .statistics(adcode, _):
+                await statistics.load(adcode, using: service.statistics(for:))
             }
         }
         .appSheet(isPresented: $showsList) {
@@ -262,9 +296,9 @@ private struct CityObservationView: View {
         var id: Int { scope.adcode }
     }
 
-    private struct MapRequest: Equatable {
-        let adcode: Int
-        let retry: Int
+    private enum RegionRequest: Equatable {
+        case boundaries(Int, retry: Int)
+        case statistics(Int, retry: Int)
     }
 
     private var observationPicker: some View {
@@ -432,13 +466,12 @@ private struct CityObservationView: View {
 
     @ViewBuilder
     private func mapContent(scope: CityRegion, selected: CityRegion?) -> some View {
-        let result = mapState.flatMap { $0.scope == scope.adcode ? $0.result : nil } ?? .loading
-        switch result {
+        switch boundaries.state(for: scope.adcode) {
         case .loading:
             ProgressView("正在载入地区地图")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .failed:
-            CityLoadFailure(title: "地区地图载入失败") { mapRetry += 1 }
+            CityLoadFailure(title: "地区地图载入失败") { retry += 1 }
         case let .loaded(features):
             ZStack(alignment: .bottomTrailing) {
                 CityAdministrativeMap(
@@ -533,46 +566,33 @@ private struct CityLoadFailure: View {
 }
 
 private struct CityStatisticsView: View {
-    let adcode: Int
     let tab: CityDashboardTab
-    let service: CityObservationService
-    @State private var state: CityContentLoad<CityObservationStatistics> = .loading
-    @State private var retry = 0
+    let state: CityContentLoad<CityObservationStatistics>
+    let retry: () -> Void
+    @State private var expandedSections: Set<Int> = []
 
     var body: some View {
-        Group {
-            switch state {
-            case .loading:
-                ProgressView("正在载入统计资料")
-                    .frame(maxWidth: .infinity, minHeight: 150)
-            case .failed:
-                CityLoadFailure(title: "统计资料载入失败") { retry += 1 }
-            case let .loaded(statistics):
-                content(statistics)
-            }
-        }
-        .task(id: retry) {
-            state = .loading
-            do {
-                let statistics = try await service.statistics(for: adcode)
-                try Task.checkCancellation()
-                state = .loaded(statistics)
-            } catch {
-                if !Task.isCancelled { state = .failed }
-            }
+        switch state {
+        case .loading:
+            ProgressView("正在载入统计资料")
+                .frame(maxWidth: .infinity, minHeight: 150)
+        case .failed:
+            CityLoadFailure(title: "统计资料载入失败", retry: retry)
+        case let .loaded(statistics):
+            content(statistics)
         }
     }
 
     @ViewBuilder
     private func content(_ statistics: CityObservationStatistics) -> some View {
         let metrics = statistics.metrics.filter(tab.includes)
-        let sections = statistics.sections.filter(tab.showsSection)
+        let sectionIndices = statistics.sections.indices.filter { tab.showsSection(statistics.sections[$0]) }
         if statistics.status == .notCovered {
             ContentUnavailableView("来源尚未收录该地区", systemImage: "chart.bar.xaxis")
         } else {
             VStack(alignment: .leading, spacing: 16) {
                 if metrics.isEmpty {
-                    if sections.isEmpty {
+                    if sectionIndices.isEmpty {
                         ContentUnavailableView("暂无\(tab.rawValue)资料", systemImage: "chart.bar.xaxis")
                     }
                 } else {
@@ -590,10 +610,11 @@ private struct CityStatisticsView: View {
                     }
                 }
 
-                if !sections.isEmpty {
-                    KnowledgeSectionHeading("统计公报", detail: "\(sections.count) 节")
-                    ForEach(Array(sections.enumerated()), id: \.offset) { _, section in
-                        DisclosureGroup(section.title) {
+                if !sectionIndices.isEmpty {
+                    KnowledgeSectionHeading("统计公报", detail: "\(sectionIndices.count) 节")
+                    ForEach(sectionIndices, id: \.self) { index in
+                        let section = statistics.sections[index]
+                        DisclosureGroup(section.title, isExpanded: expansion(for: index)) {
                             VStack(alignment: .leading, spacing: 10) {
                                 ForEach(Array(section.paragraphs.enumerated()), id: \.offset) { _, paragraph in
                                     Text(paragraph).font(.subheadline).textSelection(.enabled)
@@ -615,6 +636,18 @@ private struct CityStatisticsView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func expansion(for index: Int) -> Binding<Bool> {
+        Binding {
+            expandedSections.contains(index)
+        } set: { expanded in
+            if expanded {
+                expandedSections.insert(index)
+            } else {
+                expandedSections.remove(index)
+            }
         }
     }
 

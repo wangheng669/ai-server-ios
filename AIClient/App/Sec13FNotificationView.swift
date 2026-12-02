@@ -21,23 +21,82 @@ struct Sec13FNotificationSnapshot: Decodable {
         let institutionName: String
         let displayName: String?
         let accession: String?
-        let previousAccession: String?
+        let hasComparison: Bool
         let reportDate: String?
         let filingDate: String?
         let positionsCount: Int?
         let totalValueUsd: Double?
-        let positions: [Position]?
-        let exitedPositions: [Position]?
+        let holdings: Holdings?
 
-        var hasComparison: Bool { !(previousAccession ?? "").isEmpty }
-        var allPositions: [Position] { (positions ?? []) + (exitedPositions ?? []) }
-        func positions(matching filter: Sec13FFilter, query: String) -> [Position] {
-            let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            return allPositions.filter {
-                (filter == .all || (filter == .changed && [.new, .increased, .decreased, .exited].contains($0.action(hasComparison: hasComparison))) || $0.action(hasComparison: hasComparison) == filter) &&
-                (query.isEmpty || $0.nameOfIssuer.localizedCaseInsensitiveContains(query) ||
-                 ($0.cusip ?? "").localizedCaseInsensitiveContains(query))
-            }.sorted { ($0.valueUsd ?? $0.previousValueUsd ?? 0) > ($1.valueUsd ?? $1.previousValueUsd ?? 0) }
+        private enum CodingKeys: CodingKey {
+            case key, cik, institutionName, displayName, accession, previousAccession
+            case reportDate, filingDate, positionsCount, totalValueUsd, positions, exitedPositions
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            key = try values.decode(String.self, forKey: .key)
+            cik = try values.decodeIfPresent(String.self, forKey: .cik)
+            institutionName = try values.decode(String.self, forKey: .institutionName)
+            displayName = try values.decodeIfPresent(String.self, forKey: .displayName)
+            accession = try values.decodeIfPresent(String.self, forKey: .accession)
+            let previous = try values.decodeIfPresent(String.self, forKey: .previousAccession)
+            hasComparison = !(previous ?? "").isEmpty
+            reportDate = try values.decodeIfPresent(String.self, forKey: .reportDate)
+            filingDate = try values.decodeIfPresent(String.self, forKey: .filingDate)
+            positionsCount = try values.decodeIfPresent(Int.self, forKey: .positionsCount)
+            totalValueUsd = try values.decodeIfPresent(Double.self, forKey: .totalValueUsd)
+            let current = try values.decodeIfPresent([Position].self, forKey: .positions)
+            let exited = try values.decodeIfPresent([Position].self, forKey: .exitedPositions)
+            if current == nil && exited == nil {
+                holdings = nil
+            } else {
+                holdings = Holdings(positions: (current ?? []) + (exited ?? []), hasComparison: hasComparison)
+            }
+        }
+    }
+
+    struct Holdings {
+        struct Row: Identifiable {
+            // A notification captures one immutable filing. Its source offset also distinguishes
+            // separate reported positions sharing the same issuer, CUSIP or option type.
+            let id: Int
+            let action: Sec13FFilter
+        }
+
+        let positions: [Position]
+        let ranked: [Row]
+        let counts: [Sec13FFilter: Int]
+        let highlights: [Row]
+
+        init(positions: [Position], hasComparison: Bool) {
+            self.positions = positions
+            var counts = [Sec13FFilter: Int]()
+            var rows = positions.indices.map { index in
+                let action = positions[index].action(hasComparison: hasComparison)
+                counts[action, default: 0] += 1
+                if action.isChange { counts[.changed, default: 0] += 1 }
+                return Row(id: index, action: action)
+            }
+            rows.sort {
+                let lhs = positions[$0.id]
+                let rhs = positions[$1.id]
+                return (lhs.valueUsd ?? lhs.previousValueUsd ?? 0) > (rhs.valueUsd ?? rhs.previousValueUsd ?? 0)
+            }
+            self.counts = counts
+            ranked = rows
+            highlights = Array(rows.lazy.filter { !hasComparison || $0.action.isChange }.prefix(3))
+        }
+
+        func matching(_ filter: Sec13FFilter, query: String) -> [Row] {
+            if filter == .all && query.isEmpty { return ranked }
+            return ranked.filter { row in
+                guard filter == .all || filter == row.action || (filter == .changed && row.action.isChange) else { return false }
+                guard !query.isEmpty else { return true }
+                let position = positions[row.id]
+                return position.nameOfIssuer.localizedCaseInsensitiveContains(query) ||
+                    (position.cusip ?? "").localizedCaseInsensitiveContains(query)
+            }
         }
     }
 
@@ -73,6 +132,12 @@ enum Sec13FFilter: String, CaseIterable, Identifiable {
     case all = "全部", new = "新建仓", increased = "增持", decreased = "减持", exited = "清仓"
     case unchanged = "未变动", uncompared = "未比较"
     var id: Self { self }
+    var isChange: Bool {
+        switch self {
+        case .new, .increased, .decreased, .exited: true
+        default: false
+        }
+    }
     var color: Color {
         switch self {
         case .increased: HoldingsPalette.red
@@ -145,45 +210,45 @@ struct Sec13FNotificationView: View {
             HStack(alignment: .firstTextBaseline) { portfolioMetric(manager); Spacer(minLength: 16); countMetric(manager) }
             VStack(alignment: .leading, spacing: 15) { portfolioMetric(manager); countMetric(manager) }
         }.padding(.top, 25)
-        if manager.hasComparison {
+        if manager.hasComparison, let holdings = manager.holdings {
             HStack(spacing: 0) {
                 ForEach([Sec13FFilter.new, .increased, .decreased, .exited]) { action in
                     Button { detail = .init(manager: manager, filter: action) } label: {
                         VStack(spacing: 6) {
-                            Text("\(manager.allPositions.filter { $0.action(hasComparison: true) == action }.count)")
+                            Text("\(holdings.counts[action, default: 0])")
                                 .font(.title3.weight(.semibold)).monospacedDigit().foregroundStyle(action.color)
                             Text(action.rawValue).font(.caption2).foregroundStyle(.secondary)
                         }.frame(maxWidth: .infinity)
                     }.buttonStyle(.plain).accessibilityIdentifier("sec13f-summary-\(action.rawValue)")
                 }
             }.padding(.vertical, 16).background(HoldingsPalette.canvas, in: RoundedRectangle(cornerRadius: 12)).padding(.top, 22)
-        } else {
+        } else if !manager.hasComparison {
             Text("本次未提供上期比较，以下仅展示已披露持仓。")
                 .font(.footnote).foregroundStyle(.secondary).padding(.top, 22)
         }
-        let changes = manager.positions(matching: manager.hasComparison ? .changed : .all, query: "")
         HStack {
             Text(manager.hasComparison ? "本季重点变化" : "主要持仓").font(.subheadline.weight(.semibold))
             Spacer()
             Text("按持仓规模").font(.caption2).foregroundStyle(.secondary)
         }.padding(.top, 30).padding(.bottom, 8)
-        if manager.positions == nil && manager.exitedPositions == nil {
-            Text("本次快照未包含持仓明细").font(.footnote).foregroundStyle(.secondary).padding(.vertical, 20)
-        } else if changes.isEmpty {
-            Text("本次未发现数量变化").font(.footnote).foregroundStyle(.secondary).padding(.vertical, 20)
-        } else {
-            ForEach(Array(changes.prefix(3).enumerated()), id: \.offset) { index, position in
+        if let holdings = manager.holdings, !holdings.highlights.isEmpty {
+            ForEach(holdings.highlights) { row in
                 Button { detail = .init(manager: manager, filter: manager.hasComparison ? .changed : .all) } label: {
-                    Sec13FCompactPositionRow(position: position, hasComparison: manager.hasComparison)
+                    Sec13FCompactPositionRow(position: holdings.positions[row.id], action: row.action)
                 }.buttonStyle(.plain)
-                if index < min(3, changes.count) - 1 { Divider().padding(.leading, 48) }
+                if row.id != holdings.highlights.last?.id { Divider().padding(.leading, 48) }
             }
             Button { detail = .init(manager: manager, filter: manager.hasComparison ? .changed : .all) } label: {
                 HStack {
-                    Text(manager.hasComparison ? "查看全部 \(changes.count) 项变化" : "查看全部持仓")
+                    Text(manager.hasComparison ? "查看全部 \(holdings.counts[.changed, default: 0]) 项变化" : "查看全部持仓")
                     Spacer(); Image(systemName: "arrow.right")
                 }.font(.subheadline.weight(.medium)).foregroundStyle(HoldingsPalette.blue).padding(.vertical, 16)
             }.accessibilityIdentifier("sec13f-all-changes")
+        } else if let holdings = manager.holdings {
+            Text(holdings.ranked.isEmpty ? "本次申报没有持仓或清仓记录" : "本次未发现数量变化")
+                .font(.footnote).foregroundStyle(.secondary).padding(.vertical, 20)
+        } else {
+            Text("本次快照未包含持仓明细").font(.footnote).foregroundStyle(.secondary).padding(.vertical, 20)
         }
         Divider()
         Button { detail = .init(manager: manager, filter: .all) } label: {
@@ -228,37 +293,20 @@ private struct Sec13FHoldingsListView: View {
     let manager: Sec13FNotificationSnapshot.Manager
     @State private var filter: Sec13FFilter
     @State private var query = ""
-    @State private var expanded = Set<Int>()
     @State private var browser: InAppBrowserDestination?
     init(manager: Sec13FNotificationSnapshot.Manager, initialFilter: Sec13FFilter) {
-        self.manager = manager; _filter = State(initialValue: initialFilter)
+        self.manager = manager
+        _filter = State(initialValue: manager.hasComparison ? initialFilter : .all)
     }
     var body: some View {
         NavigationStack {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     Text(manager.institutionName).font(.headline).padding(.vertical, 16)
-                    if manager.positions == nil && manager.exitedPositions == nil {
-                        ContentUnavailableView("未包含持仓明细", systemImage: "doc.text.magnifyingglass")
+                    if let holdings = manager.holdings {
+                        Sec13FPositionResults(holdings: holdings, filter: filter, query: query)
                     } else {
-                        let positions = manager.positions(matching: filter, query: query)
-                        if positions.isEmpty { ContentUnavailableView.search(text: query) }
-                        ForEach(Array(positions.enumerated()), id: \.offset) { index, position in
-                            Button {
-                                if expanded.contains(index) { expanded.remove(index) } else { expanded.insert(index) }
-                            } label: { Sec13FCompactPositionRow(position: position, hasComparison: manager.hasComparison) }
-                                .buttonStyle(.plain)
-                            if expanded.contains(index) {
-                                VStack(alignment: .leading, spacing: 7) {
-                                    Text("\(position.isSoldOut == true ? "上期数量" : "持有数量")：\(((position.isSoldOut == true ? position.previousShares : position.shares) ?? 0).formatted()) \(position.sharesType ?? "")")
-                                    if manager.hasComparison { Text("数量变化：\((position.sharesChange ?? 0).formatted(.number.sign(strategy: .always())))") }
-                                    if let cusip = position.cusip { Text("CUSIP：\(cusip)") }
-                                    if let title = position.titleOfClass { Text("类别：\(title)") }
-                                    if let type = position.putCall { Text("期权：\(type)") }
-                                }.font(.caption).foregroundStyle(.secondary).textSelection(.enabled).padding(.leading, 48).padding(.bottom, 16)
-                            }
-                            Divider().padding(.leading, 48)
-                        }
+                        ContentUnavailableView("未包含持仓明细", systemImage: "doc.text.magnifyingglass")
                     }
                     if let url = sec13FFilingURL(manager) {
                         Button { browser = InAppBrowserDestination(url: url) } label: { Label("SEC 原始申报", systemImage: "arrow.up.right") }.font(.footnote).padding(.top, 24)
@@ -269,30 +317,84 @@ private struct Sec13FHoldingsListView: View {
             }
             .accessibilityIdentifier("sec13f-holdings-list")
             .background(HoldingsPalette.card)
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("持仓明细").navigationBarTitleDisplayMode(.inline)
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索公司或 CUSIP")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { Button("返回") { dismiss() }.accessibilityIdentifier("sec13f-detail-back") }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        ForEach(Sec13FFilter.allCases) { action in
-                            Button(action.rawValue) { filter = action }.accessibilityIdentifier("sec13f-filter-\(action.rawValue)")
-                        }
-                    } label: { Label(filter.rawValue, systemImage: "line.3.horizontal.decrease") }.accessibilityIdentifier("sec13f-filter-menu")
+                if manager.hasComparison, let holdings = manager.holdings, !holdings.ranked.isEmpty {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Menu {
+                            Picker("持仓变化", selection: $filter) {
+                                ForEach(Sec13FFilter.allCases.filter { $0 != .uncompared }) { action in
+                                    Text(action.rawValue).tag(action).accessibilityIdentifier("sec13f-filter-\(action.rawValue)")
+                                }
+                            }
+                        } label: { Label(filter.rawValue, systemImage: "line.3.horizontal.decrease") }
+                        .accessibilityIdentifier("sec13f-filter-menu")
+                    }
                 }
             }
-            .onChange(of: filter) { _, _ in expanded.removeAll() }
-            .onChange(of: query) { _, _ in expanded.removeAll() }
         }.inAppBrowserCover(item: $browser)
+    }
+}
+
+private struct Sec13FPositionResults: View {
+    let holdings: Sec13FNotificationSnapshot.Holdings
+    let filter: Sec13FFilter
+    let query: String
+
+    var body: some View {
+        if holdings.ranked.isEmpty {
+            ContentUnavailableView("本次申报没有持仓或清仓记录", systemImage: "list.bullet.rectangle")
+        } else if filter != .all && holdings.counts[filter, default: 0] == 0 {
+            let title = filter == .changed ? "本次未发现数量变化" : "本期没有“\(filter.rawValue)”记录"
+            ContentUnavailableView { Label(title, systemImage: "list.bullet.rectangle") }
+        } else {
+            let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rows = holdings.matching(filter, query: query)
+            if rows.isEmpty {
+                ContentUnavailableView.search(text: query)
+            }
+            ForEach(rows) { row in
+                Sec13FExpandablePositionRow(position: holdings.positions[row.id], action: row.action)
+            }
+        }
+    }
+}
+
+private struct Sec13FExpandablePositionRow: View {
+    let position: Sec13FNotificationSnapshot.Position
+    let action: Sec13FFilter
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button { expanded.toggle() } label: {
+                Sec13FCompactPositionRow(position: position, action: action)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(expanded ? "已展开" : "已收起")
+            if expanded {
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("\(position.isSoldOut == true ? "上期数量" : "持有数量")：\(((position.isSoldOut == true ? position.previousShares : position.shares) ?? 0).formatted()) \(position.sharesType ?? "")")
+                    if action != .uncompared { Text("数量变化：\((position.sharesChange ?? 0).formatted(.number.sign(strategy: .always())))") }
+                    if let cusip = position.cusip { Text("CUSIP：\(cusip)") }
+                    if let title = position.titleOfClass { Text("类别：\(title)") }
+                    if let type = position.putCall { Text("期权：\(type)") }
+                }.font(.caption).foregroundStyle(.secondary).textSelection(.enabled).padding(.leading, 48).padding(.bottom, 16)
+            }
+            Divider().padding(.leading, 48)
+        }
     }
 }
 
 private struct Sec13FCompactPositionRow: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let position: Sec13FNotificationSnapshot.Position
-    let hasComparison: Bool
+    let action: Sec13FFilter
     var body: some View {
-        let action = position.action(hasComparison: hasComparison)
         let layout = dynamicTypeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
             : AnyLayout(HStackLayout(alignment: .center, spacing: 11))

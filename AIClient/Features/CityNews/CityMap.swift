@@ -18,6 +18,7 @@ struct CityMapFeature: Decodable, Identifiable {
         private enum CodingKeys: String, CodingKey { case type, coordinates }
 
         init(from decoder: Decoder) throws {
+            try Task.checkCancellation()
             let container = try decoder.container(keyedBy: CodingKeys.self)
             let polygons: [[[[Double]]]]
             switch try container.decode(String.self, forKey: .type) {
@@ -32,6 +33,7 @@ struct CityMapFeature: Decodable, Identifiable {
             firstCoordinate = polygons.first?.first?.first
             var path = Path()
             for polygon in polygons {
+                try Task.checkCancellation()
                 for ring in polygon {
                     guard let first = ring.first, first.count >= 2 else { continue }
                     path.move(to: CGPoint(x: first[0], y: first[1]))
@@ -85,6 +87,7 @@ struct CityObservationService {
         guard let response = response as? HTTPURLResponse, response.statusCode == 200 else {
             throw URLError(.badServerResponse)
         }
+        try Task.checkCancellation()
         return try JSONDecoder().decode(LearningResponse<Value>.self, from: data).data
     }
 }
