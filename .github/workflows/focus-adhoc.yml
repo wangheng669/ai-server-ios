@@ -35,13 +35,26 @@ jobs:
     runs-on: [self-hosted, macOS, X64, ios-hackintosh]
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
+      - name: Load signing tools from the workflow commit
+        id: signing-tools
+        run: |
+          set -euo pipefail
+          repo=/Users/wang/Desktop/ai-server-ios
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          export GIT_NO_REPLACE_OBJECTS=1 GIT_TERMINAL_PROMPT=0
+          if ! git -C "$repo" cat-file -e "$GITHUB_SHA^{commit}"; then
+            /usr/bin/perl -e 'alarm 30; exec @ARGV or die "Cannot run Git: $!\n";' \
+              git -C "$repo" -c http.version=HTTP/1.1 fetch --no-tags --no-write-fetch-head origin "$GITHUB_SHA"
+          fi
+          signing_dir=$(mktemp -d "$RUNNER_TEMP/focus-adhoc-tools.XXXXXX")
+          printf 'directory=%s\n' "$signing_dir" >> "$GITHUB_OUTPUT"
+          for file in publish-direct-install.py register-focus-adhoc-devices.rb app-store-connect.rb; do
+            git -C "$repo" show "$GITHUB_SHA:ci/$file" > "$signing_dir/$file"
+          done
       - name: Export the prepared archive
         env:
           DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+          FOCUS_SIGNING_TOOLS: ${{ steps.signing-tools.outputs.directory }}
           FOCUS_SOURCE_COMMIT: ${{ inputs.source_commit }}
           FOCUS_VERSION: ${{ inputs.version }}
           FOCUS_BUILD: ${{ inputs.build }}
@@ -50,6 +63,16 @@ jobs:
           APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
           APP_STORE_CONNECT_PRIVATE_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY_BASE64 }}
         run: |
-          python3 ci/publish-direct-install.py --export-signed \
+          python3 "$FOCUS_SIGNING_TOOLS/publish-direct-install.py" --export-signed \
             --source-commit "$FOCUS_SOURCE_COMMIT" --version "$FOCUS_VERSION" --build "$FOCUS_BUILD" \
             --archive-sha256 "$FOCUS_ARCHIVE_SHA256"
+      - name: Clean up signing tools
+        if: always()
+        env:
+          FOCUS_SIGNING_TOOLS: ${{ steps.signing-tools.outputs.directory }}
+        run: |
+          if [[ "$FOCUS_SIGNING_TOOLS" == "$RUNNER_TEMP"/focus-adhoc-tools.* && -d "$FOCUS_SIGNING_TOOLS" && ! -L "$FOCUS_SIGNING_TOOLS" ]]; then
+            rm -f -- "$FOCUS_SIGNING_TOOLS/publish-direct-install.py" \
+              "$FOCUS_SIGNING_TOOLS/register-focus-adhoc-devices.rb" "$FOCUS_SIGNING_TOOLS/app-store-connect.rb"
+            rmdir -- "$FOCUS_SIGNING_TOOLS"
+          fi

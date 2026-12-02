@@ -34,9 +34,9 @@ BUNDLE_ID = "com.wangheng.aiserverclient"
 CONFIG = Path.home() / ".local/share/focus-direct-install/release-config.json"
 LOCK = CONFIG.parent / "config.lock"
 QUEUE_ROOT = CONFIG.parent / "queue"
-IDLE_QUEUE_DELAY = 30
-BUSY_QUEUE_DELAY = 90
-QUEUE_MAX_DELAY = 180
+IDLE_QUEUE_DELAY = 5
+BUSY_QUEUE_DELAY = 30
+QUEUE_MAX_DELAY = 60
 WORK_ROOT = Path.home() / ".cache/ai-server-ios"
 SCRATCH_ROOT = WORK_ROOT / "focus-direct-install-tmp"
 BUILD_CACHE = WORK_ROOT / "focus-direct-install-build"
@@ -600,7 +600,7 @@ def signing_api(endpoint, payload=None):
         args.extend(["--method", "POST", "--input", "-"])
     try:
         result = subprocess.run(args, input=json.dumps(payload) if payload is not None else None,
-                                capture_output=True, text=True, timeout=20)
+                                capture_output=True, text=True, timeout=20 if payload is not None else 5)
     except subprocess.TimeoutExpired as error:
         raise SigningAPIUnavailable("GitHub signing API timed out") from error
     if result.returncode:
@@ -665,18 +665,25 @@ def find_signing_run(receipt):
 
 @timed_stage("signing_wait")
 def wait_for_signing(handoff, receipt, channel):
-    start = last_response = time.monotonic()
+    start = last_response = next_query = time.monotonic()
     run_id = receipt.get("signing_run_id")
+    ipa = handoff / IPA_NAME
     while True:
+        if ipa.is_file() and not ipa.is_symlink():
+            print("Verified Ad Hoc export is ready for publication", flush=True)
+            return
+        now = time.monotonic()
+        if now < next_query:
+            time.sleep(min(1, next_query - now))
+            continue
         try:
             run = signing_api(f"{SIGNING_API}/runs/{run_id}") if run_id else find_signing_run(receipt)
         except SigningAPIUnavailable as error:
-            ipa = handoff / IPA_NAME
             if ipa.is_file() and not ipa.is_symlink():
                 return
             require(time.monotonic() - last_response < SIGNING_RECOVERY_WINDOW, str(error))
             print(f"Retrying signing status: {error}", flush=True)
-            time.sleep(SIGNING_QUERY_INTERVAL)
+            next_query = time.monotonic() + SIGNING_QUERY_INTERVAL
             continue
         last_response = time.monotonic()
         if run is not None:
@@ -698,7 +705,7 @@ def wait_for_signing(handoff, receipt, channel):
             with release_lock(channel):
                 clear_signing_request(handoff, receipt)
             raise RuntimeError("No signing run found after checking GitHub. Resume the same release to retry.")
-        time.sleep(SIGNING_QUERY_INTERVAL)
+        next_query = time.monotonic() + SIGNING_QUERY_INTERVAL
 
 
 def read_current(channel):
