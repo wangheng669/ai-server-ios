@@ -1361,6 +1361,7 @@ struct RemoteImage: View {
     var contentMode: ContentMode = .fill
     var usesTimelinePlaceholder = false
     var decodingSize: CGSize? = nil
+    var onTap: ((UIImage?) -> Void)? = nil
     @State private var result: (request: ImageLoader.Request, image: UIImage?)?
 
     var body: some View {
@@ -1371,7 +1372,7 @@ struct RemoteImage: View {
         )
         let image = (result?.request == request ? result?.image : nil)
             ?? ImageLoader.shared.cachedImage(for: request)
-        ZStack {
+        let content = ZStack {
             usesTimelinePlaceholder ? Color(uiColor: .secondarySystemBackground) : Color.clear
             if let image {
                 Image(uiImage: image)
@@ -1393,6 +1394,15 @@ struct RemoteImage: View {
         .transaction { transaction in
             transaction.animation = nil
             transaction.disablesAnimations = true
+        }
+
+        Group {
+            if let onTap {
+                Button { onTap(image) } label: { content.contentShape(Rectangle()) }
+                    .buttonStyle(.plain)
+            } else {
+                content
+            }
         }
         .task(id: request) {
             let loadedImage = await ImageLoader.shared.image(for: request)
@@ -2157,6 +2167,14 @@ struct PostMediaGrid: View {
 
     private var isXTimelinePreview: Bool { usesFeedSizedImages && post.source == "x" }
 
+    private var xTimelinePreviews: [String: URL] {
+        guard post.source == "x", !isXTimelinePreview else { return [:] }
+        return Dictionary(
+            post.xFeedMedia.imageURLs.map { (MediaURL.xMediaIdentity($0), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+    }
+
     private var knownCompactImageURLs: Set<URL> {
         guard post.isRSS else { return [] }
         let knownURLs = Set((post.images ?? []).filter { image in
@@ -2182,8 +2200,7 @@ struct PostMediaGrid: View {
             }
     }
 
-    private var allGalleryImageURLs: [URL] {
-        let displayed = allContentImageURLs
+    private func galleryImageURLs(for displayed: [URL]) -> [URL] {
         if isXTimelinePreview && imageURLs != nil {
             let originals = post.originalImageURLs
             return displayed.map { url in
@@ -2194,10 +2211,6 @@ struct PostMediaGrid: View {
         guard imageURLs == nil else { return displayed }
         let originals = post.originalImageURLs
         return originals.count == displayed.count ? originals : displayed
-    }
-
-    private var contentImageURLs: [URL] {
-        Array(allContentImageURLs.prefix(4))
     }
 
     private var imageAccessibilityLabel: String {
@@ -2239,30 +2252,67 @@ struct PostMediaGrid: View {
         return CGSize(width: width, height: width / resolvedVideoAspectRatio)
     }
 
-    private func showGallery(startingAt url: URL, urls: [URL]) {
-        let galleryURLs = urls.isEmpty ? [url] : urls
-        let initialIndex = galleryURLs.firstIndex(of: url) ?? 0
+    private func handleImageTap(
+        at url: URL, urls: [URL], image: UIImage?, timelinePreviews: [String: URL]
+    ) {
+        if let onImageTap {
+            onImageTap()
+            return
+        }
+        let index = urls.firstIndex(of: url) ?? 0
+        let galleryURLs = galleryImageURLs(for: urls)
+        let initialIndex = galleryURLs.indices.contains(index) ? index : 0
+        var previews: [URL: UIImage] = [:]
+        if post.source == "x" {
+            for (contentURL, originalURL) in zip(urls.prefix(4), galleryURLs) {
+                guard let previewURL = timelinePreviewURL(for: contentURL, previews: timelinePreviews) else { continue }
+                let request = ImageLoader.request(
+                    for: previewURL, targetSize: nil, scale: UIScreen.main.scale, isTimelinePreview: true
+                )
+                previews[originalURL] = ImageLoader.shared.cachedImage(for: request)
+            }
+            // The visible cell can still have its decoded image after cache eviction.
+            if let image, galleryURLs.indices.contains(initialIndex) {
+                previews[galleryURLs[initialIndex]] = image
+            }
+        }
+
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            gallerySelection = ImageGallerySelection(urls: galleryURLs, initialIndex: initialIndex)
+            gallerySelection = ImageGallerySelection(urls: galleryURLs, initialIndex: initialIndex, previews: previews)
         }
     }
 
-    private func handleImageTap(at url: URL, urls: [URL]) {
-        if let onImageTap {
-            onImageTap()
-        } else {
-            let index = urls.firstIndex(of: url) ?? 0
-            let galleryURLs = allGalleryImageURLs
-            let galleryURL = galleryURLs.indices.contains(index) ? galleryURLs[index] : url
-            showGallery(startingAt: galleryURL, urls: galleryURLs)
-        }
+    private func timelinePreviewURL(for url: URL, previews: [String: URL]) -> URL? {
+        if isXTimelinePreview { return url }
+        guard !previews.isEmpty else { return nil }
+        return previews[MediaURL.xMediaIdentity(url)]
+    }
+
+    private func imageButton(
+        for url: URL, urls: [URL], previews: [String: URL],
+        width: CGFloat?, height: CGFloat, radius: CGFloat, contentMode: ContentMode
+    ) -> some View {
+        let previewURL = timelinePreviewURL(for: url, previews: previews)
+        return RemoteImage(
+            url: previewURL ?? url,
+            targetWidth: width,
+            height: height,
+            cornerRadius: radius,
+            contentMode: contentMode,
+            usesTimelinePlaceholder: previewURL != nil,
+            decodingSize: coverDecodingSize(for: url),
+            onTap: { handleImageTap(at: url, urls: urls, image: $0, timelinePreviews: previews) }
+        )
+        .accessibilityLabel(imageAccessibilityLabel)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            let urls = contentImageURLs
+            let allURLs = allContentImageURLs
+            let urls = Array(allURLs.prefix(4))
+            let previews = xTimelinePreviews
             if displaysVideoPlayer, let videoURL = post.feedPlaybackURL {
                 XVideoPlayerView(
                     url: videoURL,
@@ -2277,53 +2327,29 @@ struct PostMediaGrid: View {
                     .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                     .frame(maxWidth: .infinity, alignment: .center)
             } else if urls.count == 1, let url = urls.first {
-                Button { handleImageTap(at: url, urls: allContentImageURLs) } label: {
-                    RemoteImage(
-                        url: url,
-                        targetWidth: availableWidth,
-                        height: resolvedSingleImageHeight(for: url),
-                        cornerRadius: cornerRadius,
-                        contentMode: singleImageContentMode,
-                        usesTimelinePlaceholder: isXTimelinePreview,
-                        decodingSize: coverDecodingSize(for: url)
-                    )
-                }
+                imageButton(
+                    for: url, urls: allURLs, previews: previews,
+                    width: availableWidth, height: resolvedSingleImageHeight(for: url),
+                    radius: cornerRadius, contentMode: singleImageContentMode
+                )
                 .frame(maxWidth: .infinity)
-                .buttonStyle(.plain)
-                .accessibilityLabel(imageAccessibilityLabel)
             } else if !urls.isEmpty {
                 LazyVGrid(columns: [.init(.flexible(), spacing: 3), .init(.flexible(), spacing: 3)], spacing: 3) {
                     ForEach(urls, id: \.self) { url in
-                        Button { handleImageTap(at: url, urls: allContentImageURLs) } label: {
-                            RemoteImage(
-                                url: url,
-                                targetWidth: ((availableWidth ?? UIScreen.main.bounds.width) - 3) / 2,
-                                height: multiImageHeight,
-                                cornerRadius: 6,
-                                contentMode: .fit,
-                                usesTimelinePlaceholder: isXTimelinePreview,
-                                decodingSize: coverDecodingSize(for: url)
-                            )
-                            .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(imageAccessibilityLabel)
+                        imageButton(
+                            for: url, urls: allURLs, previews: previews,
+                            width: ((availableWidth ?? UIScreen.main.bounds.width) - 3) / 2,
+                            height: multiImageHeight, radius: 6, contentMode: .fit
+                        )
+                        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
                     }
                 }
             } else if imageURLs == nil, let preview = post.previewURL {
-                Button { handleImageTap(at: preview, urls: [preview]) } label: {
-                    RemoteImage(
-                        url: preview,
-                        targetWidth: availableWidth,
-                        height: resolvedSingleImageHeight(for: preview),
-                        cornerRadius: cornerRadius,
-                        contentMode: singleImageContentMode,
-                        usesTimelinePlaceholder: isXTimelinePreview,
-                        decodingSize: coverDecodingSize(for: preview)
-                    )
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(imageAccessibilityLabel)
+                imageButton(
+                    for: preview, urls: [preview], previews: previews,
+                    width: availableWidth, height: resolvedSingleImageHeight(for: preview),
+                    radius: cornerRadius, contentMode: singleImageContentMode
+                )
             }
         }
         .frame(maxWidth: availableWidth ?? .infinity, alignment: .leading)
@@ -2346,6 +2372,7 @@ struct ImageGallerySelection: Identifiable {
     let id = UUID()
     let urls: [URL]
     let initialIndex: Int
+    var previews: [URL: UIImage] = [:]
 }
 
 struct XFeedMediaView: View {
@@ -2525,7 +2552,7 @@ struct XFeedQuotedPostCard: View {
                 height: quotedMediaHeight(media),
                 cornerRadius: 8,
                 contentMode: .fit,
-                usesTimelinePlaceholder: !isDetail
+                usesTimelinePlaceholder: true
             )
             .frame(maxWidth: .infinity)
             .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
@@ -3572,6 +3599,7 @@ private struct ImageGalleryPresentationBridge: UIViewControllerRepresentable {
             let gallery = ImageGalleryView(
                 urls: selection.urls,
                 initialIndex: selection.initialIndex,
+                previews: selection.previews,
                 knowledgeReading: knowledgeReading
             ) { [weak self] in
                 self?.dismiss(animated: true)
@@ -3610,6 +3638,7 @@ private struct ImageGalleryPresentationBridge: UIViewControllerRepresentable {
 
 struct ImageGalleryView: View {
     let urls: [URL]
+    private let previews: [URL: UIImage]
     private let onDismiss: (() -> Void)?
     private let knowledgeReading: Bool
     @Environment(\.dismiss) private var environmentDismiss
@@ -3618,6 +3647,7 @@ struct ImageGalleryView: View {
     init(
         urls: [URL],
         initialIndex: Int = 0,
+        previews: [URL: UIImage],
         knowledgeReading: Bool = false,
         onDismiss: (() -> Void)? = nil
     ) {
@@ -3625,6 +3655,7 @@ struct ImageGalleryView: View {
         var seen: Set<URL> = []
         let uniqueURLs = urls.filter { seen.insert($0).inserted }
         self.urls = uniqueURLs
+        self.previews = previews
         self.onDismiss = onDismiss
         self.knowledgeReading = knowledgeReading
         _selectedIndex = State(
@@ -3648,6 +3679,7 @@ struct ImageGalleryView: View {
                     ForEach(urls.indices, id: \.self) { index in
                         GalleryImagePage(
                             url: urls[index],
+                            preview: previews[urls[index]],
                             isActive: selectedIndex == index,
                             position: index + 1,
                             count: urls.count,
@@ -3737,6 +3769,7 @@ struct ImageGalleryView: View {
 
 private struct GalleryImagePage: View {
     let url: URL
+    let preview: UIImage?
     let isActive: Bool
     let position: Int
     let count: Int
@@ -3748,6 +3781,8 @@ private struct GalleryImagePage: View {
     @State private var offset: CGSize = .zero
     @State private var settledOffset: CGSize = .zero
 
+    private var displayedImage: UIImage? { image ?? preview }
+
     var body: some View {
         GeometryReader { proxy in
             ZStack {
@@ -3755,7 +3790,7 @@ private struct GalleryImagePage: View {
                     .contentShape(Rectangle())
                     .onTapGesture(perform: onBackgroundTap)
 
-                if let image {
+                if let image = displayedImage {
                     let imageSize = fittedImageSize(image, in: proxy.size)
                     Image(uiImage: image)
                         .resizable()
@@ -3789,12 +3824,15 @@ private struct GalleryImagePage: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
-        }
-        .task(id: url) {
-            didFail = false
-            image = await ImageLoader.load(url)
-            didFail = image == nil
-            resetZoom()
+            .task(id: url) {
+                didFail = false
+                let loaded = await ImageLoader.load(url)
+                guard !Task.isCancelled else { return }
+                image = loaded
+                didFail = loaded == nil
+                offset = clamped(offset, in: proxy.size, at: scale)
+                settledOffset = clamped(settledOffset, in: proxy.size, at: settledScale)
+            }
         }
         .onChange(of: isActive) { _, active in
             if !active { resetZoom() }
@@ -3837,7 +3875,7 @@ private struct GalleryImagePage: View {
     }
 
     private func clamped(_ value: CGSize, in size: CGSize, at scale: CGFloat) -> CGSize {
-        guard scale > 1, let image else { return .zero }
+        guard scale > 1, let image = displayedImage else { return .zero }
         let fittedSize = fittedImageSize(image, in: size)
         let maximumX = max(0, (fittedSize.width * scale - size.width) / 2)
         let maximumY = max(0, (fittedSize.height * scale - size.height) / 2)
