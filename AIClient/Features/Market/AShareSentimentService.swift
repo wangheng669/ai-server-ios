@@ -74,6 +74,8 @@ struct AShareSentimentSummary: Sendable {
 struct AShareSentimentDetail: Sendable {
     let sentiment: [AShareSentimentPoint]
     let index: [AShareSentimentQuote]
+    let turnover: Double?
+    let isPredictedTurnover: Bool
     let volatility: Double?
     let valuationPercentile: Double?
     let bondChange: AShareSentimentQuote?
@@ -85,9 +87,11 @@ struct AShareSentimentDetail: Sendable {
 struct AShareSentimentService {
     static let sourceURL = URL(string: "https://emrnweb.eastmoney.com/marketEmotions/Home?term=midLongTerm")!
     private static let derivatives = URL(string: "https://quotederivates.eastmoney.com/datacenter")!
-    private static let quotes = URL(string: "https://push2his.eastmoney.com/api/qt/stock/kline/get")!
+    private static let quotes = URL(string: "https://push2his.eastmoney.com/api/qt/batch/stock/kline/get")!
+    private static let turnoverForecast = URL(string: "https://stockextenddata.eastmoney.com/api/global/get")!
     private static let reports = URL(string: "https://datacenter.eastmoney.com/securities/api/data/v1/get")!
     private static let shanghai = TimeZone(identifier: "Asia/Shanghai")!
+    private static let turnoverSymbols = ["0.399001", "0.899050", "1.000001"]
 
     let session: URLSession = .shared
 
@@ -107,9 +111,14 @@ struct AShareSentimentService {
     }
 
     func detail(for day: Int) async -> AShareSentimentDetail {
+        let now = Date()
+        let clock = Self.calendar.dateComponents([.hour, .minute], from: now)
+        let minute = (clock.hour ?? 0) * 60 + (clock.minute ?? 0)
+        let isPredictedTurnover = day == Self.dayNumber(for: now) && minute <= 15 * 60 + 5
         async let history = try? history(endingBefore: day, count: 250)
-        async let index = try? quote(symbol: "47.800000", field: "f53", until: day, lookbackDays: 390)
-        async let bond = try? quote(symbol: "220.TLM", field: "f59", until: day, lookbackDays: 14)
+        async let index = try? quoteSeries(symbols: ["47.800000"], field: "f53", until: day, lookbackDays: 390)
+        async let bond = try? quoteSeries(symbols: ["220.TLM"], field: "f59", until: day, lookbackDays: 0)
+        async let turnover = try? self.turnover(for: day, predicted: isPredictedTurnover)
         async let metrics = try? derivative("panicValuation", as: Metrics.self)
         async let highs = try? report("RPT_MRRKET_HISNEWHIGH1Y", field: "HIS_NEWHIGH_NUM", as: NewHigh.self)
         async let financing = try? report("RPT_MRRKET_FINNETBUYAMT1Y", field: "FIN_NETBUY_AMT", as: Financing.self)
@@ -120,10 +129,12 @@ struct AShareSentimentService {
         let previousDay = points.map(\.day).max()
         return await AShareSentimentDetail(
             sentiment: points,
-            index: index ?? [],
+            index: index?.first ?? [],
+            turnover: turnover,
+            isPredictedTurnover: isPredictedTurnover,
             volatility: currentMetrics?.volatility.flatMap { $0 >= 0 ? $0 : nil },
             valuationPercentile: currentMetrics?.valuation.flatMap { (0...1).contains($0) ? $0 : nil },
-            bondChange: bond?.last(where: { $0.day == day }),
+            bondChange: bond?.first?.first,
             newHighCount: highs?.first(where: { $0.day == previousDay })?.value,
             marginNetBuy: financing?.first(where: { $0.day == previousDay })?.value,
             boards: boards ?? []
@@ -185,24 +196,52 @@ struct AShareSentimentService {
         return try decoder.decode(type, from: data)
     }
 
-    private func quote(symbol: String, field: String, until day: Int, lookbackDays: Int) async throws -> [AShareSentimentQuote] {
+    private func quoteSeries(
+        symbols: [String], field: String, until day: Int, lookbackDays: Int, adjustment: Int = 1
+    ) async throws -> [[AShareSentimentQuote]] {
         guard let end = Self.date(for: day),
               let start = Self.calendar.date(byAdding: .day, value: -lookbackDays, to: end) else {
             throw URLError(.badURL)
         }
-        // The quote endpoint responds to these fields in this order.
+        let firstDay = Self.dayNumber(for: start)
+        let list = symbols.map { "\($0)#\(firstDay)#\(day)" }.joined(separator: ",")
         let data = try await request(Self.quotes, query: [
-            ("beg", String(Self.dayNumber(for: start))), ("end", String(day)), ("fields1", "f1,f2,f3,f4,f5"),
-            ("klt", "101"), ("fqt", "1"), ("iscr", "0"), ("secid", symbol), ("fields2", "f51,\(field)"),
+            ("list", list), ("fields1", "f1,f2,f3,f4,f5"), ("fields2", "f51,\(field)"),
+            ("klt", "101"), ("fqt", String(adjustment)),
         ])
         let response = try JSONDecoder().decode(QuoteResponse.self, from: data)
-        guard response.rc == 0, let series = response.data else { throw URLError(.badServerResponse) }
-        return series.klines.compactMap { row in
-            let pieces = row.split(separator: ",")
-            guard pieces.count == 2, let day = Int(pieces[0].filter(\.isNumber)),
-                  let value = Double(pieces[1]), value.isFinite else { return nil }
-            return AShareSentimentQuote(day: day, value: value)
+        guard response.rc == 0, let series = response.data, series.count == symbols.count,
+              Set(series.map(\.symbol)) == Set(symbols) else { throw URLError(.badServerResponse) }
+        return series.map { series in
+            series.klines.compactMap { row in
+                let pieces = row.split(separator: ",")
+                guard pieces.count == 2, let date = Int(pieces[0].filter(\.isNumber)),
+                      (firstDay...day).contains(date), let value = Double(pieces[1]), value.isFinite else { return nil }
+                return AShareSentimentQuote(day: date, value: value)
+            }
+            .sorted { $0.day < $1.day }
         }
+    }
+
+    private func turnover(for day: Int, predicted: Bool) async throws -> Double {
+        if predicted {
+            // Public web client parameters used by Eastmoney's market sentiment page.
+            let data = try await request(Self.turnoverForecast, query: [("Fl", "2,4")], headers: [
+                "Cid": "3", "Ut": "76ca1a6049d1e54cb4370684a433ac390a80a351",
+                "Ver": "", "Cver": "", "St": "", "Uid": "", "Dn": "",
+            ])
+            let forecast = try JSONDecoder().decode(TurnoverForecastResponse.self, from: data)
+            guard forecast.code == 0, let row = forecast.data?.first(where: { $0.day == day }),
+                  row.value.isFinite, row.value > 0 else { throw URLError(.badServerResponse) }
+            return row.value
+        }
+
+        let series = try await quoteSeries(
+            symbols: Self.turnoverSymbols, field: "f57", until: day, lookbackDays: 0, adjustment: 0
+        )
+        let values = series.compactMap { $0.first?.value }.filter { $0 > 0 }
+        guard values.count == Self.turnoverSymbols.count else { throw URLError(.badServerResponse) }
+        return values.reduce(0, +)
     }
 
     private func report<T: Decodable>(_ name: String, field: String, as type: T.Type) async throws -> [T] {
@@ -215,7 +254,9 @@ struct AShareSentimentService {
         return result.data
     }
 
-    private func request(_ endpoint: URL, query: [(key: String, value: String)]) async throws -> Data {
+    private func request(
+        _ endpoint: URL, query: [(key: String, value: String)], headers: [String: String] = [:]
+    ) async throws -> Data {
         var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)!
         components.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) }
         guard let url = components.url else { throw URLError(.badURL) }
@@ -223,6 +264,9 @@ struct AShareSentimentService {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
         request.setValue("https://emrnweb.eastmoney.com", forHTTPHeaderField: "Origin")
         request.setValue(Self.sourceURL.absoluteString, forHTTPHeaderField: "Referer")
+        for (field, value) in headers {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
         let (data, response) = try await session.data(for: request)
         guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode) else {
             throw URLError(.badServerResponse)
@@ -251,9 +295,29 @@ struct AShareSentimentService {
     }
 
     private struct QuoteResponse: Decodable {
-        struct Series: Decodable { let klines: [String] }
+        struct Series: Decodable {
+            let market: Int
+            let code: String
+            let klines: [String]
+
+            var symbol: String { "\(market).\(code)" }
+        }
         let rc: Int
-        let data: Series?
+        let data: [Series]?
+    }
+
+    private struct TurnoverForecastResponse: Decodable {
+        struct Row: Decodable {
+            let day: Int
+            let value: Double
+
+            enum CodingKeys: String, CodingKey { case day = "2", value = "4" }
+        }
+
+        let code: Int
+        let data: [Row]?
+
+        enum CodingKeys: String, CodingKey { case code = "Rc", data }
     }
 
     private struct ReportResponse<T: Decodable>: Decodable {

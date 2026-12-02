@@ -92,7 +92,9 @@ struct AShareSentimentView: View {
             sectionTitle("核心依据")
                 .padding(.bottom, 6)
             dataRow("东方财富仓位建议", summary?.reading.position.formatted(.percent.precision(.fractionLength(2))))
-            dataRow("预测成交额", nil, missing: "暂无数据")
+            dataRow(detail?.isPredictedTurnover == false ? "成交额" : "预测成交额", detail?.turnover.map {
+                "\(($0 / 100_000_000).formatted(.number.precision(.fractionLength(2)))) 亿元"
+            })
             dataRow("上一交易日创新高", detail?.newHighCount.map { "\($0) 家" })
             dataRow("上一交易日融资净买入", detail?.marginNetBuy.map {
                 "\(($0 / 100_000_000).formatted(.number.precision(.fractionLength(2)))) 亿元"
@@ -144,7 +146,7 @@ struct AShareSentimentView: View {
         Text(title).font(.headline).accessibilityAddTraits(.isHeader)
     }
 
-    private func dataRow(_ title: String, _ value: String?, missing: String? = nil) -> some View {
+    private func dataRow(_ title: String, _ value: String?) -> some View {
         VStack(spacing: 0) {
             Divider()
             HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -155,7 +157,7 @@ struct AShareSentimentView: View {
                         .font(.subheadline.weight(.medium).monospacedDigit())
                         .multilineTextAlignment(.trailing)
                 } else {
-                    unavailable(missing ?? (detail == nil ? "加载中" : "暂无数据"))
+                    unavailable(detail == nil ? "加载中" : "暂无数据")
                 }
             }
             .padding(.vertical, 9)
