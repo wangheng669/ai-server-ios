@@ -765,9 +765,12 @@ private struct EditorialRootView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
+        .overlay(alignment: .bottom) {
+            FocusUpdateTip()
+                .padding(.bottom, 8)
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
-                FocusUpdateTip()
                 if selectedTab == .signal {
                     GoogleSignalFilterButton(
                         sentiment: signalSentiment,
