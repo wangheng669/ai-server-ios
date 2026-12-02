@@ -298,7 +298,7 @@ final class TodayActivityStore {
             }
             items.append(contentsOf: dated.filter {
                 $0.publishedAt >= day.start && $0.publishedAt < day.end && $0.publishedAt <= .now
-                    && TodayActivitySource(post: $0.post) == query.source && !$0.post.isXRepost
+                    && TodayActivitySource(post: $0.post) == query.source
                     && !query.reportReferences.contains($0.post)
             })
             if posts.count < pageSize || newPosts.isEmpty || dated.contains(where: { $0.publishedAt < day.start }) { break }
@@ -326,23 +326,13 @@ struct TodayActivityRows: View {
                 Button {
                     open(item.post)
                 } label: {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("\(TodayBriefDate.activityTime(item.publishedAt)) · \(item.sourceLabel)")
-                            .font(.subheadline.weight(.medium))
-                            .monospacedDigit()
-                            .foregroundStyle(TodayBriefStyle.accent)
-                        TodayActivitySummary(item: item)
-                            .font(.body)
-                            .foregroundStyle(TodayBriefStyle.ink)
-                            .lineSpacing(3)
-                            .lineLimit(3)
-                    }
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
-                    .contentShape(Rectangle())
+                    rowContent(item)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("today-activity-\(item.id)")
@@ -361,6 +351,42 @@ struct TodayActivityRows: View {
         .overlay {
             shape.strokeBorder(TodayBriefStyle.surfaceOutline)
                 .allowsHitTesting(false)
+        }
+    }
+
+    private func rowContent(_ item: TodayActivityItem) -> some View {
+        let time = TodayBriefDate.activityTime(item.publishedAt)
+        let summary = TodayActivitySummary(item: item)
+            .font(.body)
+            .foregroundStyle(TodayBriefStyle.ink)
+            .lineSpacing(3)
+            .lineLimit(3)
+        return VStack(alignment: .leading, spacing: 5) {
+            if let originalAuthor = item.post.xRepostedAuthorHandle {
+                Label("\(time) · \(item.post.authorName) 转发", systemImage: "arrow.2.squarepath")
+                    .font(.subheadline.weight(.medium))
+                    .monospacedDigit()
+                    .foregroundStyle(TodayBriefStyle.accent)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("原帖 · @\(originalAuthor)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    summary
+                }
+                .padding(.leading, 10)
+                .overlay(alignment: .leading) {
+                    Capsule()
+                        .fill(TodayBriefStyle.accent.opacity(0.35))
+                        .frame(width: 2)
+                        .accessibilityHidden(true)
+                }
+            } else {
+                Text("\(time) · \(item.sourceLabel)")
+                    .font(.subheadline.weight(.medium))
+                    .monospacedDigit()
+                    .foregroundStyle(TodayBriefStyle.accent)
+                summary
+            }
         }
     }
 
