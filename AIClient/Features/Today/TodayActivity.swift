@@ -70,6 +70,14 @@ struct TodayActivityItem: Identifiable, Equatable {
         let originalChinese = sourceLanguageHint == nil ? LocalTranslatedText.chineseText(originalSummary) : nil
         return (translated ?? originalChinese)?.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
+
+    @MainActor
+    var xSummaryTranslationInput: XTranslationInput? {
+        guard post.source == "x" else { return nil }
+        if post.xBodyContainsOnlyLinks { return post.xQuoteTranslationInput }
+        guard !post.xBodyHasNoLanguageText, chineseSummary == nil else { return nil }
+        return post.xBodyTranslationInput
+    }
 }
 
 struct TodayActivityReportReferences: Equatable, Sendable {
@@ -204,6 +212,13 @@ final class TodayActivityStore {
 
         if let items {
             save(TodayActivitySnapshot(query: query, dayStart: day.start, updatedAt: now, items: items))
+            if #available(iOS 26.0, *) {
+                let cache = FeedTranslationCache.shared
+                cache.warmXTranslations(items.compactMap(\.xSummaryTranslationInput))
+                let titles = items.filter { $0.post.isRSS && !$0.post.isXueqiu && $0.chineseSummary == nil }
+                    .map(\.originalSummary)
+                await cache.pretranslate(titles)
+            }
         } else if cached?.refreshFailed != true {
             save(TodayActivitySnapshot(
                 query: query, dayStart: day.start, updatedAt: cached?.updatedAt ?? now,
@@ -348,7 +363,7 @@ private struct TodayActivitySummary: View {
             } else if let original {
                 FeedReaderTranslationText(
                     original: original, chinese: nil, field: .quote,
-                    isActive: isActive, showsTranslationControls: false
+                    isActive: isActive, showsTranslationControls: false, showsPendingStatus: false
                 )
             } else {
                 Text("查看引用")
@@ -367,7 +382,8 @@ private struct TodayActivitySummary: View {
         let request = isActive && chinese == nil ? input : nil
         return FeedReaderTranslationText(
             original: item.originalSummary, chinese: chinese, field: .summary,
-            isActive: isActive, showsTranslationControls: false, sourceLanguageHint: item.sourceLanguageHint
+            isActive: isActive, showsTranslationControls: false, sourceLanguageHint: item.sourceLanguageHint,
+            showsPendingStatus: false
         )
         .task(id: request?.key) {
             guard let request else { return }
