@@ -39,9 +39,27 @@ struct CountryGDP: Decodable, Identifiable {
 
     var id: String { countryCode }
 
-    var localizedName: String {
-        if iso2Code == "CN" { return "中国" }
-        return Locale(identifier: "zh-Hans_CN").localizedString(forRegionCode: iso2Code) ?? countryName
+    let localizedName: String
+    private static let displayLocale = Locale(identifier: "zh-Hans_CN")
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        rank = try values.decode(Int.self, forKey: .rank)
+        previousRank = try values.decodeIfPresent(Int.self, forKey: .previousRank)
+        rankChange = try values.decodeIfPresent(Int.self, forKey: .rankChange)
+        countryCode = try values.decode(String.self, forKey: .countryCode)
+        iso2Code = try values.decode(String.self, forKey: .iso2Code)
+        countryName = try values.decode(String.self, forKey: .countryName)
+        gdpCurrentUSD = try values.decode(Double.self, forKey: .gdpCurrentUSD)
+        gdpPerCapitaUSD = try values.decodeIfPresent(Double.self, forKey: .gdpPerCapitaUSD)
+        previousGDPCurrentUSD = try values.decodeIfPresent(Double.self, forKey: .previousGDPCurrentUSD)
+        gdpGrowthPercent = try values.decodeIfPresent(Double.self, forKey: .gdpGrowthPercent)
+        localizedName = iso2Code == "CN" ? "中国" : (Self.displayLocale.localizedString(forRegionCode: iso2Code) ?? countryName)
+    }
+
+    func matches(_ query: String) -> Bool {
+        localizedName.localizedStandardContains(query) || countryName.localizedStandardContains(query) ||
+            countryCode.caseInsensitiveCompare(query) == .orderedSame || iso2Code.caseInsensitiveCompare(query) == .orderedSame
     }
 
     var flag: String {
@@ -100,7 +118,7 @@ struct CountryGDPService {
             throw URLError(.badServerResponse)
         }
         let payload = try JSONDecoder().decode(CountryGDPHistoryResponse.self, from: data)
-        guard payload.success, !payload.data.points.isEmpty else {
+        guard payload.success, payload.data.countryCode == countryCode, !payload.data.points.isEmpty else {
             throw URLError(.cannotParseResponse)
         }
         return payload.data
@@ -261,6 +279,8 @@ struct CountryGDPRankingView: View {
     let onClose: () -> Void
     @State private var category: GlobalRankingCategory
     @State private var selectedCountry: CountryGDPRoute?
+    @State private var countryQuery = ""
+    @FocusState private var countrySearchIsFocused: Bool
 
     init(store: GlobalRankingStore, initialCategory: GlobalRankingCategory, onClose: @escaping () -> Void) {
         self.store = store
@@ -285,22 +305,7 @@ struct CountryGDPRankingView: View {
             case .countryGDP:
                 Group {
                     if let ranking = store.countryGDP {
-                        ScrollView {
-                            LazyVStack(spacing: 0) {
-                                overview(ranking)
-                                if store.countryGDPLoadFailed {
-                                    Button("更新失败，点击重试") { Task { await store.loadCountryGDP() } }
-                                        .font(.caption)
-                                        .padding(.horizontal, InvestmentDesign.pageInset)
-                                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                                }
-                                rankingSection(ranking)
-                                sourceFooter(ranking)
-                            }
-                            .padding(.bottom, 64)
-                        }
-                        .background(InvestmentDesign.surface)
-                        .scrollIndicators(.hidden)
+                        countryRanking(ranking)
                     } else if store.isLoadingCountryGDP || !store.countryGDPLoadFailed {
                         loadingState
                     } else {
@@ -318,6 +323,7 @@ struct CountryGDPRankingView: View {
         .accessibilityAction(.escape) { onClose() }
         .appSheet(item: $selectedCountry) { route in
             CountryGDPDetailView(route: route)
+                .id(route.id)
                 .appPresentationDetents([.large])
                 .appPresentationCornerRadius(28)
                 .appPresentationBackground(InvestmentDesign.surface)
@@ -327,13 +333,14 @@ struct CountryGDPRankingView: View {
                 await store.loadCountryGDP()
             }
             #if DEBUG
-            if rootTabIsActive,
+            if !Task.isCancelled, rootTabIsActive, category == .countryGDP,
                selectedCountry == nil,
+               let ranking = store.countryGDP,
                let argument = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--gdp-detail-preview=") }),
-               let country = store.countryGDP?.countries.first(where: {
+               let country = ranking.countries.first(where: {
                    $0.countryCode == String(argument.dropFirst("--gdp-detail-preview=".count)).uppercased()
                }) {
-                selectedCountry = CountryGDPRoute(country: country)
+                selectedCountry = CountryGDPRoute(country: country, rankingYear: ranking.year)
             }
             #endif
         }
@@ -365,29 +372,73 @@ struct CountryGDPRankingView: View {
         .accessibilityIdentifier("global-ranking-category-picker")
     }
 
-    private func rankingSection(_ ranking: CountryGDPRanking) -> some View {
-        VStack(spacing: 0) {
-            rankingHeader(ranking)
-            Divider().overlay(InvestmentDesign.divider)
-            countries(ranking)
-        }
-    }
-
-    @ViewBuilder
-    private func countries(_ ranking: CountryGDPRanking) -> some View {
-        LazyVStack(spacing: 0) {
-            ForEach(ranking.countries) { country in
-                Button {
-                    selectedCountry = CountryGDPRoute(country: country)
-                } label: {
-                    countryRow(country)
+    private func countryRanking(_ ranking: CountryGDPRanking) -> some View {
+        let query = countryQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let countries = query.isEmpty ? ranking.countries : ranking.countries.filter { $0.matches(query) }
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("搜索国家、地区或代码", text: $countryQuery)
+                    .focused($countrySearchIsFocused)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                    .onSubmit { countrySearchIsFocused = false }
+                if !countryQuery.isEmpty {
+                    Button { countryQuery = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清除搜索")
                 }
-                .buttonStyle(.plain)
+            }
+            .font(.subheadline)
+            .padding(.leading, 12)
+            .frame(minHeight: 44)
+            .background(ResearchDesign.fill, in: RoundedRectangle(cornerRadius: 10))
+            .padding(.horizontal, ResearchDesign.inset)
 
-                if country.id != ranking.countries.last?.id {
-                    Divider()
-                        .overlay(InvestmentDesign.divider)
-                        .padding(.leading, 58)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        if query.isEmpty {
+                            overview(ranking).id("country-gdp-overview")
+                        }
+                        if store.countryGDPLoadFailed {
+                            Button("更新失败，点击重试") { Task { await store.loadCountryGDP() } }
+                                .font(.caption)
+                                .padding(.horizontal, InvestmentDesign.pageInset)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        }
+                        rankingHeader(count: countries.count)
+                            .id("country-gdp-countries")
+                        Divider().overlay(InvestmentDesign.divider)
+                        if countries.isEmpty {
+                            ContentUnavailableView.search(text: query)
+                        }
+                        ForEach(countries) { country in
+                            VStack(spacing: 0) {
+                                Button {
+                                    countrySearchIsFocused = false
+                                    selectedCountry = CountryGDPRoute(country: country, rankingYear: ranking.year)
+                                } label: {
+                                    countryRow(country, showRank: !query.isEmpty)
+                                }
+                                .buttonStyle(.plain)
+                                if country.id != countries.last?.id {
+                                    Divider().overlay(InvestmentDesign.divider).padding(.leading, 58)
+                                }
+                            }
+                        }
+                        sourceFooter(ranking)
+                    }
+                    .padding(.bottom, 64)
+                }
+                .scrollIndicators(.hidden)
+                .scrollDismissesKeyboard(.interactively)
+                .onChange(of: query) { _, value in
+                    proxy.scrollTo(value.isEmpty ? "country-gdp-overview" : "country-gdp-countries", anchor: .top)
                 }
             }
         }
@@ -444,12 +495,12 @@ struct CountryGDPRankingView: View {
         .padding(.top, 10)
     }
 
-    private func rankingHeader(_ ranking: CountryGDPRanking) -> some View {
+    private func rankingHeader(count: Int) -> some View {
         HStack(alignment: .firstTextBaseline) {
             Text("国家与地区")
                 .font(.headline)
             Spacer()
-            Text("\(ranking.countries.count) 个经济体")
+            Text("\(count) 个经济体")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -458,13 +509,21 @@ struct CountryGDPRankingView: View {
         .padding(.bottom, 12)
     }
 
-    private func countryRow(_ country: CountryGDP) -> some View {
-        HStack(spacing: 10) {
+    private func countryRow(_ country: CountryGDP, showRank: Bool) -> some View {
+        let perCapita = country.gdpPerCapitaUSD.map(CountryGDPFormat.perCapita)
+        return HStack(spacing: 10) {
             FlatCountryFlag(iso2Code: country.iso2Code, width: 32, height: 22)
 
-            Text(country.localizedName)
-                .font(.body.weight(.semibold))
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(country.localizedName)
+                    .font(.body.weight(.semibold))
+                    .lineLimit(1)
+                if showRank {
+                    Text("第 \(country.rank) 名")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
             Spacer(minLength: 12)
             VStack(alignment: .trailing, spacing: 2) {
                 Text(CountryGDPFormat.ranking(country.gdpCurrentUSD))
@@ -473,8 +532,8 @@ struct CountryGDPRankingView: View {
                     .minimumScaleFactor(0.75)
                     .lineLimit(1)
                 HStack(spacing: 6) {
-                    if let perCapita = country.gdpPerCapitaUSD {
-                        Text("人均 \(CountryGDPFormat.perCapita(perCapita))")
+                    if let perCapita {
+                        Text("人均 \(perCapita)")
                             .foregroundStyle(.secondary)
                     }
                     changeSummary(country)
@@ -490,7 +549,7 @@ struct CountryGDPRankingView: View {
         .frame(minHeight: 58)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(accessibilityLabel(country))
+        .accessibilityLabel(accessibilityLabel(country, perCapita: perCapita))
     }
 
     @ViewBuilder
@@ -511,13 +570,13 @@ struct CountryGDPRankingView: View {
         .monospacedDigit()
     }
 
-    private func accessibilityLabel(_ country: CountryGDP) -> String {
+    private func accessibilityLabel(_ country: CountryGDP, perCapita: String?) -> String {
         var text = "第 \(country.rank) 名，\(country.localizedName)，\(CountryGDPFormat.accessible(country.gdpCurrentUSD))"
         if let growth = country.gdpGrowthPercent {
             text += "，同比\(growth >= 0 ? "增长" : "下降")\(abs(growth).formatted(.number.precision(.fractionLength(1))))%"
         }
-        if let perCapita = country.gdpPerCapitaUSD {
-            text += "，人均 GDP \(CountryGDPFormat.perCapita(perCapita))"
+        if let perCapita {
+            text += "，人均 GDP \(perCapita)"
         }
         return text
     }

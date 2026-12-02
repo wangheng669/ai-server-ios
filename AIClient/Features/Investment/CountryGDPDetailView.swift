@@ -6,14 +6,16 @@ struct CountryGDPRoute: Hashable, Identifiable {
     let iso2Code: String
     let countryName: String
     let gdpPerCapitaUSD: Double?
+    let rankingYear: Int
 
     var id: String { countryCode }
 
-    init(country: CountryGDP) {
+    init(country: CountryGDP, rankingYear: Int) {
         countryCode = country.countryCode
         iso2Code = country.iso2Code
         countryName = country.localizedName
         gdpPerCapitaUSD = country.gdpPerCapitaUSD
+        self.rankingYear = rankingYear
     }
 }
 
@@ -61,13 +63,8 @@ struct CountryGDPDetailView: View {
     let route: CountryGDPRoute
     @Environment(\.dismissAppModal) private var dismissModal
     @State private var history: CountryGDPHistory?
-    @State private var isLoading = true
-    @State private var selectedYear: String?
-
-    private var localizedName: String {
-        if route.iso2Code == "CN" { return "中国" }
-        return Locale(identifier: "zh-Hans_CN").localizedString(forRegionCode: route.iso2Code) ?? route.countryName
-    }
+    @State private var loadFailed = false
+    @State private var loadAttempt = 0
 
     var body: some View {
         Group {
@@ -83,7 +80,7 @@ struct CountryGDPDetailView: View {
                             .padding(.horizontal, InvestmentDesign.pageInset)
                             .padding(.bottom, 34)
 
-                        trendSection(history)
+                        CountryGDPTrend(history: history)
                             .padding(.bottom, 36)
 
                         annualHistory(history)
@@ -94,7 +91,7 @@ struct CountryGDPDetailView: View {
                     }
                 }
                 .scrollIndicators(.hidden)
-            } else if isLoading {
+            } else if !loadFailed {
                 VStack(spacing: 20) {
                     hero(nil)
                     ContentLoadingPlaceholder(title: "正在读取历史趋势", layout: .chart)
@@ -108,8 +105,11 @@ struct CountryGDPDetailView: View {
                     } description: {
                         Text("暂时无法读取历史数据，请稍后重试")
                     } actions: {
-                        Button("重新加载") { Task { await load() } }
-                            .buttonStyle(.borderedProminent)
+                        Button("重新加载") {
+                            loadFailed = false
+                            loadAttempt += 1
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
                     .frame(minHeight: 280)
                 }
@@ -122,7 +122,7 @@ struct CountryGDPDetailView: View {
                 .padding(16)
         }
         .toolbar(.hidden, for: .navigationBar)
-        .task { await load() }
+        .task(id: loadAttempt) { await load() }
     }
 
     private func hero(_ history: CountryGDPHistory?) -> some View {
@@ -130,7 +130,7 @@ struct CountryGDPDetailView: View {
             HStack(alignment: .center, spacing: 11) {
                 FlatCountryFlag(iso2Code: route.iso2Code, width: 46, height: 31)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(localizedName)
+                    Text(route.countryName)
                         .font(.title2.bold())
                     Text("\(route.countryCode) · 世界银行")
                         .font(.caption.weight(.medium))
@@ -153,7 +153,7 @@ struct CountryGDPDetailView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-            } else {
+            } else if !loadFailed {
                 Text("正在读取最新经济数据")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -165,18 +165,20 @@ struct CountryGDPDetailView: View {
     private func metricStrip(_ history: CountryGDPHistory) -> some View {
         let latest = history.points.last
         let previous = history.points.dropLast().last
-        let growth = latest.flatMap { latest in
-            previous.flatMap { $0.gdpCurrentUSD > 0 ? (latest.gdpCurrentUSD / $0.gdpCurrentUSD - 1) * 100 : nil }
-        }
+        let growth: Double? = if let latest, let previous,
+                                 latest.year - previous.year == 1, previous.gdpCurrentUSD > 0 {
+            (latest.gdpCurrentUSD / previous.gdpCurrentUSD - 1) * 100
+        } else { nil }
+        let perCapitaLabel = latest?.year == route.rankingYear ? "人均 GDP" : "\(route.rankingYear) 年人均 GDP"
         return HStack(spacing: 0) {
             metricCell("全球位次", latest.map { "\($0.rank)" } ?? "—", tint: .primary)
             metricCell(
                 "同比变化",
                 growth.map { "\($0 >= 0 ? "+" : "")\($0.formatted(.number.precision(.fractionLength(1))))%" } ?? "—",
-                tint: (growth ?? 0) >= 0 ? InvestmentDesign.gain : InvestmentDesign.loss
+                tint: growth.map { $0 >= 0 ? InvestmentDesign.gain : InvestmentDesign.loss } ?? .secondary
             )
             metricCell(
-                "人均 GDP",
+                perCapitaLabel,
                 route.gdpPerCapitaUSD.map(CountryGDPFormat.perCapita) ?? "—",
                 tint: .primary
             )
@@ -207,7 +209,9 @@ struct CountryGDPDetailView: View {
                 .minimumScaleFactor(0.75)
         }
         .frame(maxWidth: .infinity)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue(value)
     }
 
     private func annualRow(_ point: CountryGDPHistoryPoint, isLatest: Bool) -> some View {
@@ -228,15 +232,80 @@ struct CountryGDPDetailView: View {
         .frame(minHeight: 58)
     }
 
-    private func trendSection(_ history: CountryGDPHistory) -> some View {
-        let selectedPoint = selectedYear.flatMap { year in
-            history.points.first(where: { String($0.year) == year })
+    @ViewBuilder
+    private func annualHistory(_ history: CountryGDPHistory) -> some View {
+        HStack {
+            Text("历年数据")
+                .font(.title3.bold())
+            Spacer()
+            Text("\(history.points.count) 年")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
-        let focusedPoint = selectedPoint ?? history.points.last
-        let yMaximum = chartMaximum(history)
-        let yTicks = chartTicks(maximum: yMaximum)
+        .padding(.horizontal, InvestmentDesign.pageInset)
+        .padding(.bottom, 12)
 
-        return VStack(alignment: .leading, spacing: 20) {
+        ForEach(history.points.reversed()) { point in
+            VStack(spacing: 0) {
+                annualRow(point, isLatest: point.id == history.points.last?.id)
+                if point.id != history.points.first?.id {
+                    Divider()
+                        .overlay(InvestmentDesign.divider)
+                        .padding(.leading, InvestmentDesign.pageInset)
+                }
+            }
+        }
+    }
+
+    private func source(_ history: CountryGDPHistory) -> some View {
+        Link(destination: history.sourceURL) {
+            Label("数据来源：世界银行 \(history.metric)", systemImage: "checkmark.shield.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    @MainActor
+    private func load() async {
+        guard history == nil, !Task.isCancelled else { return }
+        loadFailed = false
+        do {
+            let value = try await CountryGDPService().history(countryCode: route.countryCode)
+            guard !Task.isCancelled else { return }
+            history = value
+        } catch {
+            guard !Task.isCancelled else { return }
+            loadFailed = true
+        }
+    }
+}
+
+private struct CountryGDPTrend: View {
+    let history: CountryGDPHistory
+    private let indicesByYear: [Int: Int]
+    private let yMaximum: Double
+    private let yTicks: [Double]
+    private let xTicks: [String]
+    @State private var selectedYear: Int?
+
+    init(history: CountryGDPHistory) {
+        self.history = history
+        indicesByYear = Dictionary(history.points.indices.map { (history.points[$0].year, $0) },
+                                   uniquingKeysWith: { first, _ in first })
+        let maximum = history.points.lazy.map(\.gdpCurrentUSD).max() ?? 1
+        let step = Self.chartStep(for: maximum)
+        let upperBound = max(step, ceil(maximum / step) * step)
+        yMaximum = upperBound
+        yTicks = Array(stride(from: 0, through: upperBound, by: Self.chartStep(for: upperBound)))
+        xTicks = Self.chartYears(history)
+    }
+
+    var body: some View {
+        let selectedIndex = selectedYear.flatMap { indicesByYear[$0] }
+        let selectedPoint = selectedIndex.map { history.points[$0] }
+        let focusedPoint = selectedPoint ?? history.points.last
+        VStack(alignment: .leading, spacing: 20) {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("GDP 走势")
@@ -248,7 +317,7 @@ struct CountryGDPDetailView: View {
                 Spacer()
                 if let selectedPoint {
                     VStack(alignment: .trailing, spacing: 2) {
-                        Text(String(selectedPoint.year))
+                        Text(verbatim: "\(selectedPoint.year) 年 · 全球第 \(selectedPoint.rank) 名")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Text(CountryGDPFormat.ranking(selectedPoint.gdpCurrentUSD))
@@ -263,27 +332,42 @@ struct CountryGDPDetailView: View {
                         .foregroundStyle(totalGrowth >= 0 ? InvestmentDesign.gain : InvestmentDesign.loss)
                 }
             }
-            Chart(history.points) { point in
-                AreaMark(
-                    x: .value("年份", String(point.year)),
-                    y: .value("GDP", point.gdpCurrentUSD)
-                )
-                .foregroundStyle(
-                    .linearGradient(
-                        colors: [InvestmentDesign.accent.opacity(0.18), InvestmentDesign.accent.opacity(0.01)],
-                        startPoint: .top,
-                        endPoint: .bottom
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("GDP 历年趋势")
+            .accessibilityValue(focusedPoint.map { "\($0.year) 年，\(CountryGDPFormat.compact($0.gdpCurrentUSD))，全球第 \($0.rank) 名" } ?? "")
+            .accessibilityAdjustableAction { direction in
+                let current = selectedIndex ?? (history.points.count - 1)
+                switch direction {
+                case .increment where history.points.indices.contains(current + 1):
+                    selectedYear = history.points[current + 1].year
+                case .decrement where history.points.indices.contains(current - 1):
+                    selectedYear = history.points[current - 1].year
+                default: break
+                }
+            }
+            Chart {
+                ForEach(history.points) { point in
+                    AreaMark(
+                        x: .value("年份", String(point.year)),
+                        y: .value("GDP", point.gdpCurrentUSD)
                     )
-                )
+                    .foregroundStyle(
+                        .linearGradient(
+                            colors: [InvestmentDesign.accent.opacity(0.18), InvestmentDesign.accent.opacity(0.01)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
 
-                LineMark(
-                    x: .value("年份", String(point.year)),
-                    y: .value("GDP", point.gdpCurrentUSD)
-                )
-                .foregroundStyle(InvestmentDesign.accent)
-                .lineStyle(StrokeStyle(lineWidth: 2.15, lineCap: .round, lineJoin: .round))
+                    LineMark(
+                        x: .value("年份", String(point.year)),
+                        y: .value("GDP", point.gdpCurrentUSD)
+                    )
+                    .foregroundStyle(InvestmentDesign.accent)
+                    .lineStyle(StrokeStyle(lineWidth: 2.15, lineCap: .round, lineJoin: .round))
+                }
 
-                if point.id == focusedPoint?.id, let focusedPoint {
+                if let focusedPoint {
                     RuleMark(x: .value("选中年份", String(focusedPoint.year)))
                         .foregroundStyle(InvestmentDesign.accent.opacity(0.24))
                         .lineStyle(StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
@@ -310,7 +394,7 @@ struct CountryGDPDetailView: View {
                 }
             }
             .chartXAxis {
-                AxisMarks(values: chartYears(history)) {
+                AxisMarks(values: xTicks) {
                     AxisValueLabel()
                 }
             }
@@ -334,8 +418,7 @@ struct CountryGDPDetailView: View {
                                     )
                                 }
                         )
-                        .accessibilityLabel("GDP 历年趋势")
-                        .accessibilityHint("在图表上左右滑动查看不同年份")
+                        .accessibilityHidden(true)
                 }
             }
             .frame(height: 230)
@@ -360,18 +443,13 @@ struct CountryGDPDetailView: View {
         let plotX = CountryGDPChartInteraction.plotX(
             locationX: locationX, plotOriginX: frame.minX, firstPointX: firstPointX, lastPointX: lastPointX
         )
-        if let year = proxy.value(atX: plotX, as: String.self), year != selectedYear {
+        if let label = proxy.value(atX: plotX, as: String.self),
+           let year = Int(label), indicesByYear[year] != nil, year != selectedYear {
             selectedYear = year
         }
     }
 
-    private func chartMaximum(_ history: CountryGDPHistory) -> Double {
-        let maximum = history.points.map(\.gdpCurrentUSD).max() ?? 1
-        let step = chartStep(for: maximum)
-        return max(step, ceil(maximum / step) * step)
-    }
-
-    private func chartStep(for maximum: Double) -> Double {
+    private static func chartStep(for maximum: Double) -> Double {
         switch maximum {
         case 10_000_000_000_000...: return 5_000_000_000_000
         case 2_000_000_000_000...: return 1_000_000_000_000
@@ -381,12 +459,7 @@ struct CountryGDPDetailView: View {
         }
     }
 
-    private func chartTicks(maximum: Double) -> [Double] {
-        let step = chartStep(for: maximum)
-        return stride(from: 0, through: maximum, by: step).map { $0 }
-    }
-
-    private func chartYears(_ history: CountryGDPHistory) -> [String] {
+    private static func chartYears(_ history: CountryGDPHistory) -> [String] {
         let points = history.points
         guard points.count > 3 else { return points.map { String($0.year) } }
         return [
@@ -394,54 +467,6 @@ struct CountryGDPDetailView: View {
             String(points[points.count / 2].year),
             String(points[points.count - 1].year)
         ]
-    }
-
-    private func annualHistory(_ history: CountryGDPHistory) -> some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("历年数据")
-                    .font(.title3.bold())
-                Spacer()
-                Text("\(history.points.count) 年")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, InvestmentDesign.pageInset)
-            .padding(.bottom, 12)
-
-            LazyVStack(spacing: 0) {
-                ForEach(Array(history.points.reversed().enumerated()), id: \.element.id) { index, point in
-                    annualRow(point, isLatest: point.id == history.points.last?.id)
-                    if index < history.points.count - 1 {
-                        Divider()
-                            .overlay(InvestmentDesign.divider)
-                            .padding(.leading, InvestmentDesign.pageInset)
-                    }
-                }
-            }
-        }
-    }
-
-    private func source(_ history: CountryGDPHistory) -> some View {
-        Link(destination: history.sourceURL) {
-            Label("数据来源：世界银行 \(history.metric)", systemImage: "checkmark.shield.fill")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-        }
-        .buttonStyle(.plain)
-    }
-
-    @MainActor
-    private func load() async {
-        if history == nil { isLoading = true }
-        defer { isLoading = false }
-        do {
-            let value = try await CountryGDPService().history(countryCode: route.countryCode)
-            guard !Task.isCancelled else { return }
-            history = value
-        } catch {
-            // An empty history uses the sheet's retry state.
-        }
     }
 }
 

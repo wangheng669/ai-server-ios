@@ -59,7 +59,10 @@ final class PersonDetailStore {
     }
 
     func searchArticles(personID: String, query: String) async {
+        guard !Task.isCancelled else { return }
         let normalized = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if normalized == articleSearchQuery, articleSearchError == nil,
+           !isSearchingArticles, normalized.isEmpty || articleSearchResults != nil { return }
         let requestID = UUID()
         articleSearchRequestID = requestID
         articleSearchQuery = normalized
