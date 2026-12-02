@@ -215,9 +215,9 @@ struct AShareSentimentService {
         return result.data
     }
 
-    private func request(_ endpoint: URL, query: [(name: String, value: String)]) async throws -> Data {
+    private func request(_ endpoint: URL, query: [(key: String, value: String)]) async throws -> Data {
         var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)!
-        components.queryItems = query.map { URLQueryItem(name: $0.name, value: $0.value) }
+        components.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) }
         guard let url = components.url else { throw URLError(.badURL) }
 
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
