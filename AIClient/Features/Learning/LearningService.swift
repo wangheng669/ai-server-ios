@@ -223,7 +223,7 @@ final class LearningStore {
     }
 
     func load(force: Bool = false) async {
-        guard !isLoading, force || catalog == nil else { return }
+        guard !Task.isCancelled, !isLoading, force || catalog == nil || errorMessage != nil else { return }
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }
@@ -243,7 +243,7 @@ final class LearningStore {
 
     func loadBookshelf(force: Bool = false) async {
         let isStale = bookshelfFetchedAt.map { Date().timeIntervalSince($0) >= 300 } ?? true
-        guard !isBookshelfLoading, force || bookshelf == nil || isStale else { return }
+        guard !Task.isCancelled, !isBookshelfLoading, force || bookshelf == nil || isStale || bookshelfErrorMessage != nil else { return }
         isBookshelfLoading = true
         bookshelfErrorMessage = nil
         defer { isBookshelfLoading = false }
@@ -263,7 +263,8 @@ final class LearningStore {
     }
 
     func loadConceptLibrary(force: Bool = false) async {
-        guard !isConceptLibraryLoading, force || conceptLibrary == nil else { return }
+        guard !Task.isCancelled, !isConceptLibraryLoading,
+              force || conceptLibrary == nil || conceptLibraryErrorMessage != nil else { return }
         isConceptLibraryLoading = true
         conceptLibraryErrorMessage = nil
         defer { isConceptLibraryLoading = false }
@@ -282,7 +283,8 @@ final class LearningStore {
     }
 
     func loadVideoLibrary(force: Bool = false) async {
-        guard !isVideoLibraryLoading, force || videoLibrary == nil else { return }
+        guard !Task.isCancelled, !isVideoLibraryLoading,
+              force || videoLibrary == nil || videoLibraryErrorMessage != nil else { return }
         isVideoLibraryLoading = true
         videoLibraryErrorMessage = nil
         defer { isVideoLibraryLoading = false }

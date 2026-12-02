@@ -447,7 +447,7 @@ private struct PersonDetailPage: View {
         if store.isLoadingOwnPosts && store.ownPosts.isEmpty {
             ContentLoadingPlaceholder(title: "正在载入动态")
         } else if let error = store.ownPostsError, store.ownPosts.isEmpty {
-            ContentUnavailableView("载入失败", systemImage: "wifi.exclamationmark", description: Text(error))
+            personLoadFailure("动态载入失败", message: error) { await store.loadOwnPosts(for: person) }
                 .padding(.top, 36)
         } else if store.ownPosts.isEmpty {
             ContentUnavailableView(
@@ -476,7 +476,7 @@ private struct PersonDetailPage: View {
         if store.isLoadingArticles && store.articles.isEmpty {
             ContentLoadingPlaceholder(title: "正在载入文章")
         } else if let error = store.articlesError, store.articles.isEmpty {
-            ContentUnavailableView("载入失败", systemImage: "wifi.exclamationmark", description: Text(error))
+            personLoadFailure("文章载入失败", message: error) { await store.loadArticles(for: person) }
                 .padding(.top, 30)
         } else if store.articles.isEmpty {
             ContentUnavailableView(
@@ -515,7 +515,10 @@ private struct PersonDetailPage: View {
                         .frame(maxWidth: .infinity)
                         .padding(20)
                 } else if !normalizedArticleQuery.isEmpty, let error = store.articleSearchError {
-                    ContentUnavailableView("搜索失败", systemImage: "wifi.exclamationmark", description: Text(error))
+                    let query = normalizedArticleQuery
+                    personLoadFailure("搜索失败", message: error) {
+                        await store.searchArticles(personID: person.id, query: query)
+                    }
                 } else if filteredArticles.isEmpty {
                     ContentUnavailableView("没有找到相关文章", systemImage: "doc.text.magnifyingglass")
                 } else {
@@ -557,6 +560,9 @@ private struct PersonDetailPage: View {
         if isArticleSearchPending {
             return "搜索中"
         }
+        if store.articleSearchError != nil {
+            return "搜索失败"
+        }
         return "找到 \(filteredArticles.count) 篇"
     }
 
@@ -565,11 +571,21 @@ private struct PersonDetailPage: View {
         if store.isLoadingDiscussions && store.discussions.isEmpty {
             ContentLoadingPlaceholder(title: "正在查找相关动态")
         } else if let error = store.discussionsError, store.discussions.isEmpty {
-            ContentUnavailableView("相关动态载入失败", systemImage: "wifi.exclamationmark", description: Text(error))
+            personLoadFailure("相关动态载入失败", message: error) { await store.loadDiscussions(for: person) }
         } else if store.discussions.isEmpty {
             ContentUnavailableView("暂无相关动态", systemImage: "bubble.left.and.bubble.right")
         } else {
             discussionContent(store.discussions)
+        }
+    }
+
+    private func personLoadFailure(_ title: String, message: String, retry: @escaping () async -> Void) -> some View {
+        ContentUnavailableView {
+            Label(title, systemImage: "wifi.exclamationmark")
+        } description: {
+            Text(message)
+        } actions: {
+            Button("重试") { Task { await retry() } }
         }
     }
 

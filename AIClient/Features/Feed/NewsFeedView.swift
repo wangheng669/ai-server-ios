@@ -659,7 +659,9 @@ struct NewsFeedView: View {
     }
 
     private var feedEntityMenu: some View {
+        let source = model.source
         let choices = feedEntityChoices
+        let directoryError = model.directoryErrors[source]
         let query = feedEntitySearch.trimmingCharacters(in: .whitespacesAndNewlines)
         let filteredChoices = query.isEmpty ? choices : choices.filter {
             $0.name.localizedCaseInsensitiveContains(query)
@@ -672,7 +674,7 @@ struct NewsFeedView: View {
         )
         let showsSearch = choices.count > 8
         let visibleRows = min(filteredChoices.count + 1 + (directHandle == nil ? 0 : 1), 5)
-        let height = min(344, 32 + (showsSearch ? 42 : 0) + CGFloat(visibleRows * 52) + 8)
+        let height = min(344, 32 + (showsSearch ? 42 : 0) + CGFloat(visibleRows * 52) + 8 + (directoryError == nil ? 0 : 48))
         return VStack(spacing: 0) {
             HStack {
                 Text("选择账号")
@@ -709,6 +711,25 @@ struct NewsFeedView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 3) {
+                        if let directoryError {
+                            Button {
+                                Task {
+                                    switch source {
+                                    case .x: await model.loadXFeedUsersIfNeeded()
+                                    case .xueqiu: await model.loadXueqiuDirectory()
+                                    case .rss, .wechat: await model.loadRSSFeedsIfNeeded(forceRefresh: true)
+                                    default: break
+                                    }
+                                }
+                            } label: {
+                                Label("账号加载失败，点按重试", systemImage: "arrow.clockwise")
+                                    .font(.caption)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityHint(directoryError)
+                        }
                         feedEntityMenuRow(nil, previewChoices: Array(choices.prefix(3)))
                             .id(FeedEntitySelectorPositionPolicy.allAccountsID)
                         if let handle = directHandle {
@@ -1151,7 +1172,8 @@ struct NewsFeedView: View {
                                 .contentShape(Rectangle())
                                 .onTapGesture { openPost(post) }
                                 .task(id: rootTabIsActive) {
-                                    guard rootTabIsActive, post.id == followingPosts.last?.id else { return }
+                                    guard rootTabIsActive, post.id == followingPosts.last?.id,
+                                          weiboFollowingModel.errorMessage == nil else { return }
                                     await weiboFollowingModel.loadMoreIfNeeded(current: post)
                                 }
                             Divider()
@@ -1162,9 +1184,7 @@ struct NewsFeedView: View {
                             ProgressView().padding(20)
                         } else if weiboFollowingModel.errorMessage != nil {
                             Button("加载失败，点按重试") {
-                                if let last = weiboFollowingModel.posts.last {
-                                    Task { await weiboFollowingModel.loadMoreIfNeeded(current: last) }
-                                }
+                                Task { await weiboFollowingModel.retryFailedPage() }
                             }
                             .font(.footnote)
                             .padding(16)
@@ -1248,10 +1268,11 @@ struct NewsFeedView: View {
                             .frame(maxWidth: .infinity)
                             .listRowSeparator(.hidden)
                     }
-                    if isActive, model.errorMessage != nil, let last = posts.last {
+                    if isActive, model.errorMessage != nil {
                         Button("加载失败，点按重试") {
-                            Task { await model.loadMoreIfNeeded(current: last) }
+                            Task { await model.retryFailedPage() }
                         }
+                        .disabled(model.isLoadingMore)
                         .listRowSeparator(.hidden)
                     }
                     Color.clear.frame(height: 55).listRowSeparator(.hidden)
@@ -1305,7 +1326,7 @@ struct NewsFeedView: View {
     // Keep these sources in a virtualized List with a per-source scroll anchor.
     private func virtualizedFeedList(source: FeedSource, posts: [Post], truthWidth: CGFloat? = nil) -> some View {
         let isActive = rootTabIsActive && model.source == source
-        let canPaginate = isActive && !model.isLoading && !model.isSwitchingSource
+        let canPaginate = isActive && !model.isLoading && !model.isSwitchingSource && model.errorMessage == nil
         return ScrollViewReader { proxy in
             List {
                 if let truthWidth, let first = posts.first {
@@ -1347,12 +1368,9 @@ struct NewsFeedView: View {
                 }
                 if isActive, model.errorMessage != nil {
                     Button("加载失败，点按重试") {
-                        if !model.hasLoadedFirstPage(for: source) {
-                            Task { await model.refresh() }
-                        } else if let last = posts.last {
-                            Task { await model.loadMoreIfNeeded(current: last) }
-                        }
+                        Task { await model.retryFailedPage() }
                     }
+                    .disabled(model.isLoadingMore)
                     .listRowSeparator(.hidden)
                 }
                 Color.clear.frame(height: 55).listRowSeparator(.hidden)
@@ -1458,7 +1476,7 @@ struct NewsFeedView: View {
             let isLoadingMoreSelection = (isSelectedRSSPage && model.isLoadingMoreRSSSelection)
                 || (isSelectedWeChatPage && model.isLoadingMoreWeChatSelection)
             let canPaginate = isActive && !model.isLoading && !model.isSwitchingSource
-                && !isLoadingSelection && selectedFailure == nil
+                && !isLoadingSelection && !hasLoadError
             let usesFilteredPagination = source == .flash || source == .bilibili
                 || (source == .rss && !isSelectedRSSPage)
             ScrollViewReader { proxy in
@@ -1561,13 +1579,11 @@ struct NewsFeedView: View {
                             Button("加载失败，点按重试") {
                                 if hasSelectedFeed {
                                     Task { await model.retrySelectedFeed(source) }
-                                } else if !model.hasLoadedFirstPage(for: source) {
-                                    Task { await model.refresh() }
-                                } else if let last = model.posts.last {
-                                    Task { await model.loadMoreIfNeeded(current: last) }
+                                } else {
+                                    Task { await model.retryFailedPage() }
                                 }
                             }
-                            .disabled(isLoadingMoreSelection)
+                            .disabled(isLoadingMoreSelection || model.isLoadingMore)
                             .font(.footnote).padding(16)
                         }
                         Color.clear.frame(height: 55)

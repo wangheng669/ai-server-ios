@@ -139,7 +139,7 @@ struct ResearchHomeView: View {
                     AShareSentimentView(summary: aShareSentiment, summaryUnavailable: aShareSentimentUnavailable)
                 case .chinaMarketStructure:
                     ScrollView {
-                        ChinaMarketStructurePanel(structure: store.dashboard?.marketStructure)
+                        ChinaMarketStructurePanel(store: store)
                             .padding(.bottom, 76)
                     }
                     .scrollIndicators(.hidden)

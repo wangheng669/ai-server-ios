@@ -68,7 +68,7 @@ struct ContentLoadingPlaceholder: View {
 struct InlineActionNotice: View {
     let message: String
     let retry: () -> Void
-    let dismiss: () -> Void
+    let dismiss: (() -> Void)?
 
     var body: some View {
         HStack(spacing: 8) {
@@ -80,12 +80,16 @@ struct InlineActionNotice: View {
                 .fontWeight(.semibold)
                 .foregroundStyle(Color.accentColor)
                 .frame(minHeight: 44)
-            Button(action: dismiss) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .frame(width: 44, height: 44)
+            if let dismiss {
+                Button(action: dismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("收起提示")
+            } else {
+                Spacer().frame(width: 8)
             }
-            .accessibilityLabel("收起提示")
         }
         .font(.caption)
         .foregroundStyle(.secondary)

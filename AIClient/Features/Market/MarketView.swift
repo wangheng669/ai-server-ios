@@ -222,9 +222,10 @@ enum MarketRegion: String, CaseIterable, Identifiable {
 }
 
 struct ChinaMarketStructurePanel: View {
-    let structure: MarketStructure?
+    let store: MarketStore
 
     var body: some View {
+        let structure = store.dashboard?.marketStructure
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -250,14 +251,20 @@ struct ChinaMarketStructurePanel: View {
                 ETFSubscriptionSignal(subscription: structure.etfSubscription)
                 Divider().opacity(0.45)
                 MarginBalanceSignal(balance: structure.marginBalance)
-            } else {
+            } else if store.isLoading || store.isRetrying {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("正在等待 ETF 份额与两融余额日频数据")
+                    Text("正在载入 ETF 份额与两融余额")
                 }
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
+            } else {
+                InlineActionNotice(
+                    message: store.errorMessage ?? "ETF 份额与两融余额暂未返回",
+                    retry: { Task { await store.refresh() } },
+                    dismiss: nil
+                )
             }
         }
         .padding(.horizontal, 18)

@@ -374,6 +374,11 @@ struct LearningView: View {
             KnowledgeSectionPanel(section: section) {
                 investmentContent
             }
+            .task {
+                async let catalog: Void = store.load()
+                await store.loadVideoLibrary()
+                await catalog
+            }
             .appSheet(item: $selectedRoute) { route in
                 lessonDetail(route)
             }
@@ -381,10 +386,12 @@ struct LearningView: View {
             KnowledgeSectionPanel(section: section) {
                 booksContent
             }
+            .task { await store.loadBookshelf() }
         case .concepts:
             KnowledgeSectionPanel(section: section) {
                 conceptsContent
             }
+            .task { await store.loadConceptLibrary() }
             .appSheet(item: $selectedConcept) { concept in
                 KnowledgeConceptDetailView(concept: concept)
                     .readingSheetPresentation()
@@ -666,7 +673,7 @@ struct LearningView: View {
             }
         } else if store.isBookshelfLoading && store.bookshelf == nil {
             ContentLoadingPlaceholder(title: "正在载入书架", layout: .cards)
-        } else if let error = store.bookshelfErrorMessage, store.bookshelf == nil {
+        } else if let error = store.bookshelfErrorMessage {
             ContentUnavailableView {
                 Label("书架载入失败", systemImage: "wifi.exclamationmark")
             } description: {
@@ -686,7 +693,9 @@ struct LearningView: View {
         if let library = store.conceptLibrary {
             let concepts = shuffledConcepts.isEmpty ? library.concepts : shuffledConcepts
             Group {
-                if concepts.isEmpty {
+                if concepts.isEmpty, let error = store.conceptLibraryErrorMessage {
+                    conceptLoadFailure(error)
+                } else if concepts.isEmpty {
                     ContentUnavailableView("暂无概念", systemImage: "rectangle.stack")
                         .frame(maxWidth: .infinity)
                 } else {
@@ -729,18 +738,8 @@ struct LearningView: View {
             }
         } else if store.isConceptLibraryLoading {
             ContentLoadingPlaceholder(title: "正在载入概念卡片", layout: .cards)
-        } else if store.conceptLibraryErrorMessage != nil {
-            ContentUnavailableView {
-                Label("概念载入失败", systemImage: "wifi.exclamationmark")
-            } description: {
-                Text(store.conceptLibraryErrorMessage ?? "请稍后重试")
-            } actions: {
-                Button("重新载入") {
-                    Task { await store.loadConceptLibrary(force: true) }
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.top, 36)
+        } else if let error = store.conceptLibraryErrorMessage {
+            conceptLoadFailure(error)
         } else {
             ContentUnavailableView(
                 "暂无概念",
@@ -750,6 +749,20 @@ struct LearningView: View {
             .frame(maxWidth: .infinity)
             .padding(.top, 36)
         }
+    }
+
+    private func conceptLoadFailure(_ message: String) -> some View {
+        ContentUnavailableView {
+            Label("概念载入失败", systemImage: "wifi.exclamationmark")
+        } description: {
+            Text(message)
+        } actions: {
+            Button("重新载入") {
+                Task { await store.loadConceptLibrary(force: true) }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 36)
     }
 
     #if DEBUG

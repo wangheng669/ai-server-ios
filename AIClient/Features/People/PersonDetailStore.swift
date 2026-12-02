@@ -41,17 +41,20 @@ final class PersonDetailStore {
         _ = await (ownPostsLoad, discussionsLoad, articlesLoad)
     }
 
-    private func loadArticles(for person: SpecialPerson) async {
+    func loadArticles(for person: SpecialPerson) async {
+        guard !Task.isCancelled, !isLoadingArticles else { return }
         isLoadingArticles = true
         articlesError = nil
         defer { isLoadingArticles = false }
         do {
-            articles = try await service.articles(personID: person.id)
+            let loaded = try await service.articles(personID: person.id)
+            guard !Task.isCancelled else { return }
+            articles = loaded
         } catch is CancellationError {
             return
         } catch {
-            articles = []
-            articlesError = error.localizedDescription
+            guard !Task.isCancelled else { return }
+            articlesError = NetworkErrorPresentation.message(for: error)
         }
     }
 
@@ -81,29 +84,33 @@ final class PersonDetailStore {
         } catch {
             guard !Task.isCancelled, articleSearchRequestID == requestID else { return }
             articleSearchResults = []
-            articleSearchError = error.localizedDescription
+            articleSearchError = NetworkErrorPresentation.message(for: error)
         }
     }
 
-    private func loadOwnPosts(for person: SpecialPerson) async {
+    func loadOwnPosts(for person: SpecialPerson) async {
+        guard !Task.isCancelled, !isLoadingOwnPosts, !isLoadingMoreOwnPosts else { return }
         isLoadingOwnPosts = true
         ownPostsError = nil
         ownPostsLoadMoreError = nil
         defer { isLoadingOwnPosts = false }
         do {
             let posts = person.hasOwnPostSource ? try await service.posts(userID: person.userID, page: 1, limit: pageSize) : []
-            ownPosts = posts
+            guard !Task.isCancelled else { return }
+            var seen = Set<Int>()
+            ownPosts = posts.filter { seen.insert($0.id).inserted }
             ownPostsPage = 1
             canLoadMoreOwnPosts = posts.count == pageSize
         } catch is CancellationError {
             return
         } catch {
-            ownPostsError = error.localizedDescription
+            guard !Task.isCancelled else { return }
+            ownPostsError = NetworkErrorPresentation.message(for: error)
         }
     }
 
     func loadMoreOwnPostsIfNeeded(current post: Post, person: SpecialPerson) async {
-        guard person.hasOwnPostSource,
+        guard !Task.isCancelled, person.hasOwnPostSource,
               post.id == ownPosts.last?.id,
               canLoadMoreOwnPosts,
               !isLoadingOwnPosts,
@@ -115,15 +122,16 @@ final class PersonDetailStore {
             let nextPage = ownPostsPage + 1
             let posts = try await service.posts(userID: person.userID, page: nextPage, limit: pageSize)
             guard !Task.isCancelled else { return }
-            let existingIDs = Set(ownPosts.map(\.id))
-            let newPosts = posts.filter { !existingIDs.contains($0.id) }
+            var existingIDs = Set(ownPosts.map(\.id))
+            let newPosts = posts.filter { existingIDs.insert($0.id).inserted }
             ownPosts += newPosts
             ownPostsPage = nextPage
             canLoadMoreOwnPosts = posts.count == pageSize
         } catch is CancellationError {
             return
         } catch {
-            ownPostsLoadMoreError = error.localizedDescription
+            guard !Task.isCancelled else { return }
+            ownPostsLoadMoreError = NetworkErrorPresentation.message(for: error)
         }
     }
 
@@ -232,16 +240,20 @@ final class PersonDetailStore {
         "people.x-translation.v1.\(tweetID)"
     }
 
-    private func loadDiscussions(for person: SpecialPerson) async {
+    func loadDiscussions(for person: SpecialPerson) async {
+        guard !Task.isCancelled, !isLoadingDiscussions else { return }
         isLoadingDiscussions = true
         discussionsError = nil
         defer { isLoadingDiscussions = false }
         do {
-            discussions = try await service.relatedDiscussions(for: person)
+            let loaded = try await service.relatedDiscussions(for: person)
+            guard !Task.isCancelled else { return }
+            discussions = loaded
         } catch is CancellationError {
             return
         } catch {
-            discussionsError = error.localizedDescription
+            guard !Task.isCancelled else { return }
+            discussionsError = NetworkErrorPresentation.message(for: error)
         }
     }
 
