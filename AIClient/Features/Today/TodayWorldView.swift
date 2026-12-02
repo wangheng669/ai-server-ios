@@ -210,7 +210,8 @@ final class TodayWorldStore: ObservableObject {
             }
             isLoadingSources = false
 
-            async let translationPrewarm: Void = prepareSourceTranslations(projection)
+            let translationProjection = projection
+            async let translationPrewarm: Void = prepareSourceTranslations(translationProjection)
 
             let avatarURLs = projection.avatarURLs
             avatarPrefetch?.cancel()
