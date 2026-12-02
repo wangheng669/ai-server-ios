@@ -272,7 +272,6 @@ private struct InvestorMoodVideoRow: View {
     let item: InvestorMoodItem
     let onSelect: () -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @State private var showsDouyinOpenFailure = false
 
     var body: some View {
         HStack(spacing: 4) {
@@ -300,15 +299,10 @@ private struct InvestorMoodVideoRow: View {
             .buttonStyle(.plain)
             .accessibilityHint(item.directPlaybackURL == nil ? "查看视频信息和解读" : "播放视频并查看解读")
 
-            originalVideoButton
+            InvestorMoodOriginalVideoButton(url: item.douyinAppVideoURL)
         }
         .padding(.vertical, Self.verticalPadding)
         .accessibilityIdentifier("retail-investor-card-\(item.id)")
-        .alert("无法打开抖音 App", isPresented: $showsDouyinOpenFailure) {
-            Button("知道了", role: .cancel) {}
-        } message: {
-            Text("请确认抖音 App 已安装且可用。")
-        }
     }
 
     private var thumbnail: some View {
@@ -332,10 +326,14 @@ private struct InvestorMoodVideoRow: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: 8))
     }
+}
 
-    private var originalVideoButton: some View {
-        let url = item.douyinAppVideoURL
-        return Button {
+private struct InvestorMoodOriginalVideoButton: View {
+    let url: URL?
+    @State private var showsDouyinOpenFailure = false
+
+    var body: some View {
+        Button {
             guard let url else { return }
             Task {
                 let opened = await UIApplication.shared.open(url, options: [:])
@@ -354,10 +352,15 @@ private struct InvestorMoodVideoRow: View {
         .disabled(url == nil)
         .accessibilityLabel(url == nil ? "抖音原视频暂不可用" : "打开抖音原视频")
         .accessibilityIdentifier("retail-investor-open-douyin")
+        .alert("无法打开抖音 App", isPresented: $showsDouyinOpenFailure) {
+            Button("知道了", role: .cancel) {}
+        } message: {
+            Text("请确认抖音 App 已安装且可用。")
+        }
     }
 }
 
-private struct InvestorMoodVideoDetailSheet: View {
+struct InvestorMoodVideoDetailSheet: View {
     private static let playbackPreparationTimeout: Duration = .seconds(6)
 
     let item: InvestorMoodItem
@@ -395,6 +398,7 @@ private struct InvestorMoodVideoDetailSheet: View {
                             Text(InvestorMoodFormat.relativeTime(item.createdAt))
                                 .font(.caption)
                                 .foregroundStyle(.tertiary)
+                            InvestorMoodOriginalVideoButton(url: item.douyinAppVideoURL)
                         }
                         Text(item.description.nonEmpty ?? "散户观点视频")
                             .font(.subheadline)
