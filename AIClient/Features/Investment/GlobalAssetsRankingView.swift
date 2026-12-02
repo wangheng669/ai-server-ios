@@ -8,16 +8,32 @@ struct GlobalAssetsRankingView: View {
     var body: some View {
         Group {
             if let ranking = store.globalAssets {
+                let lastAssetID = ranking.assets.last?.id
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         overview(ranking)
                         if store.globalAssetsLoadFailed {
-                            Button("更新失败，点击重试") { Task { await store.loadGlobalAssets(force: true) } }
-                                .font(.caption)
-                                .padding(.horizontal, InvestmentDesign.pageInset)
-                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            Button {
+                                Task { await store.loadGlobalAssets(force: true) }
+                            } label: {
+                                Text("更新失败，点击重试")
+                                    .font(.caption)
+                                    .padding(.horizontal, InvestmentDesign.pageInset)
+                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                    .contentShape(Rectangle())
+                            }
                         }
-                        rankingSection(ranking)
+                        rankingHeader
+                        ForEach(ranking.assets) { asset in
+                            assetRow(asset)
+                                .overlay(alignment: .bottom) {
+                                    if asset.id != lastAssetID {
+                                        Divider()
+                                            .overlay(InvestmentDesign.divider)
+                                            .padding(.leading, 56)
+                                    }
+                                }
+                        }
                         sourceFooter(ranking)
                     }
                     .padding(.bottom, 64)
@@ -101,30 +117,19 @@ struct GlobalAssetsRankingView: View {
         .padding(.top, 10)
     }
 
-    private func rankingSection(_ ranking: GlobalAssetsRanking) -> some View {
-        LazyVStack(spacing: 0) {
-            HStack {
-                Text("资产市值排名").font(.headline)
-                Spacer()
-                Text("24h / 7d 涨跌")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, InvestmentDesign.pageInset)
-            .padding(.top, 20)
-            .padding(.bottom, 12)
-
-            Divider().overlay(InvestmentDesign.divider)
-
-            ForEach(ranking.assets) { asset in
-                assetRow(asset)
-                if asset.id != ranking.assets.last?.id {
-                    Divider()
-                        .overlay(InvestmentDesign.divider)
-                        .padding(.leading, 56)
-                }
-            }
+    private var rankingHeader: some View {
+        HStack {
+            Text("资产市值排名").font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            Spacer()
+            Text("24h / 7d 涨跌")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
+        .padding(.horizontal, InvestmentDesign.pageInset)
+        .padding(.top, 20)
+        .padding(.bottom, 12)
+        .overlay(alignment: .bottom) { Divider().overlay(InvestmentDesign.divider) }
     }
 
     private func sourceFooter(_ ranking: GlobalAssetsRanking) -> some View {
@@ -151,35 +156,53 @@ struct GlobalAssetsRankingView: View {
     }
 
     private func assetRow(_ asset: GlobalAsset) -> some View {
-        HStack(spacing: 9) {
+        let marketCap = GlobalAssetsFormat.marketCap(asset.marketCapUSD)
+        let identity = VStack(alignment: .leading, spacing: 2) {
+            Text(asset.name).font(.body.weight(.semibold))
+            Text(asset.symbol).font(.caption).foregroundStyle(.secondary)
+        }
+        let amount = Text(marketCap)
+            .font(.subheadline.weight(.semibold))
+            .monospacedDigit()
+        let dayChange = change(asset.change24HPercent, label: "24h")
+        let weekChange = change(asset.change7DPercent, label: "7d")
+
+        return HStack(spacing: 9) {
             Text(asset.rank.formatted())
                 .font(.caption.weight(.semibold).monospacedDigit())
                 .foregroundStyle(.secondary)
+                .fixedSize()
                 .frame(minWidth: 22, alignment: .trailing)
-                .accessibilityHidden(true)
             assetIcon(asset, size: 28)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(asset.name).font(.body.weight(.semibold)).lineLimit(1)
-                Text(asset.symbol).font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 8)
-            VStack(alignment: .trailing, spacing: 3) {
-                Text(GlobalAssetsFormat.marketCap(asset.marketCapUSD))
-                    .font(.subheadline.weight(.semibold))
-                    .monospacedDigit()
-                    .minimumScaleFactor(0.72)
-                    .lineLimit(1)
-                HStack(spacing: 6) {
-                    change(asset.change24HPercent, label: "24h")
-                    change(asset.change7DPercent, label: "7d")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    identity.fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 0)
+                    VStack(alignment: .trailing, spacing: 3) {
+                        amount
+                        HStack(spacing: 6) {
+                            dayChange
+                            weekChange
+                        }
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
                 }
+                VStack(alignment: .leading, spacing: 3) {
+                    identity
+                    amount
+                    dayChange
+                    weekChange
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .fixedSize(horizontal: true, vertical: false)
         }
         .padding(.horizontal, ResearchDesign.inset)
+        .padding(.vertical, 6)
         .frame(minHeight: 62)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("第 \(asset.rank) 名，\(asset.name)，市值 \(GlobalAssetsFormat.marketCap(asset.marketCapUSD))")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("第 \(asset.rank) 名，\(asset.name)，\(asset.symbol)")
+        .accessibilityValue("市值 \(marketCap)，24 小时涨跌 \(asset.change24HPercent, specifier: "%.2f")%，7 天涨跌 \(asset.change7DPercent, specifier: "%.2f")%")
     }
 
     private func assetIcon(_ asset: GlobalAsset, size: CGFloat) -> some View {

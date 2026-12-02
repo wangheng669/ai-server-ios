@@ -7,7 +7,8 @@ struct MarketSentimentNotificationView: View {
     @State private var selectedDays = "20"
     @State private var browser: InAppBrowserDestination?
 
-    let report: NativeNotificationReport
+    let title: String
+    let sections: [NativeNotificationReport.Section]?
     let links: [PushNotificationDetails.Link]
 
     private typealias Section = NativeNotificationReport.Section
@@ -28,7 +29,7 @@ struct MarketSentimentNotificationView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Text(report.title)
+            Text(title)
                 .font(.headline)
                 .accessibilityAddTraits(.isHeader)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -390,10 +391,10 @@ struct MarketSentimentNotificationView: View {
         Text(text).font(font).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 
-    private func section(_ id: String) -> Section? { report.sections?.first { $0.id == id } }
+    private func section(_ id: String) -> Section? { sections?.first { $0.id == id } }
 
     private func populatedSection(_ id: String) -> Section? {
-        report.sections?.first { $0.id == id && $0.rows?.isEmpty == false }
+        sections?.first { $0.id == id && $0.rows?.isEmpty == false }
     }
 
     private func statLines(_ detail: String) -> String {

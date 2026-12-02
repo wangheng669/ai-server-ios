@@ -155,6 +155,11 @@ private struct PersonDetailPage: View {
         let articles: [PersonArticle]
     }
 
+    private struct ArticleSearchRequest: Equatable {
+        let query: String
+        let attempt: Int
+    }
+
     private static let articleSearchAnchor = "person-article-search"
 
     let person: SpecialPerson
@@ -165,6 +170,7 @@ private struct PersonDetailPage: View {
     @State private var selectedPost: Post?
     @State private var selectedArticle: ArticleSelection?
     @State private var articleSearchText = ""
+    @State private var articleSearchAttempt = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var articleSearchIsFocused: Bool
     @State private var selectedPhoto: PersonPhoto?
@@ -250,13 +256,7 @@ private struct PersonDetailPage: View {
 
             #endif
         }
-
-        .task(id: normalizedArticleQuery) {
-            await store.searchArticles(personID: person.id, query: normalizedArticleQuery)
-        }
     }
-
-
 
     private var personHeader: some View {
         let accent = person.topic == .ideology ? KnowledgePagePalette.graph : KnowledgePagePalette.accent
@@ -429,7 +429,12 @@ private struct PersonDetailPage: View {
     private var sectionContent: some View {
         switch section {
         case .posts: ownPostsContent
-        case .articles: articlesContent
+        case .articles:
+            let request = ArticleSearchRequest(query: normalizedArticleQuery, attempt: articleSearchAttempt)
+            articlesContent
+                .task(id: request) {
+                    await store.searchArticles(personID: person.id, query: request.query)
+                }
         case .discussions: relatedContent
         case .profile:
             PersonProfileView(person: person) { presentedWikipediaEntity = $0 }
@@ -509,20 +514,22 @@ private struct PersonDetailPage: View {
                         .frame(maxWidth: .infinity)
                         .padding(20)
                 } else if !normalizedArticleQuery.isEmpty, let error = store.articleSearchError {
-                    let query = normalizedArticleQuery
                     personLoadFailure("搜索失败", message: error) {
-                        await store.searchArticles(personID: person.id, query: query)
+                        articleSearchAttempt += 1
                     }
-                } else if filteredArticles.isEmpty {
-                    ContentUnavailableView("没有找到相关文章", systemImage: "doc.text.magnifyingglass")
                 } else {
-                    ForEach(filteredArticles) { article in
+                    let articles = filteredArticles
+                    let featuredID = normalizedArticleQuery.isEmpty ? articles.first?.id : nil
+                    if articles.isEmpty {
+                        ContentUnavailableView("没有找到相关文章", systemImage: "doc.text.magnifyingglass")
+                    }
+                    ForEach(articles) { article in
                         PersonArticleRow(
                             article: article,
-                            featured: normalizedArticleQuery.isEmpty && article.id == filteredArticles.first?.id,
+                            featured: article.id == featuredID,
                             personName: person.name
                         ) {
-                            selectedArticle = ArticleSelection(id: article.id, articles: filteredArticles)
+                            selectedArticle = ArticleSelection(id: article.id, articles: articles)
                         }
                     }
                 }
@@ -538,7 +545,7 @@ private struct PersonDetailPage: View {
 
     private var isArticleSearchPending: Bool {
         !normalizedArticleQuery.isEmpty &&
-            (store.articleSearchQuery != normalizedArticleQuery || store.isSearchingArticles)
+            (store.articleSearchQuery != normalizedArticleQuery || store.articleSearchResults == nil || store.isSearchingArticles)
     }
 
     private var filteredArticles: [PersonArticle] {

@@ -99,17 +99,24 @@ func loadDisplayPage<Value>(
 ) async throws -> Value {
     guard let key = request.url?.absoluteString else { throw URLError(.badURL) }
     async let response = session.data(for: request)
-    if let saved = await DisplaySnapshotCache.pages.load(Data.self, key: key, maximumAge: 7 * 86400),
-       let page = try? decode(saved.value) {
+    let cached = await DisplaySnapshotCache.pages.load(Data.self, key: key, maximumAge: 7 * 86400)
+    try Task.checkCancellation()
+    let restored = cached.flatMap { try? decode($0.value) }
+    if let restored {
         try Task.checkCancellation()
-        await onCached(page)
+        await onCached(restored)
     }
     let (data, metadata) = try await response
     try Task.checkCancellation()
     guard let http = metadata as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
         throw URLError(.badServerResponse)
     }
-    let page = try decode(data)
+    let page: Value
+    if let restored, cached?.value == data {
+        page = restored
+    } else {
+        page = try decode(data)
+    }
     await DisplaySnapshotCache.pages.save(data, key: key, at: Date())
     return page
 }

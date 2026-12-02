@@ -22,6 +22,7 @@ struct InstitutionResearchCoverage: Decodable, Identifiable {
 }
 
 struct InstitutionResearchPayload: Decodable {
+    let revision = UUID()
     let sources: [InstitutionResearchCoverage]
     let institutionsCount: Int
     let items: [InstitutionResearchItem]
@@ -44,6 +45,7 @@ struct InstitutionResearchItem: Decodable, Identifiable, Hashable {
     let title: String
     let originalTitle: String
     let summary: String
+    let searchText: String
     let publishedOn: String
     private let publicationDate: Date?
     let sourceType: String
@@ -129,6 +131,10 @@ extension InstitutionResearchItem {
         title = try values.decode(String.self, forKey: .title)
         originalTitle = try values.decode(String.self, forKey: .originalTitle)
         summary = try values.decode(String.self, forKey: .summary)
+        searchText = [
+            title, summary, originalTitle, institution, institutionShortName,
+            institutionChineseName(institutionShortName)
+        ].joined(separator: " ")
         publishedOn = try values.decode(String.self, forKey: .publishedOn)
         publicationDate = Self.publicationDateFormatter.date(from: publishedOn)
         sourceType = try values.decode(String.self, forKey: .sourceType)
@@ -194,6 +200,7 @@ final class InstitutionResearchStore: ObservableObject {
     @Published private(set) var errorMessage: String?
 
     private var lastLoadedAt: Date?
+    private var loadTask: Task<Void, Never>?
     private let service: InstitutionResearchService
 
     init(service: InstitutionResearchService = InstitutionResearchService()) {
@@ -201,11 +208,24 @@ final class InstitutionResearchStore: ObservableObject {
     }
 
     func load(force: Bool = false) async {
-        guard !isLoading else { return }
+        guard !Task.isCancelled else { return }
+        if let loadTask {
+            await loadTask.value
+            return
+        }
         if !force, let lastLoadedAt, Date().timeIntervalSince(lastLoadedAt) < 900 { return }
+        let task = Task { await fetchReports() }
+        loadTask = task
+        await task.value
+    }
+
+    private func fetchReports() async {
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        defer {
+            isLoading = false
+            loadTask = nil
+        }
         do {
             payload = try await service.fetch { cached in
                 if self.payload == nil { self.payload = cached }
@@ -227,32 +247,53 @@ struct InstitutionResearchView: View {
     @State private var selectedInstitution: String?
     @State private var scope = ResearchScope.all
     @State private var search = ""
+    @State private var matches: (filter: ReportFilter, items: [InstitutionResearchItem])?
     private let accent = ResearchDesign.accent
 
     private enum ResearchScope: String, CaseIterable {
         case all = "全部", recent = "近30天", history = "历史"
     }
 
+    private struct ReportFilter: Equatable {
+        let revision: UUID
+        let institution: String?
+        let scope: ResearchScope
+        let query: String
+        let utcDay: Int?
+
+        var isUnfiltered: Bool { institution == nil && scope == .all && query.isEmpty }
+
+        @concurrent
+        func apply(to items: [InstitutionResearchItem]) async -> [InstitutionResearchItem]? {
+            let now = Date()
+            var result: [InstitutionResearchItem] = []
+            for item in items {
+                guard !Task.isCancelled else { return nil }
+                if let institution, item.institutionShortName != institution { continue }
+                if scope != .all, item.age(now: now) != (scope == .recent ? .recent : .historical) { continue }
+                if !query.isEmpty, !item.searchText.localizedCaseInsensitiveContains(query) { continue }
+                result.append(item)
+            }
+            return result
+        }
+    }
+
     init(store: InstitutionResearchStore) {
         _store = StateObject(wrappedValue: store)
     }
 
-    private func filteredItems(_ items: [InstitutionResearchItem]) -> [InstitutionResearchItem] {
-        guard selectedInstitution != nil || scope != .all || !search.isEmpty else { return items }
-        let now = Date()
-        return items.filter { item in
-            (selectedInstitution == nil || item.institutionShortName == selectedInstitution)
-                && (scope == .all || item.age(now: now) == (scope == .recent ? .recent : .historical))
-                && (search.isEmpty || "\(item.title) \(item.summary) \(item.originalTitle) \(item.institution)".localizedCaseInsensitiveContains(search))
-        }
-    }
-
     var body: some View {
-        let items = store.payload?.items ?? []
-        let filtered = filteredItems(items)
         VStack(spacing: 0) {
             filters
             if let payload = store.payload {
+                let filter = ReportFilter(
+                    revision: payload.revision, institution: selectedInstitution,
+                    scope: scope, query: search.trimmingCharacters(in: .whitespacesAndNewlines),
+                    utcDay: scope == .all ? nil : Int(Date().timeIntervalSince1970 / 86400)
+                )
+                let ready = filter.isUnfiltered || matches?.filter == filter
+                let filtered = filter.isUnfiltered ? payload.items
+                    : (ready ? matches?.items ?? [] : [])
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         if let message = store.errorMessage {
@@ -268,15 +309,19 @@ struct InstitutionResearchView: View {
                             .buttonStyle(.plain)
                         }
                         HStack {
-                            Text("\(filtered.count) 篇研究")
+                            if ready {
+                                Text("\(filtered.count) 篇研究")
+                            } else {
+                                Text("正在筛选报告")
+                            }
                             Spacer()
                             Text("按发布日期排序")
                         }
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .padding(.vertical, 11)
-                        if filtered.isEmpty {
-                            ContentUnavailableView(items.isEmpty ? "暂无公开研究" : "没有符合条件的报告", systemImage: "line.3.horizontal.decrease.circle")
+                        if ready && filtered.isEmpty {
+                            ContentUnavailableView(payload.items.isEmpty ? "暂无公开研究" : "没有符合条件的报告", systemImage: "line.3.horizontal.decrease.circle")
                         }
                         ForEach(filtered) { item in
                             NavigationLink {
@@ -294,6 +339,21 @@ struct InstitutionResearchView: View {
                     }
                     .padding(.horizontal, 18)
                     .padding(.bottom, 64)
+                }
+                .task(id: rootTabIsActive ? filter : nil) {
+                    guard rootTabIsActive, !Task.isCancelled else { return }
+                    if filter.isUnfiltered {
+                        if matches != nil { matches = nil }
+                        return
+                    }
+                    guard matches?.filter != filter,
+                          let result = await filter.apply(to: payload.items), !Task.isCancelled else { return }
+                    matches = (filter, result)
+                }
+                .onChange(of: payload.revision, initial: true) {
+                    if let selectedInstitution, !payload.institutionShortNames.contains(selectedInstitution) {
+                        self.selectedInstitution = nil
+                    }
                 }
             } else if store.isLoading {
                 ContentLoadingPlaceholder(title: "正在载入研究报告")
