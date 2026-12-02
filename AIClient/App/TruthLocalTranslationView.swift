@@ -430,6 +430,7 @@ struct FeedReaderTranslationText: View {
     let isActive: Bool
     var showsTranslationControls = true
     var sourceLanguageHint: String? = nil
+    var showsPendingStatus = true
 
     var body: some View {
         let originalChinese = sourceLanguageHint == nil ? LocalTranslatedText.chineseText(original) : nil
@@ -439,9 +440,9 @@ struct FeedReaderTranslationText: View {
             if isActive {
                 LocalTranslatedText(
                     original: original, detail: showsTranslationControls, translationOnly: true, field: field,
-                    sourceLanguageHint: sourceLanguageHint
+                    sourceLanguageHint: sourceLanguageHint, showsPendingStatus: showsPendingStatus
                 )
-            } else {
+            } else if showsPendingStatus {
                 Text("\(field.rawValue)待翻译").foregroundStyle(.secondary)
             }
         }
@@ -459,6 +460,7 @@ struct LocalTranslatedText: View {
     var openOriginal: (() -> Void)?
     var preservesOriginal = false
     var sourceLanguageHint: String? = nil
+    var showsPendingStatus = true
 
     private static let recognizedLanguages: NSCache<NSString, NSString> = {
         let cache = NSCache<NSString, NSString>()
@@ -540,7 +542,7 @@ struct LocalTranslatedText: View {
             if #available(iOS 18.0, *) {
                 FeedDeviceTranslatedText(original: original, detail: detail, sourceIdentifier: language,
                                          translationOnly: translationOnly, field: field, openOriginal: openOriginal,
-                                         preservesOriginal: preservesOriginal)
+                                         preservesOriginal: preservesOriginal, showsPendingStatus: showsPendingStatus)
                     .id(language + ":" + original)
             } else if preservesOriginal {
                 Text(original).textSelection(.enabled)
@@ -659,6 +661,7 @@ private struct FeedDeviceTranslatedText: View {
     let openOriginal: (() -> Void)?
     let onTranslation: ((String) -> Void)?
     let preservesOriginal: Bool
+    let showsPendingStatus: Bool
     private let key: String
     @State private var display: FeedTranslationCache.DisplayState
     @Environment(\.scenePhase) private var scenePhase
@@ -673,7 +676,8 @@ private struct FeedDeviceTranslatedText: View {
     init(
         original: String, detail: Bool, sourceIdentifier: String, translationOnly: Bool,
         field: FeedTranslationField?, rendersText: Bool = true, openOriginal: (() -> Void)? = nil,
-        preservesOriginal: Bool = false, onTranslation: ((String) -> Void)? = nil
+        preservesOriginal: Bool = false, showsPendingStatus: Bool = true,
+        onTranslation: ((String) -> Void)? = nil
     ) {
         self.original = original
         self.detail = detail
@@ -684,6 +688,7 @@ private struct FeedDeviceTranslatedText: View {
         self.openOriginal = openOriginal
         self.onTranslation = onTranslation
         self.preservesOriginal = preservesOriginal
+        self.showsPendingStatus = showsPendingStatus
         key = FeedTranslationCache.key(original, language: sourceIdentifier)
         _display = State(initialValue: FeedTranslationCache.shared.displayState(for: key))
     }
@@ -696,9 +701,11 @@ private struct FeedDeviceTranslatedText: View {
                 } else if preservesOriginal {
                     Text(original).textSelection(.enabled)
                 } else if let field {
-                    FeedTranslationText(text: Text(status(for: field)), openOriginal: openOriginal)
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("feed-translation-status")
+                    if let status = status(for: field) {
+                        FeedTranslationText(text: Text(status), openOriginal: openOriginal)
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("feed-translation-status")
+                    }
                 } else if !translationOnly {
                     Text(original)
                 }
@@ -792,9 +799,9 @@ private struct FeedDeviceTranslatedText: View {
         }
     }
 
-    private func status(for field: FeedTranslationField) -> String {
+    private func status(for field: FeedTranslationField) -> String? {
         switch phase {
-        case .preparing, .translating: "\(field.rawValue)翻译中"
+        case .preparing, .translating: showsPendingStatus ? "\(field.rawValue)翻译中" : nil
         case .needsDownload: detail ? "\(field.rawValue)待下载语言包" : "\(field.rawValue)需语言包 · 点开查看"
         case .unavailable, .failed: detail ? "\(field.rawValue)译文暂不可用" : "\(field.rawValue)译文暂不可用 · 点开查看"
         }
