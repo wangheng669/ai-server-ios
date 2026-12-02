@@ -3270,7 +3270,6 @@ struct NewsCardView: View, Equatable {
     var isFeaturedBilibili = false
     var isExpandedFlash = false
     var onOpen: (() -> Void)?
-    @State private var isXTextExpanded = false
     var body: some View {
         if post.isHotTopic { hotTopicCard }
         else if post.isFlash { flashCard }
@@ -3297,8 +3296,6 @@ struct NewsCardView: View, Equatable {
     private var xCard: some View {
         let content = xTimelineContent
         let width = xTimelineWidth ?? UIScreen.main.bounds.width - Self.xHorizontalInset * 2
-        let showsExpansion = !isXTextExpanded
-            && XTimelineTextLayout.needsExpansion(content, width: width)
         return VStack(alignment: .leading, spacing: 11) {
             if let attribution = post.xRepostAttributionText {
                 Label(attribution, systemImage: "arrow.2.squarepath")
@@ -3313,24 +3310,16 @@ struct NewsCardView: View, Equatable {
                 .accessibilityIdentifier("feed-x-author-\(post.id)")
 
             if !content.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    xRichText(content)
-                        .font(.system(size: XTimelineTextLayout.fontSize))
-                        .lineSpacing(XTimelineTextLayout.lineSpacing)
-                        .lineLimit(showsExpansion ? XTimelineTextLayout.lineLimit : nil)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .contentShape(Rectangle())
-                        .onTapGesture { onOpen?() }
-
-                    if showsExpansion {
-                        Button("显示更多") { isXTextExpanded = true }
-                            .font(.subheadline.weight(.medium))
-                            .buttonStyle(.plain)
-                            .foregroundStyle(.tint)
-                            .accessibilityLabel("展开完整帖子正文")
-                    }
-                }
+                xRichText(content)
+                    .font(.system(size: 16))
+                    .lineSpacing(3)
+                    .lineLimit(8)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .contentShape(Rectangle())
+                    .onTapGesture { onOpen?() }
+                    .accessibilityAction(named: Text("打开帖子详情")) { onOpen?() }
             }
 
             if let reply = post.xReplyContext, let replyText = reply.displayText {

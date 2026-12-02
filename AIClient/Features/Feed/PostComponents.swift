@@ -2348,37 +2348,6 @@ struct ImageGallerySelection: Identifiable {
     let initialIndex: Int
 }
 
-enum XTimelineTextLayout {
-    static let fontSize: CGFloat = 16
-    static let lineSpacing: CGFloat = 3
-    static let lineLimit = 8
-
-    private static let cache: NSCache<NSString, NSNumber> = {
-        let cache = NSCache<NSString, NSNumber>()
-        cache.countLimit = 400
-        return cache
-    }()
-
-    static func needsExpansion(_ text: String, width: CGFloat) -> Bool {
-        let width = max(1, width)
-        let key = "\(width)|\(text)" as NSString
-        if let cached = cache.object(forKey: key) { return cached.boolValue }
-        let font = UIFont.systemFont(ofSize: fontSize)
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = lineSpacing
-        let height = (text as NSString).boundingRect(
-            with: CGSize(width: width, height: .greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: font, .paragraphStyle: paragraph],
-            context: nil
-        ).height
-        let collapsedHeight = font.lineHeight * CGFloat(lineLimit) + lineSpacing * CGFloat(lineLimit - 1)
-        let expanded = height > collapsedHeight + 0.5
-        cache.setObject(NSNumber(value: expanded), forKey: key)
-        return expanded
-    }
-}
-
 struct XFeedMediaView: View {
     let post: Post
     var timelineWidth: CGFloat? = nil
