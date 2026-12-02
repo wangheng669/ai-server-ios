@@ -2513,7 +2513,6 @@ struct XFeedQuotedPostCard: View {
     var enablesTextSelection = false
     var isDetail = false
     var showsTranslationOnly = false
-    var isTranslationActive = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -2540,7 +2539,8 @@ struct XFeedQuotedPostCard: View {
 
             if showsTranslationOnly {
                 FeedReaderTranslationText(
-                    original: quote.originalText, chinese: quote.textZH, field: .quote, isActive: isTranslationActive
+                    original: quote.originalText, chinese: quote.textZH, field: .quote, isActive: true,
+                    xTweetID: quote.id
                 )
                 .font(.system(size: 16))
                 .lineSpacing(3)

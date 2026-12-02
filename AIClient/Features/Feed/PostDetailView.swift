@@ -20,6 +20,7 @@ struct PostDetailView: View {
     private let prefersFullOriginal: Bool
     private let loadsStoredDetail: Bool
     private let requiresStoredDetail: Bool
+    private let showsXTranslationsOnly: Bool
     private let autoplaysYouTube: Bool
     private let hasInitialNewYorkTimesDetail: Bool
     private let initialNewYorkTimesLink: URL?
@@ -105,12 +106,14 @@ struct PostDetailView: View {
         prefersFullOriginal: Bool = false,
         autoplaysYouTube: Bool = true,
         xImagePreviews: [String: URL] = [:],
-        requiresStoredDetail: Bool = false
+        requiresStoredDetail: Bool = false,
+        showsXTranslationsOnly: Bool = false
     ) {
         self.xImagePreviews = xImagePreviews
         self.prefersFullOriginal = prefersFullOriginal
         self.loadsStoredDetail = loadsStoredDetail
         self.requiresStoredDetail = requiresStoredDetail
+        self.showsXTranslationsOnly = showsXTranslationsOnly
         self.autoplaysYouTube = autoplaysYouTube
         self.rssAvatarURL = rssAvatarURL
         let initialPost = preloadedNewYorkTimesPost ?? post
@@ -2008,12 +2011,20 @@ struct PostDetailView: View {
                     VStack(alignment: .leading, spacing: 0) {
                         xAuthorHeader
                         VStack(alignment: .leading, spacing: 16) {
-                            ForEach(Array(xDisplayedDetailParagraphs.enumerated()), id: \.offset) { _, paragraph in
-                                Text(xStyledParagraph(paragraph))
+                            if showsXTranslationsOnly {
+                                xTranslatedReaderBody
                                     .font(knowledgeReading ? .body : .system(size: 17, weight: .regular))
                                     .lineSpacing(knowledgeReading ? 6 : 3)
                                     .fixedSize(horizontal: false, vertical: true)
                                     .frame(maxWidth: .infinity, alignment: .leading)
+                            } else {
+                                ForEach(Array(xDisplayedDetailParagraphs.enumerated()), id: \.offset) { _, paragraph in
+                                    Text(xStyledParagraph(paragraph))
+                                        .font(knowledgeReading ? .body : .system(size: 17, weight: .regular))
+                                        .lineSpacing(knowledgeReading ? 6 : 3)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                             }
                             if isLoadingXFullText {
                                 ProgressView("正在加载完整帖子")
@@ -2035,7 +2046,10 @@ struct PostDetailView: View {
 
                         if let reply = xResolvedReplyContext,
                            let replyText = reply.displayText {
-                            XReplyContextCard(reply: reply, text: replyText, isDetail: true)
+                            XReplyContextCard(
+                                reply: reply, text: replyText, isDetail: true,
+                                showsTranslationOnly: showsXTranslationsOnly
+                            )
                                 .padding(.top, 14)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
@@ -2069,7 +2083,8 @@ struct PostDetailView: View {
                                 media: media.quotedMedia,
                                 availableWidth: UIScreen.main.bounds.width - 20,
                                 enablesTextSelection: true,
-                                isDetail: true
+                                isDetail: true,
+                                showsTranslationOnly: showsXTranslationsOnly
                             )
                                 .padding(.top, 16)
                                 .contentShape(Rectangle())
@@ -2177,7 +2192,8 @@ struct PostDetailView: View {
     }
 
     private var xDetailTranslationInput: XTranslationInput? {
-        guard !isLoadingXFullText, post.needsXTranslation, let tweetID = post.xTweetID else { return nil }
+        guard !showsXTranslationsOnly, !isLoadingXFullText, post.needsXTranslation,
+              let tweetID = post.xTweetID else { return nil }
         let language = xDetailSourceLanguage
         guard language?.hasPrefix("zh") != true else { return nil }
         return XTranslationInput(
@@ -2208,6 +2224,19 @@ struct PostDetailView: View {
 
     private var xDisplayedDetailParagraphs: [String] {
         XPostTextFormatter.paragraphs(xDisplayedDetailText)
+    }
+
+    @ViewBuilder
+    private var xTranslatedReaderBody: some View {
+        let original = xLiveDetail?.fullText ?? post.xStoredOriginalContent
+        let chinese = post.hasTranslation && !post.needsXTranslation ? post.displayContent : nil
+        if !(post.xBodyContainsOnlyLinks && original == post.xStoredOriginalContent && xDetailQuote != nil) {
+            FeedReaderTranslationText(
+                original: original, chinese: chinese, field: .body, isActive: true,
+                sourceLanguageHint: xDetailSourceLanguage.flatMap { $0.hasPrefix("zh") ? nil : $0 },
+                xTweetID: post.xTweetID
+            )
+        }
     }
 
     private var xAuthorHeader: some View {

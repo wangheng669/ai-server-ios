@@ -438,7 +438,7 @@ private struct TodaySourceReader: View {
 
     var body: some View {
         if let source = sources.first(where: { $0.id == selectedSourceID }) ?? sources.first {
-            FeedPostSheetContent(post: source.post, model: feedModel)
+            FeedPostSheetContent(post: source.post, model: feedModel, showsXTranslationsOnly: true)
                 .id(source.id)
                 .safeAreaInset(edge: .top, spacing: 0) {
                     if sources.count > 1 || sources.count < referenceCount {
@@ -617,7 +617,9 @@ private struct TodayBriefDeck: View {
                         feedModel: feedModel
                     )
                 case let .activity(post):
-                    FeedPostSheetContent(post: post, model: feedModel, requiresStoredDetail: true)
+                    FeedPostSheetContent(
+                        post: post, model: feedModel, requiresStoredDetail: true, showsXTranslationsOnly: true
+                    )
                 }
             }
             .readingSheetPresentation()

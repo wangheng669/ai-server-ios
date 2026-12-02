@@ -444,13 +444,19 @@ struct FeedReaderTranslationText: View {
     var showsTranslationControls = true
     var sourceLanguageHint: String? = nil
     var showsPendingStatus = true
+    var xTweetID: String? = nil
 
     var body: some View {
+        let cached = xTweetID.flatMap { id in
+            original.flatMap { FeedTranslationCache.shared.cachedXTranslation(tweetID: id, original: $0) }
+        }
         let originalChinese = sourceLanguageHint == nil ? LocalTranslatedText.chineseText(original) : nil
-        if let text = LocalTranslatedText.chineseText(chinese) ?? originalChinese {
+        if let text = LocalTranslatedText.chineseText(chinese) ?? originalChinese ?? cached {
             Text(text)
         } else if let original, !original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            if isActive {
+            if !LocalTranslatedText.languageSample(original).unicodeScalars.contains(where: CharacterSet.letters.contains) {
+                Text(original)
+            } else if isActive {
                 LocalTranslatedText(
                     original: original, detail: showsTranslationControls, translationOnly: true, field: field,
                     sourceLanguageHint: sourceLanguageHint, showsPendingStatus: showsPendingStatus
