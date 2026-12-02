@@ -713,7 +713,8 @@ struct TodaySourcePresentation: Identifiable, Sendable {
     init(post: Post) {
         self.post = post
         originalText = post.xStoredOriginalContent
-        chineseText = post.hasTranslation && !post.needsXTranslation ? post.displayContent : nil
+        chineseText = post.xOriginalChineseText
+            ?? (post.hasTranslation && !post.needsXTranslation ? post.displayContent : nil)
         reply = post.xReplyContext
         let sourceQuote = post.xQuotedPost
         quote = sourceQuote
@@ -792,8 +793,7 @@ struct TodayInlineSourceView: View {
             } else {
                 FeedReaderTranslationText(
                     original: source.originalText, chinese: chineseText, field: .body, isActive: allowsTranslation,
-                    sourceLanguageHint: source.post.sourceName == "X"
-                        ? XDeviceTranslation.declaredLanguage(source.post.meta?.lang) : nil
+                    sourceLanguageHint: source.post.xTranslationLanguageHint
                 )
                 .font(.body)
                 .foregroundStyle(TodayBriefStyle.ink)

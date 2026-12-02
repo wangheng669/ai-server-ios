@@ -746,7 +746,12 @@ struct Post: Codable, Identifiable, Hashable {
     var displayContent: String { htmlText(contentZH) ?? originalDisplayContent }
     var originalDisplayContent: String { htmlText(content) ?? clean(text) ?? clean(summary) ?? displayTitle }
     var xStoredOriginalContent: String {
-        [meta?.noteText, meta?.rawText, isChineseXSource ? contentZH : nil, originalDisplayContent]
+        // Only a source declared Chinese can carry a fuller original in content_zh.
+        let declaredChinese = sourceName == "X" && meta?.lang?.lowercased().hasPrefix("zh") == true
+        return xOriginalBody(chinese: declaredChinese ? contentZH : nil)
+    }
+    private func xOriginalBody(chinese: String? = nil) -> String {
+        [meta?.noteText, meta?.rawText, chinese, originalDisplayContent]
             .compactMap(clean)
             .max(by: { $0.count < $1.count }) ?? originalDisplayContent
     }
@@ -763,13 +768,22 @@ struct Post: Codable, Identifiable, Hashable {
         let sample = LocalTranslatedText.languageSample(xStoredOriginalContent)
         return !sample.unicodeScalars.contains(where: CharacterSet.letters.contains)
     }
-    var isChineseXSource: Bool {
-        sourceName == "X" && meta?.lang?.lowercased().hasPrefix("zh") == true
+    var xSourceLanguage: String? {
+        guard sourceName == "X" else { return nil }
+        return XTranslationInput.resolvedSourceLanguage(for: xOriginalBody(), declared: meta?.lang)
+    }
+    var xTranslationLanguageHint: String? {
+        guard let language = xSourceLanguage, !language.hasPrefix("zh") else { return nil }
+        return language
+    }
+    var xOriginalChineseText: String? {
+        guard xSourceLanguage?.hasPrefix("zh") == true else { return nil }
+        return LocalTranslatedText.chineseText(xStoredOriginalContent)
     }
     var hasTranslation: Bool { clean(contentZH) != nil && clean(contentZH) != clean(content) }
     var needsXTranslation: Bool {
         guard sourceName == "X", xTweetID != nil else { return false }
-        let language = meta?.lang?.lowercased()
+        let language = xSourceLanguage
         guard language?.hasPrefix("zh") != true else { return false }
         if language == nil {
             let original = xStoredOriginalContent
@@ -849,7 +863,7 @@ struct Post: Codable, Identifiable, Hashable {
 
     var xBodyTranslationInput: XTranslationInput? {
         guard needsXTranslation, !isXRetweetWrapper, let id = xTweetID else { return nil }
-        return .init(tweetID: id, original: xStoredOriginalContent, sourceLanguage: meta?.lang,
+        return .init(tweetID: id, original: xStoredOriginalContent, sourceLanguage: xSourceLanguage,
                      replyContext: xReplyContext?.text)
     }
 
