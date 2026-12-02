@@ -3187,9 +3187,22 @@ private struct TruthTimelineRow: View {
         date?.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)) ?? post.formattedTime
     }
 
+    private var videoAspectRatio: CGFloat {
+        guard let video = post.videos?.first,
+              let width = video.width, let height = video.height,
+              width > 0, height > 0 else { return 16 / 9 }
+        return CGFloat(width) / CGFloat(height)
+    }
+
+    private var videoPosterURL: URL? {
+        guard let poster = post.videoPoster,
+              poster != "https://truthsocial.com/icons/missing.png" else { return nil }
+        return MediaURL.image(poster)
+    }
+
     var body: some View {
-        let hasVideo = !(post.videos ?? []).isEmpty
-        let hasPreview = !post.feedImageURLs.isEmpty || post.previewURL != nil
+        let videoURL = post.videoURLs.first
+        let hasImagePreview = !post.feedImageURLs.isEmpty || (videoURL == nil && post.previewURL != nil)
         let isMediaOnly = post.isTruthMediaPlaceholder
         VStack(alignment: .leading, spacing: 6) {
             if let time {
@@ -3206,16 +3219,28 @@ private struct TruthTimelineRow: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if hasVideo {
+            if let videoURL {
+                let ratio = videoAspectRatio
+                let videoWidth = min(width, 360 * ratio)
+                XVideoPlayerView(
+                    url: videoURL,
+                    thumbnailURL: videoPosterURL,
+                    generatesThumbnailWhenMissing: false
+                )
+                .id(videoURL)
+                .frame(width: videoWidth, height: videoWidth / ratio)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .frame(maxWidth: .infinity)
+            } else if post.videos?.isEmpty == false {
                 sourceText { Label("视频帖", systemImage: "video") }
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-            } else if isMediaOnly, !hasPreview {
+            } else if isMediaOnly, !hasImagePreview {
                 sourceText { Label("图片帖", systemImage: "photo") }
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
-            if hasPreview {
+            if hasImagePreview {
                 PostMediaGrid(
                     post: post,
                     usesFeedSizedImages: true,
