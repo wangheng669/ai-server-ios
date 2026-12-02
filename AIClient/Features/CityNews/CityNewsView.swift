@@ -283,8 +283,9 @@ private struct CityObservationView: View {
     }
 
     private static func defaultSelection(for journey: CityRegionJourney) -> String? {
-        if journey.current.adcode == 440000 {
-            return journey.current.children.first(where: { $0.adcode == 440300 })?.id
+        if journey.current.adcode == 440000,
+           let shenzhen = journey.current.children.first(where: { $0.adcode == 440300 }) {
+            return shenzhen.id
         }
         return journey.selectedMapRegionID ?? journey.current.children.first?.id
     }
@@ -431,7 +432,13 @@ private struct CityObservationView: View {
             CityLoadFailure(title: "地区地图载入失败") { mapRetry += 1 }
         case let .loaded(features):
             ZStack(alignment: .bottomTrailing) {
-                CityAdministrativeMap(scope: scope, features: features, selectedRegionID: selected?.id, onSelect: select)
+                CityAdministrativeMap(
+                    scope: scope,
+                    features: features,
+                    selectedRegionID: selected?.id,
+                    drilldownRegionIDs: Set(journey.current.children.map(\.adcode)),
+                    onSelect: select
+                )
                 if !features.isEmpty {
                     Button { showsMap = true } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
@@ -787,6 +794,7 @@ private struct CityAdministrativeMap: View {
     let scope: CityRegion
     let features: [CityMapFeature]
     let selectedRegionID: String?
+    var drilldownRegionIDs: Set<Int> = []
     let onSelect: (CityRegion) -> Void
 
     var body: some View {
@@ -818,12 +826,13 @@ private struct CityAdministrativeMap: View {
                         .accessibilityHidden(true)
                     ForEach(features) { feature in
                         if let coordinate = feature.labelCoordinate, let region = regionByAdcode[feature.id] {
-                            mapLabel(feature.properties.name, selected: region.id == selectedRegionID)
-                                .frame(minWidth: region.id == selectedRegionID ? 68 : 36, minHeight: 30)
+                            let selected = region.id == selectedRegionID
+                            mapLabel(region, selected: selected)
+                                .frame(minWidth: selected ? 68 : 36, minHeight: 30)
                                 .position(projection.point(for: coordinate))
-                                .accessibilityLabel(region.id == selectedRegionID ? "\(region.name)，当前选择" : region.name)
-                                .accessibilityHint(region.id == selectedRegionID ? "再次轻点进入\(region.name)" : "选择\(region.name)")
-                                .accessibilityAddTraits(.isButton)
+                                .accessibilityLabel(region.name)
+                                .accessibilityHint(selectionHint(for: region, isSelected: selected))
+                                .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
                                 .accessibilityAction { onSelect(region) }
                         }
                     }
@@ -850,11 +859,18 @@ private struct CityAdministrativeMap: View {
         if let feature = nearest?.0, let region = regions[feature.id] { onSelect(region) }
     }
 
+    private func selectionHint(for region: CityRegion, isSelected: Bool) -> String {
+        guard isSelected else { return "选择\(region.name)" }
+        return drilldownRegionIDs.contains(region.adcode) ? "再次轻点进入\(region.name)" : ""
+    }
+
     @ViewBuilder
-    private func mapLabel(_ text: String, selected: Bool) -> some View {
-        let value = text.replacingOccurrences(of: "省", with: "").replacingOccurrences(of: "市", with: "")
+    private func mapLabel(_ region: CityRegion, selected: Bool) -> some View {
+        let name = region.name
+        let shortName = region.level != .district && (name.hasSuffix("省") || name.hasSuffix("市"))
+            ? String(name.dropLast()) : name
         if selected {
-            Label(value, systemImage: "mappin.circle.fill")
+            Label(shortName, systemImage: "mappin.circle.fill")
                 .font(.system(size: min(max(labelSize + 1, 10), 14), weight: .bold))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 10).padding(.vertical, 7)
@@ -864,7 +880,7 @@ private struct CityAdministrativeMap: View {
         } else {
             HStack(spacing: 3) {
                 Circle().fill(CityDesign.accent.opacity(0.76)).frame(width: 4, height: 4)
-                Text(value).font(.system(size: min(max(labelSize, 8), 12), weight: .semibold)).foregroundStyle(Color.primary.opacity(0.78))
+                Text(shortName).font(.system(size: min(max(labelSize, 8), 12), weight: .semibold)).foregroundStyle(Color.primary.opacity(0.78))
             }
             .padding(.horizontal, 3).padding(.vertical, 2)
             .background(CityDesign.mapBackground.opacity(0.68), in: Capsule())

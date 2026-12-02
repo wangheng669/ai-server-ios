@@ -453,7 +453,7 @@ final class MarketRealtimeClient {
     private func connect() {
         guard active, task == nil, let url = webSocketURL else { return }
         task = Task { [weak self] in
-            guard let self else { return }
+            guard let self, active, !Task.isCancelled else { return }
             let socket = URLSession.shared.webSocketTask(with: url)
             self.socket = socket
             socket.resume()
@@ -461,6 +461,7 @@ final class MarketRealtimeClient {
             do {
                 while active, !Task.isCancelled {
                     let message = try await socket.receive()
+                    guard self.socket === socket, !Task.isCancelled else { break }
                     let data: Data?
                     switch message {
                     case .data(let value): data = value
@@ -476,6 +477,7 @@ final class MarketRealtimeClient {
                 }
             } catch { }
             socket.cancel(with: .goingAway, reason: nil)
+            guard self.socket === socket else { return }
             self.socket = nil
             self.task = nil
             self.heartbeatTask?.cancel()

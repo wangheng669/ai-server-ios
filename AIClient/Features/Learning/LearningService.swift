@@ -30,7 +30,9 @@ struct LearningService {
     }
 
     func fetchTopic(id: String) async throws -> LearningTopic {
-        try await fetch(learningURL.appending(path: "topics").appending(path: id))
+        let topic: LearningTopic = try await fetch(learningURL.appending(path: "topics").appending(path: id))
+        guard topic.id == id, topic.detail != nil else { throw LearningError.invalidResponse }
+        return topic
     }
 
     func fetchBookshelf(onCached: (@MainActor (LearningBookshelf) -> Void)? = nil) async throws -> LearningBookshelf {

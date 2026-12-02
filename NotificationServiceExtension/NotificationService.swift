@@ -1,36 +1,50 @@
 import UserNotifications
 
 final class NotificationService: UNNotificationServiceExtension {
-    private var contentHandler: ((UNNotificationContent) -> Void)?
-    private var bestAttemptContent: UNMutableNotificationContent?
-    private var imageTask: URLSessionDataTask?
+    private struct Delivery {
+        let id: UUID
+        let original: UNNotificationContent
+        let handler: (UNNotificationContent) -> Void
+        var imageTask: URLSessionDataTask?
+    }
+
+    private let deliveryLock = NSLock()
+    private var pendingDelivery: Delivery?
 
     override func didReceive(
         _ request: UNNotificationRequest,
         withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void
     ) {
-        self.contentHandler = contentHandler
-        guard let content = request.content.mutableCopy() as? UNMutableNotificationContent else {
-            contentHandler(request.content)
-            return
+        let original = request.content
+        let id = UUID()
+        let previous = deliveryLock.withLock {
+            let previous = pendingDelivery
+            pendingDelivery = Delivery(id: id, original: original, handler: contentHandler)
+            return previous
         }
-        bestAttemptContent = content
+        if let previous {
+            previous.imageTask?.cancel()
+            previous.handler(previous.original)
+        }
 
-        guard let value = content.userInfo["image_url"] as? String,
+        guard let value = original.userInfo["image_url"] as? String,
               let url = URL(string: value),
               ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
-            finish(with: content)
+            finish(id: id, with: original)
             return
         }
 
         var urlRequest = URLRequest(url: url, timeoutInterval: 12)
         urlRequest.cachePolicy = .returnCacheDataElseLoad
-        imageTask = URLSession.shared.dataTask(with: urlRequest) { [weak self] data, response, _ in
-            guard let self, let data, !data.isEmpty else {
-                self?.finish(with: content)
+        let imageTask = URLSession.shared.dataTask(with: urlRequest) { [weak self] data, response, _ in
+            guard let self else { return }
+            guard let data, !data.isEmpty, let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode),
+                  let content = original.mutableCopy() as? UNMutableNotificationContent else {
+                finish(id: id, with: original)
                 return
             }
-            let fileExtension = (response?.mimeType == "image/png") ? "png" : "jpg"
+            let fileExtension = (http.mimeType == "image/png") ? "png" : "jpg"
             let fileURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent(UUID().uuidString)
                 .appendingPathExtension(fileExtension)
@@ -43,23 +57,37 @@ final class NotificationService: UNNotificationServiceExtension {
                 )
                 content.attachments = [attachment]
             } catch {
-                // The text notification remains useful when an image is unavailable.
+                try? FileManager.default.removeItem(at: fileURL)
             }
-            self.finish(with: content)
+            finish(id: id, with: content)
         }
-        imageTask?.resume()
+        let canStart = deliveryLock.withLock {
+            guard pendingDelivery?.id == id else { return false }
+            pendingDelivery?.imageTask = imageTask
+            return true
+        }
+        if canStart {
+            imageTask.resume()
+        } else {
+            imageTask.cancel()
+        }
     }
 
     override func serviceExtensionTimeWillExpire() {
-        imageTask?.cancel()
-        if let bestAttemptContent {
-            finish(with: bestAttemptContent)
-        }
+        guard let delivery = takeDelivery() else { return }
+        delivery.imageTask?.cancel()
+        delivery.handler(delivery.original)
     }
 
-    private func finish(with content: UNNotificationContent) {
-        guard let contentHandler else { return }
-        self.contentHandler = nil
-        contentHandler(content)
+    private func finish(id: UUID, with content: UNNotificationContent) {
+        takeDelivery(id: id)?.handler(content)
+    }
+
+    private func takeDelivery(id: UUID? = nil) -> Delivery? {
+        deliveryLock.withLock {
+            guard let delivery = pendingDelivery, id == nil || delivery.id == id else { return nil }
+            pendingDelivery = nil
+            return delivery
+        }
     }
 }
