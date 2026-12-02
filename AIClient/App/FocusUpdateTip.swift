@@ -120,7 +120,7 @@ struct FocusUpdateTip: View {
             let channel = entry.deletingLastPathComponent()
             while !Task.isCancelled {
                 await checkForUpdate(in: channel, installedOrder: installed.order)
-                do { try await Task.sleep(for: .seconds(300)) }
+                do { try await Task.sleep(for: .seconds(60)) }
                 catch { return }
             }
         }
