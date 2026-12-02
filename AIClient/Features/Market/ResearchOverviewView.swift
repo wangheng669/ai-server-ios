@@ -428,7 +428,7 @@ private struct ResearchGlobalMarketSnapshot: View {
     @ScaledMetric(relativeTo: .caption2) private var sparklineHeight: CGFloat = 16
 
     private static let tickers: [(title: String, symbol: String)] = [
-        ("欧洲 STOXX 50", "^STOXX50E"),
+        ("科创50", "000688.SS"),
         ("黄金", "GC1!"),
         ("比特币", "BINANCE:BTCUSDT")
     ]
