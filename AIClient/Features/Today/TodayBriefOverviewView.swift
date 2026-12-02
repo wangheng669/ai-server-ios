@@ -621,10 +621,16 @@ private struct TodayBriefDeck: View {
                         onClose: { reading = nil }
                     )
                 case let .activity(post):
-                    FeedPostSheetContent(
+                    let detail = FeedPostSheetContent(
                         post: post, model: feedModel, onClose: { reading = nil },
                         requiresStoredDetail: true, showsXTranslationsOnly: true
                     )
+                    if post.source == "x" {
+                        // Keep the opening height as the post and replies load.
+                        detail.appReadingContentHeight(nil)
+                    } else {
+                        detail
+                    }
                 }
             }
             .readingSheetPresentation()
