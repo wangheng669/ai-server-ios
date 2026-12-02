@@ -1848,6 +1848,7 @@ struct FeedPostSheetContent: View {
     var loadsStoredDetail = true
     var autoplaysYouTube = true
     var requiresStoredDetail = false
+    var showsXTranslationsOnly = false
 
     var body: some View {
         NavigationStack {
@@ -1862,7 +1863,8 @@ struct FeedPostSheetContent: View {
                     rssAvatarURL: rssDirectoryAvatarURL(for: post, feeds: model?.rssFeeds ?? []),
                     loadsStoredDetail: loadsStoredDetail,
                     autoplaysYouTube: autoplaysYouTube,
-                    requiresStoredDetail: requiresStoredDetail
+                    requiresStoredDetail: requiresStoredDetail,
+                    showsXTranslationsOnly: showsXTranslationsOnly
                 )
             }
         }

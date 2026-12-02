@@ -1271,6 +1271,7 @@ struct XReplyContextCard: View {
     let text: String
     var isDetail = false
     var isTimeline = false
+    var showsTranslationOnly = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1303,7 +1304,15 @@ struct XReplyContextCard: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if isDetail {
+            if showsTranslationOnly {
+                FeedReaderTranslationText(
+                    original: reply.text, chinese: reply.textZH, field: .reply, isActive: true,
+                    xTweetID: reply.id
+                )
+                .font(.system(size: 16))
+                .lineSpacing(3)
+                .textSelection(.enabled)
+            } else if isDetail {
                 XDetailContextText(text: text)
                     .textSelection(.enabled)
             }
