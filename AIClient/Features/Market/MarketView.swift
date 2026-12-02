@@ -952,7 +952,7 @@ private struct MarketInstrumentDetailView: View {
                 .foregroundStyle(ResearchDesign.accent)
             Group {
                 if let url = marketCompanyLogoURL(companyLogoPath) {
-                    MarketCachedLogoImage(url: url, size: size, fallback: AnyView(monogram))
+                    MarketCachedLogoImage(url: url, padding: size * 0.15, fallback: AnyView(monogram))
                 } else {
                     monogram
                 }
@@ -3092,10 +3092,6 @@ struct MarketInstrumentLogo: View {
     let path: String?
     var size: CGFloat = 40
 
-    var usesLocalArtwork: Bool {
-        symbol == "^VIX" || CommodityLogoKind(symbol: symbol) != nil
-    }
-
     @ViewBuilder
     var body: some View {
         if symbol == "^VIX" {
@@ -3189,22 +3185,32 @@ private struct CommodityLogo: View {
     }
 }
 
-private struct CompanyLogo: View {
+struct CompanyLogo: View {
     let name: String
     let path: String?
     var size: CGFloat = 40
+    var bundledMark: String?
+    var compact = false
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: size * 0.25)
+        let padding = size * (compact ? 0.06 : 0.15)
         Group {
-            if let logoURL {
-                MarketCachedLogoImage(url: logoURL, size: size, fallback: AnyView(fallback))
+            if let bundledMark {
+                Image(bundledMark)
+                    .resizable()
+                    .scaledToFit()
+                    .padding(padding)
+            } else if let logoURL = marketCompanyLogoURL(path) {
+                MarketCachedLogoImage(url: logoURL, padding: padding, fallback: AnyView(fallback))
             } else {
                 fallback
             }
         }
         .frame(width: size, height: size)
-        .background(Color.white, in: RoundedRectangle(cornerRadius: size * 0.25))
-        .overlay { RoundedRectangle(cornerRadius: size * 0.25).stroke(MarketStyle.divider, lineWidth: 0.5) }
+        .background(.white, in: shape)
+        .clipShape(shape)
+        .overlay { shape.strokeBorder(MarketStyle.divider.opacity(compact ? 0.55 : 1), lineWidth: 0.5) }
     }
 
     private var fallback: some View {
@@ -3212,10 +3218,6 @@ private struct CompanyLogo: View {
             .font(.system(size: max(8, size * 0.25), weight: .semibold, design: .rounded))
             .foregroundStyle(.secondary)
             .minimumScaleFactor(0.7)
-    }
-
-    private var logoURL: URL? {
-        marketCompanyLogoURL(path)
     }
 
 }
@@ -3266,7 +3268,7 @@ private final class MarketLogoImageCache {
 
 private struct MarketCachedLogoImage: View {
     let url: URL
-    let size: CGFloat
+    let padding: CGFloat
     let fallback: AnyView
     @State private var loadedImage: UIImage?
 
@@ -3276,7 +3278,7 @@ private struct MarketCachedLogoImage: View {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFit()
-                    .padding(size * 0.15)
+                    .padding(padding)
             } else {
                 fallback
             }

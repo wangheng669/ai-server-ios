@@ -538,7 +538,7 @@ private struct ResearchGlobalMarketSnapshot: View {
         lineButton("research-market-\(symbol)", action: { onOpenQuote(symbol) }) {
             columns {
                 HStack(spacing: 5) {
-                    ResearchInstrumentImage(symbol: symbol, name: title, size: 22, store: store)
+                    ResearchMarketImage(symbol: symbol, name: title, store: store)
                     rowTitle(title, detail: detail)
                     if trend.count > 1 {
                         ResearchSparkline(values: trend, color: tint)
@@ -689,17 +689,99 @@ private struct ResearchGlobalMarketSnapshot: View {
     }
 }
 
-private struct ResearchInstrumentImage: View {
+private struct ResearchMarketImage: View {
+    let symbol: String
+    let name: String
+    let store: MarketStore
+
+    private let size: CGFloat = 22
+
+    var body: some View {
+        Group {
+            if let flag {
+                emojiBadge(flag)
+            } else if let commodity = CommodityLogoKind(symbol: symbol) {
+                commodityBadge(commodity)
+            } else if symbol.hasPrefix("BINANCE:") {
+                ResearchCompanyImage(symbol: symbol, name: name, size: size, store: store)
+            } else {
+                ResearchPictogram(symbol: metricIcon, size: size)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private var flag: String? {
+        switch symbol {
+        case "^GSPC", "^NDX", "^DJI", "SPY", "QQQ", "DIA": "🇺🇸"
+        case "^HSI", "^HSTECH": "🇭🇰"
+        case "^N225", "^TOPX": "🇯🇵"
+        case "^KS11": "🇰🇷"
+        case "^STOXX50E": "🇪🇺"
+        case "^GDAXI": "🇩🇪"
+        case "^FTSE": "🇬🇧"
+        case "^FCHI": "🇫🇷"
+        case "THS:883418": "🇨🇳"
+        default: symbol.hasSuffix(".SS") || symbol.hasSuffix(".SZ") ? "🇨🇳" : nil
+        }
+    }
+
+    private var metricIcon: String {
+        switch symbol {
+        case "^VIX": "waveform.path"
+        case "^TNX", "JP10Y", "KR10Y": "building.columns.fill"
+        case "USDCNY", "USDJPY", "USDKRW": "arrow.left.arrow.right"
+        default: "chart.xyaxis.line"
+        }
+    }
+
+    private func emojiBadge(_ emoji: String) -> some View {
+        Text(emoji)
+            .font(.system(size: 14))
+            .frame(width: size, height: size)
+            .background(ResearchDesign.fill, in: RoundedRectangle(cornerRadius: size * 0.25))
+    }
+
+    @ViewBuilder
+    private func commodityBadge(_ commodity: CommodityLogoKind) -> some View {
+        switch commodity {
+        case .gold:
+            ResearchPictogram(symbol: "square.stack.3d.up.fill", size: size, tint: .brown)
+        case .silver:
+            ResearchPictogram(symbol: "square.stack.3d.up.fill", size: size, tint: .secondary)
+        case .crudeOil:
+            ResearchPictogram(symbol: "drop.fill", size: size)
+        case .copper:
+            ResearchPictogram(symbol: "hexagon.fill", size: size, tint: .orange)
+        case .naturalGas:
+            ResearchPictogram(symbol: "flame.fill", size: size, tint: .indigo)
+        case .corn:
+            ResearchPictogram(symbol: "leaf.fill", size: size, tint: .teal)
+        case .liveCattle, .feederCattle, .leanHogs:
+            emojiBadge(commodity.logoText)
+        }
+    }
+}
+
+private struct ResearchCompanyImage: View {
     let symbol: String
     let name: String
     let size: CGFloat
     let store: MarketStore
 
+    private var bundledMark: String? {
+        switch symbol {
+        case "600036.SS": "ResearchChinaMerchantsBank"
+        case "8306.T": "ResearchMUFG"
+        case "9984.T": "ResearchSoftBank"
+        default: nil
+        }
+    }
+
     var body: some View {
-        let logo = MarketInstrumentLogo(symbol: symbol, name: name, path: store.companyLogoPaths[symbol], size: size)
-        logo
+        CompanyLogo(name: name, path: store.companyLogoPaths[symbol], size: size, bundledMark: bundledMark, compact: true)
             .task(id: symbol) {
-                guard !logo.usesLocalArtwork else { return }
+                guard bundledMark == nil else { return }
                 await store.loadCompanyLogo(symbol: symbol, name: name)
             }
             .accessibilityHidden(true)
@@ -709,13 +791,14 @@ private struct ResearchInstrumentImage: View {
 private struct ResearchPictogram: View {
     let symbol: String
     let size: CGFloat
+    var tint = ResearchDesign.accent
 
     var body: some View {
         Image(systemName: symbol)
             .font(.system(size: size * 0.53, weight: .medium))
-            .foregroundStyle(ResearchDesign.accent)
+            .foregroundStyle(tint)
             .frame(width: size, height: size)
-            .background(ResearchDesign.selection, in: RoundedRectangle(cornerRadius: size * 0.25))
+            .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: size * 0.25))
             .accessibilityHidden(true)
     }
 }
@@ -1401,7 +1484,7 @@ private struct ResearchStockRow: View {
         let change = price?.changePercent.map(marketFormattedChangePercent)
         return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 5) {
-                ResearchInstrumentImage(symbol: entry.id, name: entry.stockName, size: 20, store: store)
+                ResearchCompanyImage(symbol: entry.id, name: entry.stockName, size: 20, store: store)
                 Text(entry.stockName)
                     .font(.footnote.weight(.semibold))
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
