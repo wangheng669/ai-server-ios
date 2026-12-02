@@ -7,6 +7,7 @@ struct PersonDetailSheet: View {
     let onClose: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var incomingEdge: Edge = .trailing
+    @State private var history = PersonDetailHistory()
 
     init(
         selectedPerson: Binding<SpecialPerson?>,
@@ -19,13 +20,17 @@ struct PersonDetailSheet: View {
     }
 
     var body: some View {
+        let person = selectedPerson.map { selection in
+            orderedPeople.first { $0.id == selection.id } ?? selection
+        }
         NavigationStack {
-            if let person = selectedPerson {
+            if let person {
+                let store = history.store(for: person, baseURL: ServerConfiguration.currentURL)
                 ZStack(alignment: .bottomTrailing) {
                     KnowledgePagePalette.canvas.ignoresSafeArea()
 
-                    PersonDetailPage(person: person, movePerson: movePerson)
-                        .id(person.id)
+                    PersonDetailPage(store: store, movePerson: movePerson)
+                        .id(ObjectIdentifier(store))
                         .transition(reduceMotion ? .opacity : personTransition)
 
                     HStack(spacing: 5) {
@@ -44,13 +49,14 @@ struct PersonDetailSheet: View {
 
             }
         }
-        .task(id: selectedPerson?.id) {
-            guard let selectedPerson else { return }
+        .task(id: person) {
+            guard let person else { return }
             await PeopleImagePreheater.preheatDetail(
-                for: selectedPerson,
+                for: person,
                 baseURL: ServerConfiguration.currentURL
             )
-            await preheatAdjacentPeople(around: selectedPerson)
+            guard !Task.isCancelled else { return }
+            await preheatAdjacentPeople(around: person)
         }
     }
 
@@ -160,29 +166,45 @@ private struct PersonDetailPage: View {
         let attempt: Int
     }
 
+    private struct SectionRequest: Equatable {
+        let section: PersonDetailSection
+        let attempt: Int
+    }
+
+    private struct NextPageRequest: Equatable {
+        let lastPostID: Int
+        let attempt: Int
+    }
+
     private static let articleSearchAnchor = "person-article-search"
 
-    let person: SpecialPerson
+    @Bindable var store: PersonDetailStore
     let movePerson: (Int) -> Void
+    private var person: SpecialPerson { store.person }
     @ObservedObject private var pushNotifications = PersonPushNotificationManager.shared
-    @State private var store = PersonDetailStore()
-    @State private var section: PersonDetailSection
+    @State private var sectionLoadAttempt = 0
+    @State private var articleListAttempt = 0
+    @State private var morePostsAttempt = 0
     @State private var selectedPost: Post?
     @State private var selectedArticle: ArticleSelection?
-    @State private var articleSearchText = ""
     @State private var articleSearchAttempt = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var articleSearchIsFocused: Bool
     @State private var selectedPhoto: PersonPhoto?
     @State private var presentedWikipediaEntity: WikipediaEntity?
+    #if DEBUG
+    @State private var didOpenPreview = false
+    #endif
 
-    init(person: SpecialPerson, movePerson: @escaping (Int) -> Void) {
-        self.person = person
+    init(store: PersonDetailStore, movePerson: @escaping (Int) -> Void) {
+        self.store = store
         self.movePerson = movePerson
-        _section = State(initialValue: person.topic == .history ? .profile : .posts)
     }
 
     var body: some View {
+        let request = SectionRequest(section: store.selectedSection, attempt: sectionLoadAttempt)
+        // Historical profiles discover the article tab from the same list the tab displays.
+        let articleRequest = person.topic == .history || store.selectedSection == .articles ? articleListAttempt : nil
         ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
@@ -245,15 +267,24 @@ private struct PersonDetailPage: View {
             WikipediaReaderView(entity: entity)
                 .wikipediaReaderPresentation()
         }
-        .task(id: person.id) {
-            await store.load(person: person)
+        .task(id: request) {
+            guard request.section == .posts || request.section == .discussions else { return }
+            await store.load(request.section)
+        }
+        .task(id: articleRequest) {
+            guard articleRequest != nil else { return }
+            await store.load(.articles)
+            guard !Task.isCancelled, store.selectedSection == .articles else { return }
+            if person.topic == .history, store.state(for: .articles) == .loaded, store.articles.isEmpty {
+                store.selectedSection = .profile
+                return
+            }
             #if DEBUG
-            if ProcessInfo.processInfo.arguments.contains("--article-detail-preview"),
+            if PersonDetailStore.previewsArticle, !didOpenPreview,
                let article = store.articles.dropFirst().first ?? store.articles.first {
-                section = .articles
+                didOpenPreview = true
                 selectedArticle = ArticleSelection(id: article.id, articles: store.articles)
             }
-
             #endif
         }
     }
@@ -393,18 +424,18 @@ private struct PersonDetailPage: View {
             HStack(spacing: 5) {
                 ForEach(detailSections) { item in
                     Button {
-                        section = item
+                        store.selectedSection = item
                         articleSearchIsFocused = false
                     } label: {
                         Label(item == .profile && person.topic == .history ? "生平" : item.title, systemImage: item.symbol)
                             .font(.subheadline.weight(.semibold))
                             .padding(.horizontal, 11)
                             .frame(minHeight: 44)
-                            .foregroundStyle(section == item ? .white : KnowledgePagePalette.accent)
-                            .background(section == item ? KnowledgePagePalette.hero : .clear, in: Capsule())
+                            .foregroundStyle(store.selectedSection == item ? .white : KnowledgePagePalette.accent)
+                            .background(store.selectedSection == item ? KnowledgePagePalette.hero : .clear, in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityAddTraits(section == item ? .isSelected : [])
+                    .accessibilityAddTraits(store.selectedSection == item ? .isSelected : [])
                 }
             }
             .padding(.horizontal, 20)
@@ -418,22 +449,25 @@ private struct PersonDetailPage: View {
     }
 
     private var detailSections: [PersonDetailSection] {
-        if person.topic == .history {
-            return store.articles.isEmpty && store.articlesError == nil
-                ? [.profile, .discussions] : [.profile, .articles, .discussions]
+        guard person.topic == .history else { return PersonDetailSection.allCases }
+        let offersArticles: Bool
+        switch store.state(for: .articles) {
+        case .loaded: offersArticles = !store.articles.isEmpty
+        case .failed: offersArticles = true
+        case .pending: offersArticles = store.selectedSection == .articles || articleListAttempt > 0
         }
-        return PersonDetailSection.allCases
+        return offersArticles ? [.profile, .articles, .discussions] : [.profile, .discussions]
     }
 
     @ViewBuilder
     private var sectionContent: some View {
-        switch section {
+        switch store.selectedSection {
         case .posts: ownPostsContent
         case .articles:
             let request = ArticleSearchRequest(query: normalizedArticleQuery, attempt: articleSearchAttempt)
             articlesContent
                 .task(id: request) {
-                    await store.searchArticles(personID: person.id, query: request.query)
+                    await store.searchArticles(query: request.query)
                 }
         case .discussions: relatedContent
         case .profile:
@@ -443,10 +477,10 @@ private struct PersonDetailPage: View {
 
     @ViewBuilder
     private var ownPostsContent: some View {
-        if store.isLoadingOwnPosts && store.ownPosts.isEmpty {
+        if store.state(for: .posts) == .pending {
             ContentLoadingPlaceholder(title: "正在载入动态")
-        } else if let error = store.ownPostsError, store.ownPosts.isEmpty {
-            personLoadFailure("动态载入失败", message: error) { await store.loadOwnPosts(for: person) }
+        } else if case let .failed(error) = store.state(for: .posts) {
+            personLoadFailure("动态载入失败", message: error) { sectionLoadAttempt += 1 }
                 .padding(.top, 36)
         } else if store.ownPosts.isEmpty {
             ContentUnavailableView(
@@ -461,7 +495,6 @@ private struct PersonDetailPage: View {
                 ForEach(store.ownPosts) { post in
                     let displayPost = store.postForDisplay(post)
                     PersonPostTimelineRow(post: displayPost) { selectedPost = displayPost }
-                        .task { await store.loadMoreOwnPostsIfNeeded(current: post, person: person) }
                 }
                 ownPostsPaginationStatus
             }
@@ -472,10 +505,10 @@ private struct PersonDetailPage: View {
 
     @ViewBuilder
     private var articlesContent: some View {
-        if store.isLoadingArticles && store.articles.isEmpty {
+        if store.state(for: .articles) == .pending {
             ContentLoadingPlaceholder(title: "正在载入文章")
-        } else if let error = store.articlesError, store.articles.isEmpty {
-            personLoadFailure("文章载入失败", message: error) { await store.loadArticles(for: person) }
+        } else if case let .failed(error) = store.state(for: .articles) {
+            personLoadFailure("文章载入失败", message: error) { articleListAttempt += 1 }
                 .padding(.top, 30)
         } else if store.articles.isEmpty {
             ContentUnavailableView(
@@ -490,12 +523,12 @@ private struct PersonDetailPage: View {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(KnowledgePagePalette.accent)
                         .accessibilityHidden(true)
-                    TextField("搜索标题、摘要和正文", text: $articleSearchText)
+                    TextField("搜索标题、摘要和正文", text: $store.articleSearchText)
                         .focused($articleSearchIsFocused)
                         .submitLabel(.search)
                         .onSubmit { articleSearchIsFocused = false }
-                    if !articleSearchText.isEmpty {
-                        Button("清除文章搜索", systemImage: "xmark.circle.fill") { articleSearchText = "" }
+                    if !store.articleSearchText.isEmpty {
+                        Button("清除文章搜索", systemImage: "xmark.circle.fill") { store.articleSearchText = "" }
                             .labelStyle(.iconOnly)
                             .buttonStyle(.plain)
                             .foregroundStyle(.secondary)
@@ -540,12 +573,13 @@ private struct PersonDetailPage: View {
     }
 
     private var normalizedArticleQuery: String {
-        articleSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        store.articleSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var isArticleSearchPending: Bool {
-        !normalizedArticleQuery.isEmpty &&
-            (store.articleSearchQuery != normalizedArticleQuery || store.articleSearchResults == nil || store.isSearchingArticles)
+        guard !normalizedArticleQuery.isEmpty else { return false }
+        if store.articleSearchQuery != normalizedArticleQuery { return true }
+        return store.articleSearchError == nil && (store.isSearchingArticles || store.articleSearchResults == nil)
     }
 
     private var filteredArticles: [PersonArticle] {
@@ -569,10 +603,10 @@ private struct PersonDetailPage: View {
 
     @ViewBuilder
     private var relatedContent: some View {
-        if store.isLoadingDiscussions && store.discussions.isEmpty {
+        if store.state(for: .discussions) == .pending {
             ContentLoadingPlaceholder(title: "正在查找相关动态")
-        } else if let error = store.discussionsError, store.discussions.isEmpty {
-            personLoadFailure("相关动态载入失败", message: error) { await store.loadDiscussions(for: person) }
+        } else if case let .failed(error) = store.state(for: .discussions) {
+            personLoadFailure("相关动态载入失败", message: error) { sectionLoadAttempt += 1 }
         } else if store.discussions.isEmpty {
             ContentUnavailableView("暂无相关动态", systemImage: "bubble.left.and.bubble.right")
         } else {
@@ -580,29 +614,37 @@ private struct PersonDetailPage: View {
         }
     }
 
-    private func personLoadFailure(_ title: String, message: String, retry: @escaping () async -> Void) -> some View {
+    private func personLoadFailure(_ title: String, message: String, retry: @escaping () -> Void) -> some View {
         ContentUnavailableView {
             Label(title, systemImage: "wifi.exclamationmark")
         } description: {
             Text(message)
         } actions: {
-            Button("重试") { Task { await retry() } }
+            Button("重试", action: retry)
         }
     }
 
     @ViewBuilder
     private var ownPostsPaginationStatus: some View {
-        if store.isLoadingMoreOwnPosts {
-            ProgressView("正在载入更多动态…")
-                .frame(maxWidth: .infinity)
-                .padding(20)
-        } else if store.canLoadMoreOwnPosts, let last = store.ownPosts.last {
-            Button(store.ownPostsLoadMoreError == nil ? "载入更多动态" : "加载失败，点按重试") {
-                Task { await store.loadMoreOwnPostsIfNeeded(current: last, person: person) }
+        if store.canLoadMoreOwnPosts, let last = store.ownPosts.last {
+            let request = NextPageRequest(lastPostID: last.id, attempt: morePostsAttempt)
+            VStack {
+                if store.isLoadingMoreOwnPosts {
+                    ProgressView("正在载入更多动态…")
+                        .frame(maxWidth: .infinity)
+                        .padding(20)
+                } else {
+                    Button(store.ownPostsLoadMoreError == nil ? "载入更多动态" : "加载失败，点按重试") {
+                        morePostsAttempt += 1
+                    }
+                    .font(.footnote)
+                    .frame(maxWidth: .infinity)
+                    .frame(minHeight: 44)
+                }
             }
-            .font(.footnote)
-            .frame(maxWidth: .infinity)
-            .frame(minHeight: 44)
+            .task(id: request) {
+                await store.loadMoreOwnPosts(after: request.lastPostID)
+            }
         } else if !store.canLoadMoreOwnPosts, !store.ownPosts.isEmpty {
             Text("已显示全部动态")
                 .font(.footnote)
@@ -866,7 +908,7 @@ private struct PersonRelatedPostRow: View {
 }
 
 
-private enum PersonDetailSection: String, CaseIterable, Identifiable {
+enum PersonDetailSection: String, CaseIterable, Identifiable {
     case posts, articles, discussions, profile
     var id: Self { self }
 
@@ -947,13 +989,51 @@ private struct PersonArticleRow: View {
 
 private struct PersonArticleDetailView: View {
     private struct ArticleRequest: Equatable {
-        let id: PersonArticle.ID
+        let summary: PersonArticle
         let retry: Int
     }
 
-    private enum ArticleLoadState {
-        case loaded(ArticleRequest, PersonArticle)
-        case failed(ArticleRequest, String)
+    private struct ReadingPage {
+        let summary: PersonArticle
+        let checkedAt: Date
+        let sourceName: String
+        let title: String
+        let metadata: String
+        let paragraphs: [String]
+        let canonicalURL: URL?
+
+        @concurrent
+        static func load(for summary: PersonArticle) async throws -> Self {
+            let article = try await PeopleService().article(id: summary.id)
+            try Task.checkCancellation()
+            guard article.id == summary.id, article.personID == summary.personID else {
+                throw PeopleServiceError.invalidResponse
+            }
+            let paragraphs: [String] = try article.displayContent.components(separatedBy: "\n").compactMap { line in
+                try Task.checkCancellation()
+                let text = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                return text.isEmpty ? nil : text
+            }
+            let metadata = [
+                article.publishedDateLabel,
+                article.readingMinutes > 0 ? "\(article.readingMinutes) 分钟阅读" : nil
+            ].compactMap { $0 }.joined(separator: " · ")
+            return Self(
+                summary: summary, checkedAt: .now, sourceName: article.sourceName,
+                title: displayTitle(article.displayTitle, firstParagraph: paragraphs.first),
+                metadata: metadata, paragraphs: paragraphs, canonicalURL: article.canonicalURL
+            )
+        }
+
+        private static func displayTitle(_ rawTitle: String, firstParagraph: String?) -> String {
+            let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard title == "-" || title.isEmpty else { return title }
+            let firstSentence = firstParagraph?
+                .components(separatedBy: CharacterSet(charactersIn: "。！？"))
+                .first?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return firstSentence.flatMap { $0.isEmpty ? nil : $0 } ?? "未命名文章"
+        }
     }
 
     let articles: [PersonArticle]
@@ -961,7 +1041,8 @@ private struct PersonArticleDetailView: View {
     @Environment(\.dismissAppModal) private var dismissModal
     @State private var currentIndex: Int
     @State private var retry = 0
-    @State private var loadState: ArticleLoadState?
+    @State private var recentPages: [ReadingPage] = []
+    @State private var failure: (request: ArticleRequest, message: String)?
     @GestureState private var horizontalOffset: CGFloat = 0
 
     init(articles: [PersonArticle], initialArticleID: PersonArticle.ID) {
@@ -974,21 +1055,30 @@ private struct PersonArticleDetailView: View {
     var body: some View {
         if articles.indices.contains(currentIndex) {
             let summary = articles[currentIndex]
-            let request = ArticleRequest(id: summary.id, retry: retry)
+            let request = ArticleRequest(summary: summary, retry: retry)
+            let page = recentPages.first { $0.summary == summary }
+            let errorMessage = failure?.request == request ? failure?.message : nil
             VStack(spacing: 0) {
                 Group {
-                    switch loadState {
-                    case let .loaded(loadedRequest, article) where loadedRequest == request:
-                        articleBody(article)
-                            .id(article.id)
-                    case let .failed(failedRequest, message) where failedRequest == request:
-                        failureView(message)
-                    default:
+                    if let page {
+                        articleBody(page)
+                            .id(summary.id)
+                    } else if let errorMessage {
+                        failureView(errorMessage)
+                    } else {
                         loadingView
                     }
                 }
                 .offset(x: horizontalOffset)
-                articlePager(url: summary.canonicalURL)
+                if page != nil, let errorMessage {
+                    HStack {
+                        Text(errorMessage).font(.footnote)
+                        Spacer()
+                        Button("重新加载") { retry += 1 }
+                    }
+                    .padding(.horizontal)
+                }
+                articlePager(url: page?.canonicalURL ?? summary.canonicalURL)
             }
             .background(KnowledgePagePalette.canvas)
             .toolbar(.hidden, for: .navigationBar)
@@ -1021,36 +1111,33 @@ private struct PersonArticleDetailView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func articleBody(_ article: PersonArticle) -> some View {
+    private func articleBody(_ page: ReadingPage) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 17) {
                 VStack(alignment: .leading, spacing: 9) {
-                    Label(article.sourceName, systemImage: "doc.text")
+                    Label(page.sourceName, systemImage: "doc.text")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(KnowledgePagePalette.accent)
-                    Text(displayTitle(for: article))
+                    Text(page.title)
                         .font(.largeTitle.weight(.bold))
                         .lineSpacing(3)
                         .accessibilityAddTraits(.isHeader)
-                    Text([
-                        article.publishedDateLabel,
-                        article.readingMinutes > 0 ? "\(article.readingMinutes) 分钟阅读" : nil
-                    ].compactMap { $0 }.joined(separator: " · "))
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    Text(page.metadata)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(14)
                 .background(KnowledgePagePalette.accent.opacity(0.08), in: .rect(cornerRadius: 14))
 
-                ForEach(Array(Self.paragraphs(from: article.displayContent).enumerated()), id: \.offset) { _, paragraph in
-                    Text(paragraph)
+                ForEach(page.paragraphs.indices, id: \.self) { index in
+                    Text(page.paragraphs[index])
                         .font(.body)
                         .lineSpacing(8)
                         .textSelection(.enabled)
                 }
 
-                if let url = article.canonicalURL {
+                if let url = page.canonicalURL {
                     Button { openURL(url) } label: {
                         HStack {
                             Label("英文原文", systemImage: "safari")
@@ -1142,41 +1229,28 @@ private struct PersonArticleDetailView: View {
     private var canGoBack: Bool { currentIndex > 0 }
 
     private func load(_ request: ArticleRequest) async {
-        loadState = nil
+        guard !Task.isCancelled else { return }
+        if failure != nil { failure = nil }
+        if let index = recentPages.firstIndex(where: { $0.summary == request.summary }),
+           Date.now.timeIntervalSince(recentPages[index].checkedAt) < 300 {
+            if index != 0 {
+                let visited = recentPages.remove(at: index)
+                recentPages.insert(visited, at: 0)
+            }
+            return
+        }
         do {
-            let article = try await PeopleService().article(id: request.id)
+            let page = try await ReadingPage.load(for: request.summary)
             try Task.checkCancellation()
-            guard article.id == request.id else { throw PeopleServiceError.invalidResponse }
-            loadState = .loaded(request, article)
+            recentPages.removeAll { $0.summary.id == request.summary.id }
+            recentPages.insert(page, at: 0)
+            if recentPages.count > 5 { recentPages.removeLast() }
         } catch is CancellationError {
             return
         } catch {
             guard !Task.isCancelled else { return }
-            loadState = .failed(request, NetworkErrorPresentation.message(for: error))
+            failure = (request, NetworkErrorPresentation.message(for: error))
         }
-    }
-
-    private static func paragraphs(from text: String) -> [String] {
-        text
-            .components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-    }
-
-    private func displayTitle(for article: PersonArticle) -> String {
-        let title = article.displayTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard title == "-" || title.isEmpty else { return title }
-        guard let firstParagraph = Self.paragraphs(from: article.displayContent).first else {
-            return "未命名文章"
-        }
-        let sentence = firstParagraph
-            .components(separatedBy: CharacterSet(charactersIn: "。！？"))
-            .first?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if let sentence, !sentence.isEmpty {
-            return sentence
-        }
-        return "未命名文章"
     }
 }
 

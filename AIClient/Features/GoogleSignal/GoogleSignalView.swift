@@ -19,7 +19,7 @@ struct CompanyNewsCompany: Codable, Identifiable, Equatable {
     let id: String
     let name: String
 }
-struct CompanyNewsPage: Codable {
+struct CompanyNewsPage: Codable, Equatable {
     let items: [CompanyNewsItem]
     let hasMore: Bool
     let nextCursor: String
@@ -120,12 +120,22 @@ private struct CompanyNewsDisplayList: Sendable {
     private var ids = Set<Int64>()
     private var urls = Set<String>()
     private var contents = Set<String>()
+    private var suppressedPageURLs = Set<String>()
+    private var suppressedPageContents = Set<String>()
 
     mutating func append(_ candidates: [CompanyNewsItem]) {
+        let isLaterPage = !items.isEmpty
         for item in candidates {
-            guard !ids.contains(item.id), item.sourceURL.isEmpty || !urls.contains(item.sourceURL) else { continue }
+            guard !ids.contains(item.id) else { continue }
+            if !item.sourceURL.isEmpty, urls.contains(item.sourceURL) {
+                if isLaterPage { suppressedPageURLs.insert(item.sourceURL) }
+                continue
+            }
             let content = item.displayContentIdentity
-            if let content, contents.contains(content) { continue }
+            if let content, contents.contains(content) {
+                if isLaterPage { suppressedPageContents.insert(content) }
+                continue
+            }
             ids.insert(item.id)
             if !item.sourceURL.isEmpty { urls.insert(item.sourceURL) }
             if let content { contents.insert(content) }
@@ -138,6 +148,28 @@ private struct CompanyNewsDisplayList: Sendable {
         return updated
     }
 
+    func replacingFirstPage(_ previous: Self, with revised: Self) -> Self? {
+        guard previous.items.elementsEqual(revised.items, by: { $0.id == $1.id }) else { return nil }
+        let addedURLs = revised.urls.subtracting(previous.urls)
+        let removedURLs = previous.urls.subtracting(revised.urls)
+        let addedContents = revised.contents.subtracting(previous.contents)
+        let removedContents = previous.contents.subtracting(revised.contents)
+        // A changed key can hide a later row or admit one that was previously suppressed.
+        guard addedURLs.isDisjoint(with: urls), removedURLs.isDisjoint(with: suppressedPageURLs),
+              addedContents.isDisjoint(with: contents), removedContents.isDisjoint(with: suppressedPageContents)
+        else { return nil }
+        var updated = self
+        if !addedURLs.isEmpty || !removedURLs.isEmpty {
+            updated.urls.subtract(removedURLs)
+            updated.urls.formUnion(addedURLs)
+        }
+        if !addedContents.isEmpty || !removedContents.isEmpty {
+            updated.contents.subtract(removedContents)
+            updated.contents.formUnion(addedContents)
+        }
+        updated.items.replaceSubrange(0..<previous.items.count, with: revised.items)
+        return updated
+    }
 }
 
 private struct CompanyNewsEnvelope<Value: Decodable>: Decodable { let success: Bool; let data: Value }
@@ -248,11 +280,41 @@ struct GoogleSignalView: View {
         let titles: [String]
     }
 
-    private struct ListSnapshot {
+    private struct FirstPage {
+        let page: CompanyNewsPage
         let list: CompanyNewsDisplayList
-        let loadedAt: Date
-        let hasMore: Bool
-        let cursor: String
+        let fetchedAt: Date
+    }
+
+    private struct ListSnapshot {
+        var firstPage: FirstPage
+        var list: CompanyNewsDisplayList
+        var checkedAt: Date
+        var nextCursor: String?
+        var didPaginate = false
+        var pendingUpdate: FirstPage?
+
+        init(first: FirstPage) {
+            firstPage = first
+            list = first.list
+            checkedAt = first.fetchedAt
+            nextCursor = first.page.hasMore && !first.page.nextCursor.isEmpty ? first.page.nextCursor : nil
+        }
+
+        mutating func applyRevision(_ revised: FirstPage) -> Bool {
+            let previous = firstPage.page
+            guard previous.hasMore == revised.page.hasMore, previous.nextCursor == revised.page.nextCursor,
+                  previous.items.elementsEqual(revised.page.items, by: { $0.id == $1.id }),
+                  let updated = list.replacingFirstPage(firstPage.list, with: revised.list) else { return false }
+            firstPage = revised
+            list = updated
+            pendingUpdate = nil
+            return true
+        }
+    }
+
+    private enum LoadIntent {
+        case activate, retry, refresh, more
     }
 
     let sentiment: GoogleSignalSentimentFilter
@@ -261,33 +323,29 @@ struct GoogleSignalView: View {
     @State private var catalogLoaded = false
     @State private var catalogError: String?
     @State private var company = ""
-    @State private var displayList = CompanyNewsDisplayList()
+    @State private var loaded: ListSnapshot?
     @State private var selected: CompanyNewsRow?
     @State private var titleBatch: TitleBatch?
     @State private var loadingFilter: Filter?
-    @State private var loadingMore = false
-    @State private var hasMore = false
-    @State private var cursor = ""
+    @State private var paginationRequest: Task<Void, Never>?
+    @State private var latestScrollID = 0
     @State private var error: String?
     @State private var generation = 0
     @State private var retry = 0
     @State private var catalogRetry = 0
     @State private var loadedFilter: Filter?
-    @State private var paginationFailed = false
-    @State private var loadedAt: Date?
+    @State private var paginationError: String?
     @State private var lastRequestRetry = 0
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.rootTabIsActive) private var rootTabIsActive
     private var filter: Filter { Filter(company: company, sentiment: sentiment) }
     private var isActive: Bool { rootTabIsActive && scenePhase == .active }
     private var requestKey: RequestKey { RequestKey(isActive: isActive, filter: filter, retry: retry) }
-    private var items: [CompanyNewsRow] {
-        loadedFilter == filter ? displayList.items : snapshots[filter]?.list.items ?? []
-    }
+    private var visible: ListSnapshot? { loadedFilter == filter ? loaded : snapshots[filter] }
+    private var items: [CompanyNewsRow] { visible?.list.items ?? [] }
     private var paginationTaskCursor: String? {
-        guard isActive, loadingFilter == nil, loadedFilter == filter,
-              hasMore, !paginationFailed, error == nil else { return nil }
-        return cursor
+        guard isActive, loadingFilter == nil, loadedFilter == filter, paginationError == nil else { return nil }
+        return loaded?.nextCursor
     }
 
     var body: some View {
@@ -300,6 +358,7 @@ struct GoogleSignalView: View {
                                 Button {
                                     guard company != entry.id else { return }
                                     error = nil
+                                    paginationError = nil
                                     UserDefaults.standard.set(entry.id, forKey: companyPreference)
                                     company = entry.id
                                 } label: {
@@ -344,23 +403,20 @@ struct GoogleSignalView: View {
                         if let error {
                             InlineActionNotice(
                                 message: error,
-                                retry: {
-                                    if paginationFailed { Task { await load(reset: false) } }
-                                    else { retry += 1 }
-                                },
+                                retry: { retry += 1 },
                                 dismiss: items.isEmpty ? nil : { self.error = nil }
                             )
                             .padding(.horizontal, 18)
                             .padding(.vertical, 8)
                         }
-                        if loadingFilter == filter && !items.isEmpty {
+                        if loadingFilter == filter && !items.isEmpty && visible?.didPaginate != true {
                             Text("正在更新资讯")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 18)
                                 .padding(.vertical, 8)
                         }
-                        if items.isEmpty && error == nil && catalogLoaded && catalogError == nil {
+                        if items.isEmpty && visible?.nextCursor == nil && error == nil && catalogLoaded && catalogError == nil {
                             ContentUnavailableView("暂无相关资讯", systemImage: "newspaper", description: Text("新内容完成分析后会出现在这里"))
                         }
                         ForEach(items) { row in
@@ -380,36 +436,57 @@ struct GoogleSignalView: View {
                             .accessibilityIdentifier("signal-news-\(row.id)")
                             Divider().padding(.leading, 18)
                         }
-                        if !items.isEmpty || hasMore {
-                            if paginationFailed && error == nil {
-                                Button(loadingMore ? "正在载入更多资讯" : "重试载入更多") {
-                                    Task { await load(reset: false) }
+                        if let paginationError, loadedFilter == filter {
+                            VStack(spacing: 4) {
+                                Text(paginationError).foregroundStyle(.secondary)
+                                Button(action: requestMore) {
+                                    Text(paginationRequest != nil ? "正在载入更多资讯" : "重试载入更多")
+                                        .frame(maxWidth: .infinity, minHeight: 44)
+                                        .contentShape(Rectangle())
                                 }
-                                .font(.caption)
-                                .disabled(loadingMore)
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                            } else {
-                                Text(error != nil ? "资讯载入失败" : hasMore ? "正在载入更多资讯" : "已显示全部资讯")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity, minHeight: 44)
-                                    .accessibilityIdentifier("signal-pagination-footer")
-                                    .accessibilityValue("\(items.count)")
-                                    .task(id: paginationTaskCursor) {
-                                        guard paginationTaskCursor != nil else { return }
-                                        await load(reset: false)
-                                    }
+                                .disabled(paginationRequest != nil || loadingFilter != nil)
                             }
+                            .font(.caption)
+                            .frame(maxWidth: .infinity)
+                            .accessibilityIdentifier("signal-pagination-retry")
+                        } else if !items.isEmpty || visible?.nextCursor != nil {
+                            Text(visible?.nextCursor != nil ? "正在载入更多资讯" : "已显示全部资讯")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .accessibilityIdentifier("signal-pagination-footer")
+                                .accessibilityValue("\(items.count)")
+                                .task(id: paginationTaskCursor) {
+                                    guard !Task.isCancelled, paginationTaskCursor != nil else { return }
+                                    requestMore()
+                                }
                         }
                     }.padding(.bottom, 100)
                 }
                 .id(filter)
+                .id(latestScrollID)
                 .accessibilityIdentifier("signal-news-list")
-                .refreshable { await load(reset: true, force: true) }
+                .refreshable { await load(.refresh) }
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if loadedFilter == filter, loaded?.pendingUpdate != nil {
+                        Button { showPendingUpdate() } label: {
+                            Label("资讯已更新，查看最新", systemImage: "arrow.up")
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 44)
+                                .background(.regularMaterial, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 4)
+                    }
+                }
             }
         }
         .appSheet(item: $selected) { row in CompanyNewsDetail(row: row, companies: companies) }
-        .onChange(of: sentiment) { _, _ in error = nil }
+        .onChange(of: sentiment) { _, _ in
+            error = nil
+            paginationError = nil
+        }
         .task(id: "\(isActive)-\(catalogRetry)") {
             guard isActive else { return }
             let service = GoogleSignalService()
@@ -436,9 +513,13 @@ struct GoogleSignalView: View {
             await FeedTranslationCache.shared.pretranslate(titleBatch.titles)
         }
         .task(id: requestKey) {
-            guard isActive, !company.isEmpty else { return }
-            await load(reset: true, force: retry != lastRequestRetry)
+            guard isActive, !company.isEmpty else {
+                invalidateRequests()
+                return
+            }
+            await load(retry != lastRequestRetry ? .retry : .activate)
         }
+        .onDisappear { invalidateRequests() }
     }
     private var companyPreference: String { ServerConfiguration.currentURL.absoluteString + "|signal-company" }
 
@@ -449,91 +530,166 @@ struct GoogleSignalView: View {
         company = catalog.first(where: { $0.id == preferred })?.id ?? catalog.first?.id ?? ""
     }
 
-    @MainActor private func load(reset: Bool, force: Bool = false) async {
+    private func remember(_ snapshot: ListSnapshot, for requestedFilter: Filter) {
+        loaded = snapshot
+        loadedFilter = requestedFilter
+        if snapshot.list.items.count <= 60 {
+            snapshots[requestedFilter] = snapshot
+            if snapshots.count > 6,
+               let oldest = snapshots.filter({ $0.key != requestedFilter }).min(by: { $0.value.checkedAt < $1.value.checkedAt }) {
+                snapshots.removeValue(forKey: oldest.key)
+            }
+        } else if var saved = snapshots[requestedFilter] {
+            if saved.firstPage.page != snapshot.firstPage.page, !saved.applyRevision(snapshot.firstPage) {
+                saved = ListSnapshot(first: snapshot.firstPage)
+            }
+            saved.checkedAt = snapshot.checkedAt
+            saved.pendingUpdate = snapshot.pendingUpdate
+            snapshots[requestedFilter] = saved
+        }
+    }
+
+    private func prepareTitles(_ rows: ArraySlice<CompanyNewsRow>, for requestedFilter: Filter) {
+        if #available(iOS 26.0, *) {
+            let titles = rows.prefix(12).filter { !$0.usesXBodyForTitle }.map(\.item.displayTitle)
+            titleBatch = titles.isEmpty ? nil : TitleBatch(filter: requestedFilter, titles: titles)
+        }
+    }
+
+    private func invalidateRequests() {
+        generation += 1
+        paginationRequest?.cancel()
+        paginationRequest = nil
+        loadingFilter = nil
+    }
+
+    private func requestMore() {
+        guard paginationRequest == nil, isActive, loadedFilter == filter,
+              loaded?.nextCursor != nil, loadingFilter == nil else { return }
+        let current = generation
+        paginationRequest = Task { @MainActor in
+            await load(.more)
+            if generation == current { paginationRequest = nil }
+        }
+    }
+
+    private func showPendingUpdate() {
+        guard loadedFilter == filter, let loaded, let first = loaded.pendingUpdate else { return }
+        invalidateRequests()
+        paginationError = nil
+        var replacement = ListSnapshot(first: first)
+        replacement.checkedAt = loaded.checkedAt
+        remember(replacement, for: filter)
+        prepareTitles(first.list.items[...], for: filter)
+        latestScrollID += 1
+    }
+
+    @MainActor private func load(_ intent: LoadIntent) async {
         let requestedFilter = filter
         guard isActive, !Task.isCancelled, !requestedFilter.company.isEmpty else { return }
-        if reset {
-            if !force, loadedFilter == requestedFilter, let loadedAt, Date().timeIntervalSince(loadedAt) < 60 { return }
-            lastRequestRetry = retry
-            generation += 1
-            loadingFilter = requestedFilter
-            loadingMore = false
-            error = nil
-            paginationFailed = false
-            if loadedFilter != requestedFilter {
-                let saved = snapshots[requestedFilter]
-                displayList = saved?.list ?? CompanyNewsDisplayList()
-                loadedFilter = saved == nil ? nil : requestedFilter
-                loadedAt = saved?.loadedAt
-                hasMore = saved?.hasMore ?? false
-                cursor = saved?.cursor ?? ""
-                if !force, let saved, Date().timeIntervalSince(saved.loadedAt) < 60 {
-                    loadingFilter = nil
-                    return
-                }
-            }
+        let more = intent == .more
+        let requestedCursor: String?
+        if more {
+            guard loadedFilter == requestedFilter, let cursor = loaded?.nextCursor, loadingFilter == nil else { return }
+            requestedCursor = cursor
         } else {
-            guard loadedFilter == requestedFilter, hasMore, !cursor.isEmpty,
-                  loadingFilter == nil, !loadingMore else { return }
-            loadingMore = true
+            requestedCursor = nil
+            if intent == .activate, error == nil, loadedFilter == requestedFilter,
+               let loaded, Date().timeIntervalSince(loaded.checkedAt) < 60 { return }
+            invalidateRequests()
+            lastRequestRetry = retry
             error = nil
+            if loadedFilter != requestedFilter {
+                loaded = snapshots[requestedFilter]
+                loadedFilter = loaded == nil ? nil : requestedFilter
+                paginationError = nil
+                if intent == .activate, let loaded, Date().timeIntervalSince(loaded.checkedAt) < 60 { return }
+            }
+            loadingFilter = requestedFilter
         }
         let current = generation
-        let requestedCursor = reset ? nil : cursor
         defer {
-            if current == generation {
-                if reset { loadingFilter = nil }
-                else { loadingMore = false }
-            }
+            if !more, current == generation { loadingFilter = nil }
+        }
+        func canPublish() -> Bool {
+            !Task.isCancelled && isActive && current == generation && requestedFilter == filter
         }
         do {
             let service = GoogleSignalService()
             let key = try service.newsURL(company: requestedFilter.company, sentiment: requestedFilter.sentiment).absoluteString
             async let network = service.fetchNews(
-                company: requestedFilter.company,
-                sentiment: requestedFilter.sentiment,
-                cursor: requestedCursor,
-                refresh: force
+                company: requestedFilter.company, sentiment: requestedFilter.sentiment, cursor: requestedCursor,
+                refresh: intent == .refresh || intent == .retry
             )
-            if reset, loadedFilter != requestedFilter,
+            if !more, loaded == nil,
                let saved = await DisplaySnapshotCache.pages.load(CompanyNewsPage.self, key: key, maximumAge: 86400) {
-                let restored = await CompanyNewsDisplayList().appending(saved.value.items)
-                guard !Task.isCancelled, isActive, current == generation, requestedFilter == filter else { return }
-                displayList = restored
+                let list = await CompanyNewsDisplayList().appending(saved.value.items)
+                guard canPublish() else { return }
+                loaded = ListSnapshot(first: FirstPage(page: saved.value, list: list, fetchedAt: saved.savedAt))
                 loadedFilter = requestedFilter
-                loadedAt = saved.savedAt
-                cursor = saved.value.nextCursor
-                hasMore = saved.value.hasMore && !cursor.isEmpty
             }
             let page = try await network
-            guard !Task.isCancelled, isActive, current == generation, requestedFilter == filter else { return }
-            let previousListCount = reset ? 0 : displayList.items.count
-            let prepared = await (reset ? CompanyNewsDisplayList() : displayList).appending(page.items)
-            guard !Task.isCancelled, isActive, current == generation, requestedFilter == filter else { return }
-            displayList = prepared
-            if #available(iOS 26.0, *) {
-                let titles = prepared.items.dropFirst(previousListCount).prefix(12)
-                    .filter { !$0.usesXBodyForTitle }.map(\.item.displayTitle)
-                titleBatch = titles.isEmpty ? nil : TitleBatch(filter: requestedFilter, titles: titles)
+            guard canPublish() else { return }
+            if more {
+                guard var snapshot = loaded else { return }
+                let count = snapshot.list.items.count
+                snapshot.list = await snapshot.list.appending(page.items)
+                guard canPublish() else { return }
+                snapshot.didPaginate = true
+                snapshot.nextCursor = page.hasMore && !page.nextCursor.isEmpty && page.nextCursor != requestedCursor
+                    ? page.nextCursor : nil
+                paginationError = nil
+                remember(snapshot, for: requestedFilter)
+                prepareTitles(snapshot.list.items.dropFirst(count), for: requestedFilter)
+                return
             }
-            loadedFilter = requestedFilter
-            if reset { loadedAt = Date() }
-            paginationFailed = false
-            cursor = page.nextCursor
-            hasMore = page.hasMore && !cursor.isEmpty && cursor != requestedCursor
-            error = nil
-            if let loadedAt, reset || prepared.items.count <= 60 {
-                snapshots[requestedFilter] = ListSnapshot(list: prepared, loadedAt: loadedAt, hasMore: hasMore, cursor: cursor)
-                if snapshots.count > 6,
-                   let oldest = snapshots.filter({ $0.key != requestedFilter }).min(by: { $0.value.loadedAt < $1.value.loadedAt }) {
-                    snapshots.removeValue(forKey: oldest.key)
+
+            let now = Date()
+            if var snapshot = loaded, snapshot.didPaginate,
+               !page.items.isEmpty, page.hasMore, !page.nextCursor.isEmpty {
+                if page == snapshot.firstPage.page {
+                    snapshot.pendingUpdate = nil
+                } else {
+                    let first: FirstPage
+                    if let pending = snapshot.pendingUpdate, pending.page == page {
+                        first = pending
+                    } else {
+                        let list = await CompanyNewsDisplayList().appending(page.items)
+                        guard canPublish() else { return }
+                        first = FirstPage(page: page, list: list, fetchedAt: now)
+                    }
+                    let previous = snapshot.firstPage.list
+                    if snapshot.applyRevision(first) {
+                        let changedTitles = zip(previous.items, first.list.items).compactMap { old, new -> CompanyNewsRow? in
+                            guard !new.usesXBodyForTitle,
+                                  old.usesXBodyForTitle || old.item.displayTitle != new.item.displayTitle else { return nil }
+                            return new
+                        }
+                        if !changedTitles.isEmpty { prepareTitles(changedTitles[...], for: requestedFilter) }
+                    } else if intent == .refresh {
+                        snapshot = ListSnapshot(first: first)
+                        paginationError = nil
+                        prepareTitles(first.list.items[...], for: requestedFilter)
+                    } else {
+                        snapshot.pendingUpdate = first
+                    }
                 }
+                snapshot.checkedAt = now
+                remember(snapshot, for: requestedFilter)
+            } else {
+                let list = await CompanyNewsDisplayList().appending(page.items)
+                guard canPublish() else { return }
+                let first = FirstPage(page: page, list: list, fetchedAt: now)
+                remember(ListSnapshot(first: first), for: requestedFilter)
+                paginationError = nil
+                prepareTitles(list.items[...], for: requestedFilter)
             }
-            if reset { await DisplaySnapshotCache.pages.save(page, key: key, at: Date()) }
+            await DisplaySnapshotCache.pages.save(page, key: key, at: now)
         } catch {
-            guard !Task.isCancelled, isActive, current == generation, requestedFilter == filter else { return }
-            self.error = "资讯读取失败。\(NetworkErrorPresentation.message(for: error))"
-            paginationFailed = !reset
+            guard canPublish() else { return }
+            let message = NetworkErrorPresentation.message(for: error)
+            if more { paginationError = "更多资讯读取失败。\(message)" }
+            else { self.error = "资讯读取失败。\(message)" }
         }
     }
 }

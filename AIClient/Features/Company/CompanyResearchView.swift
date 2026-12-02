@@ -116,6 +116,27 @@ struct CompanyResearchFinancialPeriod: Decodable, Hashable, Identifiable {
     let source: CompanyResearchSource?
 
     var id: String { period }
+
+    private var quarterIndex: Int? {
+        let parts = period.split(separator: " ")
+        guard parts.count == 2, let year = companyReportYear(parts[0]),
+              parts[1].count == 2, parts[1].first == "Q",
+              let quarter = Int(parts[1].dropFirst()), (1...4).contains(quarter) else { return nil }
+        return year * 4 + quarter
+    }
+
+    fileprivate func precedesQuarter(_ next: Self) -> Bool {
+        guard period.hasPrefix("FY") == next.period.hasPrefix("FY"),
+              let earlier = quarterIndex, let later = next.quarterIndex else { return false }
+        return later - earlier == 1
+    }
+}
+
+private func companyReportYear(_ label: Substring) -> Int? {
+    let digits = label.hasPrefix("FY") ? label.dropFirst(2) : label
+    guard digits.count == 4 || (label.hasPrefix("FY") && digits.count == 2),
+          digits.allSatisfy(\.isNumber), let year = Int(digits) else { return nil }
+    return digits.count == 2 ? 2000 + year : year
 }
 
 struct CompanyResearchFinancialYear: Decodable, Hashable, Identifiable {
@@ -126,6 +147,12 @@ struct CompanyResearchFinancialYear: Decodable, Hashable, Identifiable {
     let source: CompanyResearchSource?
 
     var id: String { year }
+
+    fileprivate func precedesYear(_ next: Self) -> Bool {
+        guard year.hasPrefix("FY") == next.year.hasPrefix("FY"),
+              let earlier = companyReportYear(year[...]), let later = companyReportYear(next.year[...]) else { return false }
+        return later - earlier == 1
+    }
 }
 
 struct CompanyResearchMarket: Decodable, Hashable {
@@ -200,19 +227,26 @@ struct CompanyResearchService {
         let url = baseURL.appending(path: "api/ios/v1/market/company-research")
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-        let usesSnapshot = onCached != nil && session === URLSession.shared
+        let usesSnapshot = session === URLSession.shared
         let key = "verified-disclosures:" + url.absoluteString
         let preparedRequest = request
         async let reply = session.data(for: preparedRequest)
+        var restored: (data: Data, page: CompanyResearchPayload)?
         if usesSnapshot, let onCached,
            let saved = await DisplaySnapshotCache.companies.load(Data.self, key: key, maximumAge: 2 * 86_400),
            let cached = try? decode(saved.value), !cached.companies.isEmpty {
             try Task.checkCancellation()
+            restored = (saved.value, cached)
             await onCached(cached)
         }
         let (data, response) = try await reply
+        try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw URLError(.badServerResponse)
+        }
+        if let restored, restored.data == data {
+            await DisplaySnapshotCache.companies.save(data, key: key, at: Date(), minimumInterval: 300)
+            return restored.page
         }
         let value = try decode(data)
         if usesSnapshot {
@@ -278,10 +312,14 @@ final class CompanyResearchStore: ObservableObject {
             loadTask = nil
         }
         do {
-            let payload = try await fetch { cached in
-                guard self.companies.isEmpty else { return }
-                self.isShowingSavedCompanies = true
-                self.companies = cached.companies
+            let payload: CompanyResearchPayload
+            if companies.isEmpty && lastLoadedAt == nil {
+                payload = try await fetch { cached in
+                    self.isShowingSavedCompanies = true
+                    self.companies = cached.companies
+                }
+            } else {
+                payload = try await fetch(nil)
             }
             try Task.checkCancellation()
             companies = payload.companies
@@ -384,32 +422,16 @@ struct CompanyResearchView: View {
                 .appPresentationCornerRadius(28)
             }
         }
-        .task(id: rootTabIsActive) {
-            guard rootTabIsActive else { return }
+        .task(id: rootTabIsActive && scenePhase == .active) {
+            guard rootTabIsActive, scenePhase == .active else { return }
             await store.loadIfNeeded()
-        }
-        .onChange(of: scenePhase) { _, phase in
-            guard rootTabIsActive, phase == .active else { return }
-            Task { await store.loadIfNeeded() }
         }
     }
 
     private var companyHub: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
-                if let error = store.errorMessage {
-                    Button {
-                        Task { await store.load(force: true) }
-                    } label: {
-                        Label("\(error) · 重试", systemImage: "arrow.clockwise")
-                    }
-                    .font(.caption)
-                } else if store.isShowingSavedCompanies {
-                    Text(store.isLoading ? "已显示上次保存的公司数据 · 正在更新" : "已显示上次保存的公司数据")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("company-saved-content")
-                }
+                refreshStatus
                 ForEach(store.companies) { company in
                     companyHubCard(company)
                 }
@@ -424,6 +446,24 @@ struct CompanyResearchView: View {
         .accessibilityIdentifier("company-home")
         .appSheet(item: $hubValuation) { route in
             valuationHistorySheet(route)
+        }
+    }
+
+    @ViewBuilder private var refreshStatus: some View {
+        if store.isShowingSavedCompanies {
+            Text(store.isLoading ? "已显示上次保存的公司数据 · 正在更新" : "已显示上次保存的公司数据")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("company-saved-content")
+        }
+        if let error = store.errorMessage {
+            Button {
+                Task { await store.load(force: true) }
+            } label: {
+                Label("\(error) · 重试", systemImage: "arrow.clockwise")
+                    .font(.footnote)
+                    .frame(minHeight: 44)
+            }
         }
     }
 
@@ -513,6 +553,7 @@ struct CompanyResearchView: View {
     private func companyPage(_ company: CompanyResearchProfile) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
+                refreshStatus
                 hero(company)
                 sectionTabs(company)
                 selectedSectionContent(company)
@@ -560,7 +601,7 @@ struct CompanyResearchView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Text("\((store.companies.firstIndex(of: company) ?? 0) + 1)/\(store.companies.count)")
+                Text("\((store.companies.firstIndex { $0.id == company.id } ?? 0) + 1)/\(store.companies.count)")
                     .font(.subheadline.monospacedDigit())
             }
             .padding(.horizontal, 6)
@@ -1001,8 +1042,11 @@ struct CompanyResearchView: View {
     }
 
     private func financialSection(_ company: CompanyResearchProfile) -> some View {
-        let periods = financialRange.periods(in: company.financials)
-        let source = financialRange == .annual
+        let ranges = financialRanges(for: company)
+        let range = ranges.contains(financialRange) ? financialRange : ranges.first ?? .annual
+        let periods = range.periods(in: company.financials)
+        let chartPeriods = displayedFinancialPeriods(company, range: range)
+        let source = range == .annual
             ? company.financials.years.last?.source ?? company.financials.source
             : periods.last?.source ?? company.financials.source
         return VStack(alignment: .leading, spacing: 16) {
@@ -1018,15 +1062,18 @@ struct CompanyResearchView: View {
                     .background(Color.secondary.opacity(0.08), in: Capsule())
             }
 
-            Picker("财报周期", selection: $financialRange) {
-                ForEach(financialRanges(for: company), id: \.self) { range in
-                    Text(range.label).tag(range)
+            Picker("财报周期", selection: Binding(get: { range }, set: { financialRange = $0 })) {
+                ForEach(ranges, id: \.self) { option in
+                    Text(option.label).tag(option)
                 }
             }
             .pickerStyle(.segmented)
+            .onChange(of: range, initial: true) { _, valid in
+                if financialRange != valid { financialRange = valid }
+            }
 
             Chart {
-                ForEach(displayedFinancialPeriods(company)) { item in
+                ForEach(chartPeriods) { item in
                     if let revenue = item.revenue {
                         BarMark(x: .value("周期", item.period), y: .value("金额", revenue))
                             .foregroundStyle(item.isForecast ? Color.orange.opacity(0.28) : companyAccent(company).opacity(0.18))
@@ -1058,7 +1105,7 @@ struct CompanyResearchView: View {
                     .foregroundStyle(companyAccent(company).opacity(0.38))
                 Label("净利润", systemImage: "square.fill")
                     .foregroundStyle(companyAccent(company))
-                if hasForecast(company) {
+                if chartPeriods.contains(where: \.isForecast) {
                     Label("预测", systemImage: "square.fill")
                         .foregroundStyle(.orange)
                 }
@@ -1068,13 +1115,14 @@ struct CompanyResearchView: View {
 
             if let latest = periods.last {
                 Divider()
-                Text("最新\(financialRange.label) · \(latest.period)")
+                Text("最新\(range.label) · \(latest.period)")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                if financialRange == .quarterly, let previous = periods.dropLast().last {
+                if range == .quarterly {
+                    let previous = periods.dropLast().last.flatMap { $0.precedesQuarter(latest) ? $0 : nil }
                     HStack(spacing: 8) {
-                        changeMetric("营收", latest.revenue, growth: growth(latest.revenue, previous.revenue), color: companyAccent(company), changeLabel: "环比")
-                        changeMetric("净利润", latest.netProfit, growth: growth(latest.netProfit, previous.netProfit), color: companyAccent(company), changeLabel: "环比")
+                        changeMetric("营收", latest.revenue, growth: growth(latest.revenue, previous?.revenue), color: companyAccent(company), changeLabel: "环比")
+                        changeMetric("净利润", latest.netProfit, growth: growth(latest.netProfit, previous?.netProfit), color: companyAccent(company), changeLabel: "环比")
                     }
                 }
                 if let note = latest.note, !note.isEmpty {
@@ -1083,16 +1131,16 @@ struct CompanyResearchView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-            } else if let latest = company.financials.years.last,
-                      let previous = company.financials.years.dropLast().last {
+            } else if range == .annual, let latest = company.financials.years.last {
+                let previous = company.financials.years.dropLast().last.flatMap { $0.precedesYear(latest) ? $0 : nil }
                 Divider()
                 Text("最新年度 · \(latest.year)")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 HStack(spacing: 8) {
-                    changeMetric("营收", latest.revenue, growth: growth(latest.revenue, previous.revenue), color: companyAccent(company))
-                    changeMetric("净利润", latest.netProfit, growth: growth(latest.netProfit, previous.netProfit), color: companyAccent(company))
-                    changeMetric("ROE", latest.roe, growth: latest.roe - previous.roe, color: companyAccent(company), isPercent: true)
+                    changeMetric("营收", latest.revenue, growth: growth(latest.revenue, previous?.revenue), color: companyAccent(company))
+                    changeMetric("净利润", latest.netProfit, growth: growth(latest.netProfit, previous?.netProfit), color: companyAccent(company))
+                    changeMetric("ROE", latest.roe, growth: previous.map { latest.roe - $0.roe }, color: companyAccent(company), isPercent: true)
                 }
             }
 
@@ -1132,24 +1180,18 @@ struct CompanyResearchView: View {
         FinancialRange.allCases.filter { $0 == .annual || !$0.periods(in: company.financials).isEmpty }
     }
 
-    private func displayedFinancialPeriods(_ company: CompanyResearchProfile) -> [CompanyResearchChartPeriod] {
-        let range = financialRange.rawValue
-        let forecasts = (company.financials.forecasts ?? [])
-            .filter { $0.range == range && !isHistoricalConsensus(company) }
+    private func displayedFinancialPeriods(_ company: CompanyResearchProfile, range: FinancialRange) -> [CompanyResearchChartPeriod] {
+        let forecasts = (isHistoricalConsensus(company) ? [] : company.financials.forecasts ?? [])
+            .filter { $0.range == range.rawValue && ($0.revenue != nil || $0.netProfit != nil) }
             .map { CompanyResearchChartPeriod(period: "\($0.period)E", revenue: $0.revenue, netProfit: $0.netProfit, isForecast: true) }
-        if financialRange != .annual {
-            return financialRange.periods(in: company.financials).map {
+        if range != .annual {
+            return range.periods(in: company.financials).map {
                 CompanyResearchChartPeriod(period: $0.period, revenue: $0.revenue, netProfit: $0.netProfit, isForecast: false)
             } + forecasts
         }
         return company.financials.years.map {
             CompanyResearchChartPeriod(period: $0.year, revenue: $0.revenue, netProfit: $0.netProfit, isForecast: false)
         } + forecasts
-    }
-
-    private func hasForecast(_ company: CompanyResearchProfile) -> Bool {
-        !isHistoricalConsensus(company) &&
-        company.financials.forecasts?.contains { $0.range == financialRange.rawValue } == true
     }
 
     private func isHistoricalConsensus(_ company: CompanyResearchProfile) -> Bool {
@@ -1176,7 +1218,7 @@ struct CompanyResearchView: View {
                     tableCell(item.period, alignment: .leading, weight: .medium)
                     tableCell(compactNumber(item.revenue), alignment: .trailing, weight: .regular)
                     tableCell(compactNumber(item.netProfit), alignment: .trailing, weight: .regular)
-                    tableCell(percent(item.netProfit / item.revenue * 100), alignment: .trailing, weight: .regular)
+                    tableCell(netMargin(profit: item.netProfit, revenue: item.revenue), alignment: .trailing, weight: .regular)
                 }
                 .padding(.vertical, 9)
             }
@@ -1204,7 +1246,7 @@ struct CompanyResearchView: View {
                     tableCell(item.year, alignment: .leading, weight: .medium)
                     tableCell(compactNumber(item.revenue), alignment: .trailing, weight: .regular)
                     tableCell(compactNumber(item.netProfit), alignment: .trailing, weight: .regular)
-                    tableCell(percent(item.netProfit / item.revenue * 100), alignment: .trailing, weight: .regular)
+                    tableCell(netMargin(profit: item.netProfit, revenue: item.revenue), alignment: .trailing, weight: .regular)
                     tableCell(percent(item.roe), alignment: .trailing, weight: .regular)
                 }
                 .padding(.vertical, 9)
@@ -1223,23 +1265,31 @@ struct CompanyResearchView: View {
             .frame(maxWidth: .infinity, alignment: alignment)
     }
 
-    private func changeMetric(_ label: String, _ value: Double, growth: Double, color: Color, isPercent: Bool = false, changeLabel: String = "同比") -> some View {
+    private func changeMetric(_ label: String, _ value: Double, growth: Double?, color: Color, isPercent: Bool = false, changeLabel: String = "同比") -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(label).font(.caption2).foregroundStyle(.secondary)
             Text(isPercent ? percent(value) : compactNumber(value))
                 .font(.subheadline.bold()).monospacedDigit()
-            Text(isPercent ? "\(changeLabel) \(signedPercentPoint(growth))" : "\(changeLabel) \(signedPercent(growth))")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(growth >= 0 ? color : .red)
+            if let growth {
+                Text("\(changeLabel) \(isPercent ? signedPercentPoint(growth) : signedPercent(growth))")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(growth >= 0 ? color : .red)
+            } else {
+                Text("\(changeLabel) —").font(.caption2).foregroundStyle(.secondary)
+            }
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(color.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private func growth(_ current: Double, _ previous: Double) -> Double {
-        guard previous != 0 else { return 0 }
+    private func growth(_ current: Double, _ previous: Double?) -> Double? {
+        guard let previous, previous != 0 else { return nil }
         return (current / previous - 1) * 100
+    }
+
+    private func netMargin(profit: Double, revenue: Double) -> String {
+        revenue == 0 ? "—" : percent(profit / revenue * 100)
     }
 
     private func compactNumber(_ value: Double) -> String {
