@@ -1980,7 +1980,8 @@ struct PostDetailView: View {
     }
 
     private var xDetail: some View {
-        let media = xDetailMedia
+        let quote = xDetailQuote
+        let media = xDetailMedia(quote: quote)
         let hasMainMedia = media.videoURL != nil || !media.imageURLs.isEmpty
         return VStack(spacing: 0) {
             ScrollView {
@@ -2046,7 +2047,7 @@ struct PostDetailView: View {
                                 .padding(.top, 14)
                         }
 
-                        if let quote = post.xQuotedPost {
+                        if let quote {
                             XFeedQuotedPostCard(
                                 quote: quote,
                                 media: media.quotedMedia,
@@ -2395,14 +2396,22 @@ struct PostDetailView: View {
         }
     }
 
-    private var xDetailMedia: XPostMediaPresentation {
+    private var xDetailQuote: XQuotedPost? {
+        let stored = post.xQuotedPost
+        guard let live = xLiveDetail?.quotedTweet, let id = live.id, id != post.xTweetID else {
+            return stored
+        }
+        return stored?.mergingLiveDetail(live) ?? live
+    }
+
+    private func xDetailMedia(quote: XQuotedPost?) -> XPostMediaPresentation {
         let storedVideo = post.videoURLs.first
         let images = post.imageURLs + (xLiveDetail?.imageURLs ?? [])
         return XPostMediaPresentation(
             videoURL: storedVideo ?? xLiveDetail?.videoURL,
             videoPoster: storedVideo == nil ? xLiveDetail?.videoPreviewURL : post.videoPoster.flatMap(MediaURL.image),
             images: images.isEmpty ? [post.previewURL].compactMap { $0 } : images,
-            quote: post.xQuotedPost
+            quote: quote
         )
     }
 

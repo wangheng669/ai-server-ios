@@ -284,6 +284,7 @@ struct XTweetDetailItem: Decodable, Equatable {
     let createdAt: String?
     let metrics: PostMetrics?
     let lang: String?
+    let quotedTweet: XQuotedPost?
 
     struct Author: Decodable, Equatable {
         let name: String?
@@ -2272,6 +2273,18 @@ struct XQuotedPost: Codable, Hashable {
 
     var displayText: String? { (xNonempty(textZH) ?? xNonempty(text)).map(XPostTextFormatter.simplifiedChinese) }
     var originalText: String? { xNonempty(text) }
+
+    func mergingLiveDetail(_ detail: XQuotedPost) -> XQuotedPost {
+        guard let detailID = detail.id, detailID == id else { return detail }
+        return XQuotedPost(
+            id: detailID,
+            text: XPostTextFormatter.longestText(text, detail.text),
+            textZH: xNonempty(textZH) ?? detail.textZH,
+            createdAt: detail.createdAt ?? createdAt,
+            author: detail.author ?? author,
+            media: (media ?? []) + (detail.media ?? [])
+        )
+    }
 }
 
 struct XQuotedAuthor: Codable, Hashable {
