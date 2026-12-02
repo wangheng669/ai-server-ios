@@ -272,6 +272,14 @@ private struct InvestorMoodAuthorPage: View {
     }
 }
 
+private extension InvestorMoodItem {
+    var coverImageRequest: ImageLoader.Request? {
+        coverPlaybackURL.map {
+            ImageLoader.request(for: $0, targetSize: CGSize(width: 180, height: 240), scale: UIScreen.main.scale)
+        }
+    }
+}
+
 private struct InvestorMoodVideoRow: View {
     private static let coverHeight: CGFloat = 72
     private static let verticalPadding: CGFloat = 10
@@ -314,9 +322,9 @@ private struct InvestorMoodVideoRow: View {
     }
 
     private var thumbnail: some View {
-        AsyncImage(url: item.coverPlaybackURL) { phase in
-            if let image = phase.image {
-                image.resizable().scaledToFill()
+        CachedImageContent(request: item.coverImageRequest) { image, _ in
+            if let image {
+                Image(uiImage: image).resizable().scaledToFill()
             } else {
                 InvestmentDesign.secondarySurface
             }
@@ -449,12 +457,8 @@ struct InvestorMoodVideoDetailSheet: View {
     private var loadingCover: some View {
         ZStack {
             Color.black
-            AsyncImage(url: item.directCoverURL) { phase in
-                if let image = phase.image {
-                    image.resizable().scaledToFill()
-                } else if phase.error != nil {
-                    proxyLoadingCover
-                }
+            CachedImageContent(request: item.coverImageRequest) { image, _ in
+                if let image { Image(uiImage: image).resizable().scaledToFill() }
             }
             .clipped()
 
@@ -484,15 +488,6 @@ struct InvestorMoodVideoDetailSheet: View {
             }
             .foregroundStyle(.white)
         }
-    }
-
-    private var proxyLoadingCover: some View {
-        AsyncImage(url: item.coverPlaybackURL) { phase in
-            if let image = phase.image {
-                image.resizable().scaledToFill()
-            }
-        }
-        .clipped()
     }
 
     @MainActor

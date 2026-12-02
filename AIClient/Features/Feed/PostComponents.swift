@@ -1377,6 +1377,28 @@ struct AvatarView: View {
     }
 }
 
+struct CachedImageContent<Content: View>: View {
+    let request: ImageLoader.Request?
+    @ViewBuilder let content: (UIImage?, Bool) -> Content
+    @State private var result: (request: ImageLoader.Request, image: UIImage?)?
+
+    var body: some View {
+        let finished = request != nil && result?.request == request
+        let image = (finished ? result?.image : nil)
+            ?? request.flatMap { ImageLoader.shared.cachedImage(for: $0) }
+        ZStack { content(image, finished) }
+            .task(id: request) {
+                guard let request else {
+                    result = nil
+                    return
+                }
+                let image = await ImageLoader.shared.image(for: request)
+                guard !Task.isCancelled else { return }
+                result = (request, image)
+            }
+    }
+}
+
 struct RemoteImage: View {
     let url: URL
     var targetWidth: CGFloat? = nil
@@ -1386,7 +1408,6 @@ struct RemoteImage: View {
     var usesTimelinePlaceholder = false
     var decodingSize: CGSize? = nil
     var onTap: ((UIImage?) -> Void)? = nil
-    @State private var result: (request: ImageLoader.Request, image: UIImage?)?
 
     var body: some View {
         let screen = UIScreen.main
@@ -1394,15 +1415,24 @@ struct RemoteImage: View {
         let request = ImageLoader.request(
             for: url, targetSize: size, scale: screen.scale, isTimelinePreview: usesTimelinePlaceholder
         )
-        let image = (result?.request == request ? result?.image : nil)
-            ?? ImageLoader.shared.cachedImage(for: request)
-        let content = ZStack {
+        CachedImageContent(request: request) { image, finished in
+            if let onTap {
+                Button { onTap(image) } label: { artwork(image, finished: finished).contentShape(Rectangle()) }
+                    .buttonStyle(.plain)
+            } else {
+                artwork(image, finished: finished)
+            }
+        }
+    }
+
+    private func artwork(_ image: UIImage?, finished: Bool) -> some View {
+        ZStack {
             usesTimelinePlaceholder ? Color(uiColor: .secondarySystemBackground) : Color.clear
             if let image {
                 Image(uiImage: image)
                     .resizable()
                     .aspectRatio(contentMode: contentMode)
-            } else if result?.request == request {
+            } else if finished {
                 Image(systemName: "photo").foregroundStyle(.secondary)
                     .accessibilityLabel("图片加载失败")
             } else if usesTimelinePlaceholder {
@@ -1419,22 +1449,7 @@ struct RemoteImage: View {
             transaction.animation = nil
             transaction.disablesAnimations = true
         }
-
-        Group {
-            if let onTap {
-                Button { onTap(image) } label: { content.contentShape(Rectangle()) }
-                    .buttonStyle(.plain)
-            } else {
-                content
-            }
-        }
-        .task(id: request) {
-            let loadedImage = await ImageLoader.shared.image(for: request)
-            guard !Task.isCancelled else { return }
-            result = (request, loadedImage)
-        }
     }
-
 }
 
 struct InlineEmojiImage: View {
@@ -2187,16 +2202,18 @@ struct PostMediaGrid: View {
     var displaysVideoPlayer = true
     var onImageTap: (() -> Void)? = nil
     var imageTapLabel: String? = nil
+    var xImagePreviews: [String: URL] = [:]
     @State private var gallerySelection: ImageGallerySelection?
 
     private var isXTimelinePreview: Bool { usesFeedSizedImages && post.source == "x" }
 
     private var xTimelinePreviews: [String: URL] {
         guard post.source == "x", !isXTimelinePreview else { return [:] }
-        return Dictionary(
+        let feedPreviews = Dictionary(
             post.xFeedMedia.imageURLs.map { (MediaURL.xMediaIdentity($0), $0) },
             uniquingKeysWith: { first, _ in first }
         )
+        return xImagePreviews.merging(feedPreviews) { selected, _ in selected }
     }
 
     private var knownCompactImageURLs: Set<URL> {
@@ -2295,10 +2312,10 @@ struct PostMediaGrid: View {
                 )
                 previews[originalURL] = ImageLoader.shared.cachedImage(for: request)
             }
-            // The visible cell can still have its decoded image after cache eviction.
-            if let image, galleryURLs.indices.contains(initialIndex) {
-                previews[galleryURLs[initialIndex]] = image
-            }
+        }
+        // The visible cell can still have its decoded image after cache eviction.
+        if let image, galleryURLs.indices.contains(initialIndex) {
+            previews[galleryURLs[initialIndex]] = image
         }
 
         var transaction = Transaction()
@@ -2397,6 +2414,19 @@ struct ImageGallerySelection: Identifiable {
     let urls: [URL]
     let initialIndex: Int
     var previews: [URL: UIImage] = [:]
+
+    init(urls: [URL], initialIndex: Int, previews: [URL: UIImage] = [:]) {
+        self.urls = urls
+        self.initialIndex = initialIndex
+        self.previews = previews
+    }
+
+    init(urls: [URL], initialIndex: Int, preview: UIImage?) {
+        self.init(urls: urls, initialIndex: initialIndex)
+        if urls.indices.contains(initialIndex) {
+            previews[urls[initialIndex]] = preview
+        }
+    }
 }
 
 struct XFeedMediaView: View {
@@ -2413,7 +2443,7 @@ struct XFeedMediaView: View {
                     url: videoURL,
                     fallbackURL: post.feedPlaybackFallbackURL,
                     thumbnailURL: post.xFeedVideoPoster,
-                    usesTimelinePoster: timelineWidth != nil,
+                    usesTimelinePoster: true,
                     generatesThumbnailWhenMissing: timelineWidth == nil,
                     reportsPlaybackEvents: true,
                     observationSurface: "x-feed"
@@ -2561,8 +2591,9 @@ struct XFeedQuotedPostCard: View {
             XVideoPlayerView(
                 url: videoURL,
                 fallbackURL: nil,
-                thumbnailURL: isDetail ? media.previewURL : media.feedDisplayURL,
-                usesTimelinePoster: !isDetail,
+                thumbnailURL: media.feedDisplayURL,
+                fallbackThumbnailURL: media.previewURL,
+                usesTimelinePoster: true,
                 generatesThumbnailWhenMissing: false,
                 reportsPlaybackEvents: true,
                 observationSurface: "x-quoted"
@@ -2655,10 +2686,21 @@ struct XVideoPlayerView: View {
         case failed
     }
 
-    private static let thumbnailCache = NSCache<NSURL, UIImage>()
+    private struct PosterSource: Hashable {
+        let images: [ImageLoader.Request]
+        let frameURL: URL?
+    }
+
+    private struct PosterLoad: Hashable {
+        let source: PosterSource
+        let attempt: Int
+    }
+
+    private static let videoFrameCache = NSCache<NSURL, UIImage>()
 
     @State private var player: AVPlayer?
-    @State private var thumbnail: UIImage?
+    @State private var loadedPoster: (source: PosterSource, image: UIImage?)?
+    @State private var posterAttempt = 0
     @State private var preparedAsset: AVURLAsset?
     @State private var playbackState: PlaybackState = .idle
     @State private var playbackURL: URL
@@ -2666,7 +2708,6 @@ struct XVideoPlayerView: View {
     @State private var isPlaying = false
     @State private var hasReachedEnd = false
     @State private var isMuted = true
-    @State private var thumbnailFailed = false
     @State private var isFullscreenPresented = false
     @State private var showsFullscreenControls = true
     @State private var playbackFallbackTask: Task<Void, Never>?
@@ -2684,13 +2725,19 @@ struct XVideoPlayerView: View {
     private let reportsPlaybackEvents: Bool
     private let observationSurface: String
 
-    private var hasPosterSource: Bool {
-        thumbnailURL != nil || fallbackThumbnailURL != nil || generatesThumbnailWhenMissing
+    private var posterSource: PosterSource {
+        let automaticURL = generatesThumbnailWhenMissing ? MediaURL.videoThumbnail(for: playbackURL) : nil
+        let primary = (thumbnailURL ?? automaticURL).map(posterRequest)
+        let fallback = fallbackThumbnailURL.map(posterRequest)
+        return PosterSource(
+            images: [primary, fallback == primary ? nil : fallback].compactMap { $0 },
+            frameURL: generatesThumbnailWhenMissing ? playbackURL : nil
+        )
     }
 
-    private var cachedTimelinePoster: UIImage? {
-        guard usesTimelinePoster, let thumbnailURL else { return nil }
-        return ImageLoader.shared.cachedImage(for: posterRequest(for: thumbnailURL))
+    private func cachedPoster(for source: PosterSource) -> UIImage? {
+        source.images.lazy.compactMap { ImageLoader.shared.cachedImage(for: $0) }.first
+            ?? source.frameURL.flatMap { Self.videoFrameCache.object(forKey: $0 as NSURL) }
     }
 
     private func posterRequest(for url: URL) -> ImageLoader.Request {
@@ -2730,11 +2777,12 @@ struct XVideoPlayerView: View {
     }
 
     var body: some View {
-        playbackSurface(fullscreen: false)
+        let source = posterSource
+        playbackSurface(fullscreen: false, source: source)
             .frame(maxWidth: .infinity)
             .clipped()
-            .task(id: playbackURL) {
-                await loadThumbnail()
+            .task(id: PosterLoad(source: source, attempt: posterAttempt)) {
+                await loadPoster(source)
             }
             .task(id: "\(isPlaybackActive):\(playbackURL.absoluteString)") {
                 guard chromeStyle == .minimal, isPlaybackActive else { return }
@@ -2752,14 +2800,18 @@ struct XVideoPlayerView: View {
                 if phase == .background { pausePlayback() }
             }
             .appFullScreenCover(isPresented: $isFullscreenPresented) {
-                playbackSurface(fullscreen: true)
+                playbackSurface(fullscreen: true, source: source)
                     .statusBarHidden()
                     .appPresentationBackground(.black)
             }
     }
 
-    private func playbackSurface(fullscreen: Bool) -> some View {
-        ZStack {
+    private func playbackSurface(fullscreen: Bool, source: PosterSource) -> some View {
+        let finished = loadedPoster?.source == source
+        let thumbnail = (finished ? loadedPoster?.image : nil) ?? cachedPoster(for: source)
+        let hasPosterSource = !source.images.isEmpty || source.frameURL != nil
+        let thumbnailFailed = finished && thumbnail == nil
+        return ZStack {
             Color.black.ignoresSafeArea(fullscreen ? .container : [])
 
             if playbackState != .ready, let thumbnail {
@@ -2808,8 +2860,8 @@ struct XVideoPlayerView: View {
                 .padding(.horizontal, 16)
             } else if hasPosterSource, thumbnailFailed, playbackState == .idle, chromeStyle == .standard {
                 Button {
-                    thumbnailFailed = false
-                    Task { await loadThumbnail(ignoringCache: true) }
+                    loadedPoster = nil
+                    posterAttempt += 1
                 } label: {
                     Label("重试封面", systemImage: "arrow.clockwise")
                         .font(.system(size: 12, weight: .semibold))
@@ -3085,47 +3137,33 @@ struct XVideoPlayerView: View {
     }
 
     @MainActor
-    private func loadThumbnail(ignoringCache: Bool = false) async {
-        guard hasPosterSource, thumbnail == nil else { return }
-        if !ignoringCache, let cached = Self.thumbnailCache.object(forKey: playbackURL as NSURL) {
-            thumbnail = cached
-            return
-        }
-        let resolvedThumbnailURL = thumbnailURL ?? (generatesThumbnailWhenMissing ? MediaURL.videoThumbnail(for: playbackURL) : nil)
-        let thumbnailURLs = [resolvedThumbnailURL, fallbackThumbnailURL]
-            .compactMap { $0 }
-            .reduce(into: [URL]()) { result, url in
-                if !result.contains(url) { result.append(url) }
+    private func loadPoster(_ source: PosterSource) async {
+        guard loadedPoster?.source != source else { return }
+        for request in source.images {
+            let image = await ImageLoader.shared.image(for: request)
+            guard !Task.isCancelled else { return }
+            if let image {
+                loadedPoster = (source, image)
+                return
             }
-        for thumbnailURL in thumbnailURLs {
-            guard !Task.isCancelled else { return }
-            guard let remoteThumbnail = await ImageLoader.shared.image(for: posterRequest(for: thumbnailURL)) else { continue }
-            guard !Task.isCancelled else { return }
-            Self.thumbnailCache.setObject(remoteThumbnail, forKey: playbackURL as NSURL)
-            thumbnail = remoteThumbnail
-            thumbnailFailed = false
-            return
         }
-        guard generatesThumbnailWhenMissing else {
-            thumbnailFailed = true
-            return
+        if let url = source.frameURL {
+            if let cached = Self.videoFrameCache.object(forKey: url as NSURL) {
+                loadedPoster = (source, cached)
+                return
+            }
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 1_200, height: 1_200)
+            if let (frame, _) = try? await generator.image(at: .zero), !Task.isCancelled {
+                let image = UIImage(cgImage: frame)
+                Self.videoFrameCache.setObject(image, forKey: url as NSURL)
+                loadedPoster = (source, image)
+                return
+            }
         }
         guard !Task.isCancelled else { return }
-        let asset = AVURLAsset(url: playbackURL)
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 1_200, height: 1_200)
-        do {
-            let (image, _) = try await generator.image(at: .zero)
-            guard !Task.isCancelled else { return }
-            let result = UIImage(cgImage: image)
-            Self.thumbnailCache.setObject(result, forKey: playbackURL as NSURL)
-            thumbnail = result
-            thumbnailFailed = false
-        } catch {
-            guard !Task.isCancelled else { return }
-            thumbnailFailed = true
-        }
+        loadedPoster = (source, nil)
     }
 
 }
@@ -3800,12 +3838,24 @@ private struct GalleryImagePage: View {
     let onBackgroundTap: () -> Void
     @State private var image: UIImage?
     @State private var didFail = false
+    @State private var retryAttempt = 0
     @State private var scale: CGFloat = 1
     @State private var settledScale: CGFloat = 1
     @State private var offset: CGSize = .zero
     @State private var settledOffset: CGSize = .zero
 
-    private var displayedImage: UIImage? { image ?? preview }
+    private var originalRequest: ImageLoader.Request {
+        ImageLoader.request(for: url, targetSize: nil, scale: UIScreen.main.scale)
+    }
+
+    private var displayedImage: UIImage? {
+        image ?? ImageLoader.shared.cachedImage(for: originalRequest) ?? preview
+    }
+
+    private func retry() {
+        didFail = false
+        retryAttempt += 1
+    }
 
     var body: some View {
         GeometryReader { proxy in
@@ -3839,6 +3889,8 @@ private struct GalleryImagePage: View {
                             .font(.system(size: 28))
                         Text("图片加载失败")
                             .font(.system(size: 15, weight: .medium))
+                        Button("重试", action: retry)
+                            .buttonStyle(.bordered)
                     }
                     .foregroundStyle(.white.opacity(0.8))
                 } else {
@@ -3848,9 +3900,25 @@ private struct GalleryImagePage: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
-            .task(id: url) {
-                didFail = false
-                let loaded = await ImageLoader.load(url)
+            .overlay(alignment: .topTrailing) {
+                if isActive, didFail, preview != nil, displayedImage != nil {
+                    Button(action: retry) {
+                        Label("重试高清图", systemImage: "arrow.clockwise")
+                            .font(.subheadline)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .background(.black.opacity(0.72), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.white)
+                    .accessibilityHint("高清图加载失败")
+                    .padding(.trailing, 16)
+                    .padding(.top, 48)
+                }
+            }
+            .task(id: isActive ? retryAttempt : nil) {
+                guard isActive, image == nil, !didFail, !Task.isCancelled else { return }
+                let loaded = await ImageLoader.shared.image(for: originalRequest)
                 guard !Task.isCancelled else { return }
                 image = loaded
                 didFail = loaded == nil
@@ -3859,7 +3927,10 @@ private struct GalleryImagePage: View {
             }
         }
         .onChange(of: isActive) { _, active in
-            if !active { resetZoom() }
+            if !active {
+                resetZoom()
+                image = nil
+            }
         }
         .accessibilityLabel("第 \(position) 张图片，共 \(count) 张")
         .accessibilityHint(count > 1 ? "左右滑动切换，双击或捏合缩放" : "双击或捏合缩放")
