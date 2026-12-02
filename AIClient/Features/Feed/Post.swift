@@ -906,7 +906,7 @@ struct Post: Codable, Identifiable, Hashable {
 
     static func xContextPost(
         tweetID: String?, text: String?, textZH: String?,
-        authorName: String?, screenName: String?, avatarURL: String?
+        authorName: String?, screenName: String?, avatarURL: String?, media: [XQuotedMedia]
     ) -> Post? {
         guard let tweetID = tweetID?.trimmingCharacters(in: .whitespacesAndNewlines),
               !tweetID.isEmpty, tweetID.allSatisfy({ $0.isASCII && $0.isNumber }),
@@ -917,7 +917,8 @@ struct Post: Codable, Identifiable, Hashable {
             weightReason: nil, finalScore: nil, weight: nil,
             postLink: "https://x.com/i/status/\(tweetID)", articlePostAt: nil,
             user: PostUser(userName: authorName, userScreenName: screenName, avatarURL: avatarURL, userDesc: nil),
-            postTags: nil, images: nil, videos: nil, feedRank: nil, meta: nil
+            postTags: nil, images: media.compactMap(\.postImage), videos: media.compactMap(\.postVideo),
+            feedRank: nil, meta: nil
         )
     }
 
@@ -2311,6 +2312,20 @@ struct XQuotedMedia: Codable, Hashable {
     var directPlaybackURL: URL? { isVideo ? url.flatMap(MediaURL.directVideo) : nil }
     var playbackURL: URL? { isVideo ? xNonempty(url).flatMap(MediaURL.video) : nil }
     var previewURL: URL? { xNonempty(thumbnailURL).flatMap(MediaURL.image) }
+
+    var postImage: PostImage? {
+        guard playbackURL == nil,
+              let imageURL = (isVideo ? nil : xNonempty(url)) ?? xNonempty(thumbnailURL) else { return nil }
+        return PostImage(url: imageURL, width: width, height: height)
+    }
+
+    var postVideo: PostVideo? {
+        guard isVideo, let url = xNonempty(url) else { return nil }
+        return PostVideo(
+            url: url, playURL: url, coverURL: thumbnailURL,
+            previewImageURL: nil, preview: nil, width: width, height: height
+        )
+    }
 }
 
 struct XPostMediaPresentation {
