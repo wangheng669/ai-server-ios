@@ -599,7 +599,7 @@ private func marketSignedMoney(_ value: Double) -> String {
     String(format: "%@%.0f亿", value >= 0 ? "+" : "−", abs(value) / 100_000_000)
 }
 
-private struct MarketBreadthComposition: View {
+struct MarketBreadthComposition: View {
     let up: Int
     let down: Int
     let flat: Int

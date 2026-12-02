@@ -301,6 +301,11 @@ struct ResearchHomeView: View {
             sectionHeading("A 股行业表现", trailing: "全部行业", status: "申万一级行业") {
                 presentedTopic = .industryQuotes
             }
+            ResearchAShareBreadth(
+                overview: store.dashboard?.ashareOverview,
+                isCached: store.isShowingCachedSnapshot || store.errorMessage != nil,
+                isLoading: isLoadingMarket || store.isRetrying
+            )
             ResearchIndustryPerformance(store: store)
         }
     }
@@ -658,6 +663,73 @@ private struct ResearchGlobalMarketSnapshot: View {
     }
 }
 
+private struct ResearchAShareBreadth: View {
+    let overview: MarketAShareOverview?
+    let isCached: Bool
+    let isLoading: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("全 A 股涨跌")
+                .font(.subheadline.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+
+            if let overview, overview.breadth.total > 0 {
+                let breadth = overview.breadth
+                let classified = breadth.up + breadth.flat + breadth.down
+
+                ViewThatFits(in: .horizontal) {
+                    HStack {
+                        count("上涨", breadth.up, color: InvestmentDesign.gain)
+                        Spacer(minLength: 8)
+                        count("平盘", breadth.flat, color: .secondary)
+                        Spacer(minLength: 8)
+                        count("下跌", breadth.down, color: InvestmentDesign.loss)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        count("上涨", breadth.up, color: InvestmentDesign.gain)
+                        count("平盘", breadth.flat, color: .secondary)
+                        count("下跌", breadth.down, color: InvestmentDesign.loss)
+                    }
+                }
+                if classified > 0 {
+                    MarketBreadthComposition(up: breadth.up, down: breadth.down, flat: breadth.flat, total: classified)
+                }
+                if classified < breadth.total {
+                    caption("涨跌幅暂缺 \((breadth.total - classified).formatted()) 家")
+                }
+                if overview.stale == true || isCached {
+                    caption(overview.stale == true ? "行情已过期" : "缓存行情")
+                }
+            } else {
+                caption(isLoading ? "正在加载涨跌家数" : "暂无全 A 股涨跌数据")
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .researchPanel(fill: ResearchDesign.fill)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func count(_ title: String, _ value: Int, color: Color) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            Text(title).foregroundStyle(.secondary)
+            Text("\(value.formatted()) 家")
+                .fontWeight(.semibold)
+                .monospacedDigit()
+                .foregroundStyle(color)
+        }
+        .font(.footnote)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func caption(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+    }
+}
+
 private struct ResearchIndustryPerformance: View {
     let store: MarketStore
 
@@ -731,6 +803,9 @@ private struct IndustryMarketBreadth: View {
         let down = changes.filter { $0 < 0 }.count
 
         VStack(alignment: .leading, spacing: 9) {
+            Text("行业涨跌")
+                .font(.subheadline.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
             ViewThatFits(in: .horizontal) {
                 HStack {
                     count("上涨", up)
