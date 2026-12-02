@@ -795,7 +795,7 @@ private struct FeedDeviceTranslatedText: View {
     private func status(for field: FeedTranslationField) -> String {
         switch phase {
         case .preparing, .translating: "\(field.rawValue)翻译中"
-        case .needsDownload: detail ? "\(field.rawValue)待下载语言包" : "\(field.rawValue)待翻译 · 点开查看"
+        case .needsDownload: detail ? "\(field.rawValue)待下载语言包" : "\(field.rawValue)需语言包 · 点开查看"
         case .unavailable, .failed: detail ? "\(field.rawValue)译文暂不可用" : "\(field.rawValue)译文暂不可用 · 点开查看"
         }
     }
@@ -813,12 +813,9 @@ private struct FeedDeviceTranslatedText: View {
         let status = await cache.availability(for: sourceIdentifier, refresh: detail || phase == .needsDownload)
         guard !Task.isCancelled, scenePhase == .active, display.text == nil, phase != .translating else { return }
         switch status {
-        case .installed:
+        case .installed, .supported:
+            // Card previews also try the installed-only session before showing a download status.
             start()
-        case .supported where detail:
-            start()
-        case .supported:
-            phase = .needsDownload
         case .unsupported: phase = .unavailable
         @unknown default: phase = .unavailable
         }

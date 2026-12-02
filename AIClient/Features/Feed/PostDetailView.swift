@@ -321,7 +321,7 @@ struct PostDetailView: View {
             }
 
             if let lead = post.newYorkTimesLead, lead != post.displayTitle {
-                LocalTranslatedText(original: lead)
+                LocalTranslatedText(original: lead, detail: true, field: .summary, preservesOriginal: true)
                     .font(.system(.title3, design: .serif))
                     .foregroundStyle(.secondary)
                     .lineSpacing(5)
