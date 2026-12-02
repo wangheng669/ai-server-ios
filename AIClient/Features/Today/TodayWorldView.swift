@@ -22,6 +22,9 @@ private struct TodayEditionSnapshot: Codable, Sendable {
 
 @MainActor
 final class TodayWorldStore: ObservableObject {
+    static let publicationCheckInterval: Duration = .seconds(60)
+    private static let publishedEditionRefreshInterval: Duration = .seconds(300)
+
     @Published private(set) var report: TodayWorldYesterdayReportPayload?
     @Published private(set) var balance: AliyunAccountBalance?
     @Published private(set) var isLoading = false
@@ -35,12 +38,14 @@ final class TodayWorldStore: ObservableObject {
     var isLoadingBalance: Bool { balanceRequest != nil }
     private var balanceKey: String?
     private var reportRequest: Task<Void, Never>?
+    private let reportClock = ContinuousClock()
+    private var lastReportCheck: (serverURL: URL, editionDate: String, startedAt: ContinuousClock.Instant)?
     private var sourcePreparation: Task<Void, Never>?
     private var avatarPrefetch: Task<Void, Never>?
     private var displayedEdition: TodayPublishedEdition?
     private let usesCostSnapshots: Bool
     private let usesPublishedSnapshots: Bool
-    private let fetchReport: () async throws -> TodayWorldYesterdayReportPayload
+    private let fetchReport: (URL) async throws -> TodayWorldYesterdayReportPayload
     private let fetchBalance: (Bool) async throws -> AliyunAccountBalance
 
     var needsPublicationCheck: Bool {
@@ -48,7 +53,7 @@ final class TodayWorldStore: ObservableObject {
     }
 
     init(fetchBalance: ((Bool) async throws -> AliyunAccountBalance)? = nil,
-         fetchReport: (() async throws -> TodayWorldYesterdayReportPayload)? = nil) {
+         fetchReport: ((URL) async throws -> TodayWorldYesterdayReportPayload)? = nil) {
         let networkBalance = fetchBalance ?? { refresh in
             try await APIClient(baseURL: ServerConfiguration.currentURL).fetchAliyunBalance(refresh: refresh)
         }
@@ -62,10 +67,10 @@ final class TodayWorldStore: ObservableObject {
         }
         if let fixture = ProcessInfo.processInfo.environment["TODAY_REPORT_TEST_RESPONSE"] {
             usesPublishedSnapshots = false
-            self.fetchReport = { try JSONDecoder().decode(TodayWorldYesterdayReportPayload.self, from: Data(fixture.utf8)) }
+            self.fetchReport = { _ in try JSONDecoder().decode(TodayWorldYesterdayReportPayload.self, from: Data(fixture.utf8)) }
         } else if ProcessInfo.processInfo.environment["TODAY_REPORT_TEST_OFFLINE"] == "1" {
             usesPublishedSnapshots = false
-            self.fetchReport = { throw URLError(.notConnectedToInternet) }
+            self.fetchReport = { _ in throw URLError(.notConnectedToInternet) }
         } else {
             usesPublishedSnapshots = fetchReport == nil
             self.fetchReport = fetchReport ?? Self.fetchCurrentReport
@@ -97,8 +102,8 @@ final class TodayWorldStore: ObservableObject {
         isShowingCachedEdition = true
     }
 
-    private static func fetchCurrentReport() async throws -> TodayWorldYesterdayReportPayload {
-        try await APIClient(baseURL: ServerConfiguration.currentURL).fetchTodayWorldYesterdayReport()
+    private static func fetchCurrentReport(baseURL: URL) async throws -> TodayWorldYesterdayReportPayload {
+        try await APIClient(baseURL: baseURL).fetchTodayWorldYesterdayReport()
     }
 
     func load(force: Bool = false) async {
@@ -113,24 +118,32 @@ final class TodayWorldStore: ObservableObject {
             await reportRequest.value
             return
         }
-        let request = Task { await refreshReport(retrySources: force) }
+        let baseURL = ServerConfiguration.currentURL
+        let editionDate = Self.billingDate(daysAgo: 1)
+        let now = reportClock.now
+        let interval = needsPublicationCheck ? Self.publicationCheckInterval : Self.publishedEditionRefreshInterval
+        if !force, let lastReportCheck,
+           lastReportCheck.serverURL == baseURL, lastReportCheck.editionDate == editionDate,
+           lastReportCheck.startedAt.duration(to: now) < interval { return }
+
+        lastReportCheck = (baseURL, editionDate, now)
+        let request = Task { await refreshReport(baseURL: baseURL, retrySources: force) }
         reportRequest = request
         await request.value
     }
 
-    private func refreshReport(retrySources: Bool) async {
+    private func refreshReport(baseURL: URL, retrySources: Bool) async {
         isLoading = true
         if errorMessage != nil { errorMessage = nil }
         defer {
             isLoading = false
             reportRequest = nil
         }
-        let baseURL = ServerConfiguration.currentURL
         let snapshotKey = baseURL.absoluteString
 
         async let cachedEdition: Void = restoreEdition(key: snapshotKey)
         do {
-            let loadedReport = try await fetchReport()
+            let loadedReport = try await fetchReport(baseURL)
             if let edition = TodayPublishedEdition(payload: loadedReport) {
                 if displayedEdition != edition {
                     let projection = await Task.detached(priority: .userInitiated) {
@@ -381,7 +394,7 @@ struct TodayWorldView: View {
             guard rootTabIsActive, scenePhase == .active else { return }
             await store.loadReport()
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(60)) }
+                do { try await Task.sleep(for: TodayWorldStore.publicationCheckInterval) }
                 catch { return }
                 if store.needsPublicationCheck { await store.loadReport() }
             }
@@ -437,7 +450,7 @@ struct TodayWorldView: View {
                                 height: readingHeight - topInset - headingHeight - 8
                                     - (showsStatus && editionNotice != nil ? statusHeight + 8 : 0)
                             ),
-                            isLoadingSources: store.isLoading || store.isLoadingSources,
+                            isLoadingSources: store.isLoadingSources,
                             retryReport: { await store.loadReport(force: true) },
                             groupJump: groupJump,
                             selectedIndex: selectedCardIndex(for: brief.date)
