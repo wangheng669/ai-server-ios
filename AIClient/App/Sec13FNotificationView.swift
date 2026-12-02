@@ -245,7 +245,7 @@ struct Sec13FNotificationView: View {
                 }.font(.subheadline.weight(.medium)).foregroundStyle(HoldingsPalette.blue).padding(.vertical, 16)
             }.accessibilityIdentifier("sec13f-all-changes")
         } else if let holdings = manager.holdings {
-            Text(holdings.ranked.isEmpty ? "本次申报没有持仓或清仓记录" : "本次未发现数量变化")
+            Text(holdings.ranked.isEmpty ? "本次持仓与清仓明细共 0 项" : "本次未发现数量变化")
                 .font(.footnote).foregroundStyle(.secondary).padding(.vertical, 20)
         } else {
             Text("本次快照未包含持仓明细").font(.footnote).foregroundStyle(.secondary).padding(.vertical, 20)
@@ -346,15 +346,15 @@ private struct Sec13FPositionResults: View {
 
     var body: some View {
         if holdings.ranked.isEmpty {
-            ContentUnavailableView("本次申报没有持仓或清仓记录", systemImage: "list.bullet.rectangle")
+            ContentUnavailableView("本次持仓与清仓明细共 0 项", systemImage: "list.bullet.rectangle")
         } else if filter != .all && holdings.counts[filter, default: 0] == 0 {
             let title = filter == .changed ? "本次未发现数量变化" : "本期没有“\(filter.rawValue)”记录"
             ContentUnavailableView { Label(title, systemImage: "list.bullet.rectangle") }
         } else {
-            let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            let rows = holdings.matching(filter, query: query)
+            let searchText = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rows = holdings.matching(filter, query: searchText)
             if rows.isEmpty {
-                ContentUnavailableView.search(text: query)
+                ContentUnavailableView.search(text: searchText)
             }
             ForEach(rows) { row in
                 Sec13FExpandablePositionRow(position: holdings.positions[row.id], action: row.action)

@@ -22,7 +22,7 @@ final class FamousHoldingsStore {
         let report: HoldingsPortfolioReport
     }
 
-    private var managerDetails: [FamousHoldingsReportIdentity: Detail] = [:]
+    private var managerDetails: [String: Detail] = [:]
     private var detailErrors: [UUID: String] = [:]
     @ObservationIgnored private var detailTasks: [UUID: Task<Void, Never>] = [:]
 
@@ -58,7 +58,7 @@ final class FamousHoldingsStore {
                 FamousHoldingsCache.load().map(Overview.init)
             }.value
             guard !Task.isCancelled else { return }
-            holdings = cached
+            if let cached { accept(cached) }
             hasLoadedCache = true
         }
         do {
@@ -66,11 +66,7 @@ final class FamousHoldingsStore {
             guard !Task.isCancelled else { return }
             let overview = await Task.detached(priority: .userInitiated) { Overview(value) }.value
             guard !Task.isCancelled else { return }
-            for task in detailTasks.values { task.cancel() }
-            let currentReports = Set(overview.managers.map(\.manager.reportIdentity))
-            managerDetails = managerDetails.filter { currentReports.contains($0.key) }
-            detailErrors.removeAll()
-            holdings = overview
+            accept(overview)
             lastLoadedAt = Date()
             await Task.detached(priority: .utility) { FamousHoldingsCache.save(value) }.value
             errorMessage = nil
@@ -82,11 +78,37 @@ final class FamousHoldingsStore {
         }
     }
 
+    private func accept(_ overview: Overview) {
+        for task in detailTasks.values { task.cancel() }
+        detailErrors.removeAll()
+        let managerKeys = Set(overview.managers.map(\.id))
+        managerDetails = managerDetails.filter { managerKeys.contains($0.key) }
+        for summary in overview.managers where summary.manager.hasCompletePositions {
+            rememberComplete(summary, for: summary)
+        }
+        holdings = overview
+    }
+
+    private func rememberComplete(_ candidate: HoldingsPortfolioReport, for summary: HoldingsPortfolioReport) {
+        let key = summary.id
+        let requested = summary.manager.reportIdentity
+        let accepted: HoldingsPortfolioReport
+        if let previous = managerDetails[key]?.report,
+           previous.manager.reportIdentity.covers(requested),
+           !candidate.manager.reportIdentity.covers(previous.manager.reportIdentity) {
+            // A detail endpoint can already be ahead of the next overview. Keep the accepted filing
+            // when the response goes backwards or the two newer accessions cannot be ordered.
+            accepted = previous
+        } else {
+            accepted = candidate
+        }
+        managerDetails[key] = Detail(summaryLoadID: summary.loadID, report: accepted)
+    }
+
     func report(for summary: HoldingsPortfolioReport) -> HoldingsPortfolioReport {
-        let manager = summary.manager
-        guard let downloaded = managerDetails[manager.reportIdentity]?.report,
-              !manager.hasCompletePositions || downloaded.manager.reportIdentity != manager.reportIdentity else { return summary }
-        return downloaded
+        guard let detail = managerDetails[summary.id]?.report,
+              detail.manager.reportIdentity.covers(summary.manager.reportIdentity) else { return summary }
+        return detail
     }
 
     func detailError(for summary: HoldingsPortfolioReport) -> String? {
@@ -95,7 +117,7 @@ final class FamousHoldingsStore {
 
     func loadDetail(for summary: HoldingsPortfolioReport) async {
         guard !Task.isCancelled, isCurrent(summary), !summary.manager.hasCompletePositions,
-              managerDetails[summary.manager.reportIdentity]?.summaryLoadID != summary.loadID else { return }
+              managerDetails[summary.id]?.summaryLoadID != summary.loadID else { return }
         if let task = detailTasks[summary.loadID] {
             await task.value
             return
@@ -122,7 +144,7 @@ final class FamousHoldingsStore {
             }
             let report = await Task.detached(priority: .userInitiated) { HoldingsPortfolioReport(detail) }.value
             guard !Task.isCancelled, isCurrent(summary) else { return }
-            managerDetails[requested] = Detail(summaryLoadID: summary.loadID, report: report)
+            rememberComplete(report, for: summary)
         } catch is CancellationError {
             return
         } catch {
