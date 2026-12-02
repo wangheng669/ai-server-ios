@@ -120,10 +120,8 @@ final class AIServerClientAppDelegate: NSObject, UIApplicationDelegate, UNUserNo
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
-        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { return }
-        let content = response.notification.request.content
         await MainActor.run {
-            PersonPushNavigationStore.shared.handle(content)
+            PersonPushNavigationStore.shared.handle(response)
         }
     }
 
@@ -148,6 +146,9 @@ final class FocusSceneDelegate: NSObject, UIWindowSceneDelegate {
         willConnectTo session: UISceneSession,
         options connectionOptions: UIScene.ConnectionOptions
     ) {
+        if let response = connectionOptions.notificationResponse {
+            PersonPushNavigationStore.shared.handle(response, in: scene)
+        }
         if let shortcutItem = connectionOptions.shortcutItem {
             handleNotificationShortcut(shortcutItem)
         }
@@ -437,15 +438,23 @@ struct PushNotificationDetailsView: View {
 enum NotificationPresentationDismissal {
     private static var dismissal: Task<Void, Never>?
 
+    static func finishCurrentDismissal() async {
+        await dismissal?.value
+    }
+
     static func dismissPresentedContent(from root: UIViewController) async {
-        if let dismissal {
-            await dismissal.value
-            return
+        while !Task.isCancelled, root.presentedViewController != nil {
+            if let dismissal {
+                await dismissal.value
+            } else {
+                let task = Task {
+                    await dismissStack(from: root)
+                    Self.dismissal = nil
+                }
+                dismissal = task
+                await task.value
+            }
         }
-        let task = Task { await dismissStack(from: root) }
-        dismissal = task
-        await task.value
-        dismissal = nil
     }
 
     private static func dismissStack(from root: UIViewController) async {
@@ -472,7 +481,7 @@ enum NotificationPresentationDismissal {
     }
 }
 
-private struct NotificationPresentationAnchor: UIViewRepresentable {
+struct NotificationPresentationAnchor: UIViewRepresentable {
     let resolve: (UIView) -> Void
 
     final class AnchorView: UIView {
@@ -497,7 +506,23 @@ private struct NotificationPresentationAnchor: UIViewRepresentable {
 final class PersonPushNavigationStore: ObservableObject {
     static let shared = PersonPushNavigationStore()
 
-    @Published private(set) var request: PushNotificationDestination?
+    struct Request: Identifiable {
+        struct ID: Hashable {
+            let identifier: String
+            let deliveredAt: Date
+        }
+        enum Destination {
+            case bookshelf
+            case details(PushNotificationDestination)
+        }
+
+        let id: ID
+        var sceneID: String?
+        let destination: Destination
+    }
+
+    @Published private(set) var request: Request?
+    private var recentDeliveries: [Request.ID] = []
     private var prepared: (target: PushNotificationDestination.Target, server: URL, expires: Date, load: Task<PushNotificationContent, Error>)?
 
     private func target(for content: UNNotificationContent) -> PushNotificationDestination.Target? {
@@ -519,9 +544,37 @@ final class PersonPushNavigationStore: ObservableObject {
         prepared = (target, server, .now.addingTimeInterval(30), Task(priority: .utility) { try await target.fetch(using: api) })
     }
 
-    func handle(_ content: UNNotificationContent) {
-        guard let target = target(for: content) else { return }
-        request?.initialLoad?.cancel()
+    func handle(_ response: UNNotificationResponse, in scene: UIScene? = nil) {
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { return }
+        let notification = response.notification
+        let id = Request.ID(identifier: notification.request.identifier, deliveredAt: notification.date)
+        let sceneID = (scene ?? response.targetScene)?.session.persistentIdentifier
+        // The scene connection and the notification delegate can report the same tap.
+        if recentDeliveries.contains(id) {
+            if request?.id == id, let sceneID, request?.sceneID != sceneID {
+                request?.sceneID = sceneID
+            }
+            return
+        }
+        let content = notification.request.content
+        let destination: Request.Destination
+        if id.identifier == ReadingReminderManager.notificationID {
+            destination = .bookshelf
+        } else if let target = target(for: content) {
+            destination = .details(details(for: content, target: target))
+        } else {
+            return
+        }
+
+        recentDeliveries.append(id)
+        if recentDeliveries.count > 16 { recentDeliveries.removeFirst() }
+        if case let .details(previous) = request?.destination { previous.initialLoad?.cancel() }
+        request = Request(id: id, sceneID: sceneID, destination: destination)
+    }
+
+    private func details(
+        for content: UNNotificationContent, target: PushNotificationDestination.Target
+    ) -> PushNotificationDestination {
         let server = ServerConfiguration.currentURL
         let api = APIClient(baseURL: server)
         let preparedLoad = prepared
@@ -541,7 +594,7 @@ final class PersonPushNavigationStore: ObservableObject {
             return try await target.fetch(using: api)
         }
         let kind = content.userInfo["kind"] as? String
-        request = PushNotificationDestination(
+        return PushNotificationDestination(
             target: target,
             title: content.title,
             summary: content.body,
@@ -549,6 +602,19 @@ final class PersonPushNavigationStore: ObservableObject {
                 || content.categoryIdentifier == "focus-report",
             initialLoad: initialLoad
         )
+    }
+
+    func request(for scene: UIScene, phase: ScenePhase, claiming idToClaim: Request.ID? = nil) -> Request? {
+        guard phase != .background, var pending = request else { return nil }
+        if let idToClaim, pending.id != idToClaim { return nil }
+        let sceneID = scene.session.persistentIdentifier
+        if let target = pending.sceneID { return target == sceneID ? pending : nil }
+        guard phase == .active else { return nil }
+        if idToClaim != nil {
+            pending.sceneID = sceneID
+            request = pending
+        }
+        return pending
     }
 
     func clear() {
@@ -753,6 +819,7 @@ private struct EditorialRootView: View {
     @StateObject private var personPushNavigation = PersonPushNavigationStore.shared
     @State private var pageStores = EditorialPageStores()
     @State private var selectedTab = EditorialPreview.initialTab
+    @State private var presentedKnowledgeSection = LearningView.initialSection.map(KnowledgeSectionPresentation.init)
     @State private var notificationPresentationAnchor: UIView?
     @State private var presentedNotificationDetails: PushNotificationDestination?
     @State private var lastDynamicTab: EditorialTab = .observation
@@ -766,7 +833,13 @@ private struct EditorialRootView: View {
         scenePhase == .active && personPushNavigation.request == nil && presentedNotificationDetails == nil
     }
 
+    private var notificationRequestID: PersonPushNavigationStore.Request.ID? {
+        guard let scene = notificationPresentationAnchor?.window?.windowScene else { return nil }
+        return personPushNavigation.request(for: scene, phase: scenePhase)?.id
+    }
+
     var body: some View {
+        let notificationID = notificationRequestID
         ZStack {
             tabContent(.world) {
                 TodayWorldView(
@@ -789,7 +862,8 @@ private struct EditorialRootView: View {
             tabContent(.learning) {
                 LearningView(
                     peopleStore: pageStores.people,
-                    store: pageStores.learning
+                    store: pageStores.learning,
+                    presentedSection: $presentedKnowledgeSection
                 )
             }
         }
@@ -874,21 +948,36 @@ private struct EditorialRootView: View {
             catch { return }
             await pageStores.prefetchOtherTabs(whileViewing: selectedTab)
         }
-        .task(id: NotificationNavigationTaskID(
-            requestID: personPushNavigation.request?.id,
-            canPresent: scenePhase != .background,
-            anchorReady: notificationPresentationAnchor != nil
-        )) {
-            guard scenePhase != .background,
-                  let request = personPushNavigation.request,
-                  let root = notificationPresentationAnchor?.window?.rootViewController else { return }
-            if root.presentedViewController != nil {
-                await NotificationPresentationDismissal.dismissPresentedContent(from: root)
+        .task(id: notificationID) {
+            guard !Task.isCancelled, let notificationID, let window = notificationPresentationAnchor?.window,
+                  let root = window.rootViewController, let scene = window.windowScene,
+                  let request = personPushNavigation.request(for: scene, phase: scenePhase, claiming: notificationID) else { return }
+            await NotificationPresentationDismissal.finishCurrentDismissal()
+            guard !Task.isCancelled, personPushNavigation.request(for: scene, phase: scenePhase)?.id == request.id else { return }
+            let currentBookshelf: UIViewController?
+            if case .bookshelf = request.destination, selectedTab == .learning {
+                currentBookshelf = presentedKnowledgeSection?.presentedBookshelf(in: root)
+            } else {
+                currentBookshelf = nil
             }
-            guard !Task.isCancelled, personPushNavigation.request?.id == request.id else { return }
+            let presenter = currentBookshelf ?? root
+            if presenter.presentedViewController != nil {
+                await NotificationPresentationDismissal.dismissPresentedContent(from: presenter)
+            }
+            guard !Task.isCancelled, personPushNavigation.request(for: scene, phase: scenePhase)?.id == request.id else { return }
             presentedExternalLink = nil
             showsSignalFilters = false
-            presentedNotificationDetails = request
+            switch request.destination {
+            case .bookshelf:
+                presentedNotificationDetails = nil
+                selectedTab = .learning
+                if presentedKnowledgeSection?.presentedBookshelf(in: root) == nil {
+                    presentedKnowledgeSection = KnowledgeSectionPresentation(.books)
+                }
+            case .details(let destination):
+                presentedKnowledgeSection = nil
+                presentedNotificationDetails = destination
+            }
             personPushNavigation.clear()
         }
         .onChange(of: selectedTab, initial: true) { _, tab in
@@ -970,12 +1059,6 @@ private struct EditorialDeploymentOverlay: View {
             }
         }
     }
-}
-
-private struct NotificationNavigationTaskID: Equatable {
-    let requestID: UUID?
-    let canPresent: Bool
-    let anchorReady: Bool
 }
 
 private struct RootNavigationBar: View {

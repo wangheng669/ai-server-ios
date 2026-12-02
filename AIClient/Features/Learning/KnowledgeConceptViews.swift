@@ -208,7 +208,7 @@ private struct KnowledgeConceptDetailPage: View {
     @State private var detail: KnowledgeConceptDetail?
     @State private var failed = false
     @State private var retry = 0
-    @State private var reference: WikipediaEntity?
+    @State private var reference: WikipediaArticleLink?
 
     var body: some View {
         ScrollView {
@@ -259,10 +259,7 @@ private struct KnowledgeConceptDetailPage: View {
                 }
                 if let card = detail?.card ?? initialCard, let url = card.wikipediaURL {
                     Button {
-                        reference = WikipediaEntity(
-                            id: card.id, term: card.wikipediaTitle, title: card.wikipediaTitle,
-                            summary: card.summary, url: url
-                        )
+                        WikipediaArticleLink.open(url) { reference = $0 }
                     } label: {
                         Label("阅读维基百科", systemImage: "book.pages")
                             .font(.subheadline.weight(.semibold))
@@ -294,8 +291,8 @@ private struct KnowledgeConceptDetailPage: View {
                 if !Task.isCancelled { failed = true }
             }
         }
-        .appSheet(item: $reference) { entity in
-            WikipediaReaderView(entity: entity)
+        .appSheet(item: $reference) { article in
+            WikipediaReaderView(article: article)
                 .wikipediaReaderPresentation()
         }
     }

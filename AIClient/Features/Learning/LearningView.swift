@@ -24,7 +24,8 @@ struct LearningView: View {
     @State private var selectedConcept: KnowledgeConceptCard?
     @State private var selectedConceptID: String?
     @State private var shuffledConcepts: [KnowledgeConceptCard] = []
-    @State private var presentedSection: KnowledgeSection? = {
+    @Binding private var presentedSection: KnowledgeSectionPresentation?
+    static let initialSection: KnowledgeSection? = {
         #if DEBUG
         let arguments = ProcessInfo.processInfo.arguments
         if arguments.contains("--city-preview") || arguments.contains("--city-province-preview") ||
@@ -58,10 +59,12 @@ struct LearningView: View {
     @MainActor
     init(
         peopleStore: PeopleStore,
-        store: LearningStore
+        store: LearningStore,
+        presentedSection: Binding<KnowledgeSectionPresentation?>
     ) {
         self.peopleStore = peopleStore
         _store = State(initialValue: store)
+        _presentedSection = presentedSection
     }
 
     var body: some View {
@@ -76,8 +79,14 @@ struct LearningView: View {
         .scrollIndicators(.hidden)
         .background(KnowledgePagePalette.canvas.ignoresSafeArea())
         .accessibilityIdentifier("knowledge-home")
-        .appSheet(item: $presentedSection, onDismiss: resetSectionSelection) { section in
-            knowledgeSection(section)
+        .appSheet(item: $presentedSection, onDismiss: resetSectionSelection) { presentation in
+            knowledgeSection(presentation.section)
+                .background {
+                    if presentation.section == .books {
+                        NotificationPresentationAnchor { presentation.bookshelfAnchor = $0 }
+                            .frame(width: 0, height: 0)
+                    }
+                }
         }
         .appSheet(item: $resumedLesson) { route in
             lessonDetail(route)
@@ -159,7 +168,7 @@ struct LearningView: View {
 
         return VStack(alignment: .leading, spacing: 12) {
             Button {
-                presentedSection = .investment
+                presentedSection = KnowledgeSectionPresentation(.investment)
             } label: {
                 HStack(spacing: 8) {
                     Label("投资学习", systemImage: KnowledgeSection.investment.icon)
@@ -247,7 +256,7 @@ struct LearningView: View {
                 error: store.bookshelfErrorMessage
             ),
             itemTitle: book?.title,
-            open: { presentedSection = .books }
+            open: { presentedSection = KnowledgeSectionPresentation(.books) }
         ) {
             KnowledgeHomeImage(url: book?.coverURL, size: CGSize(width: 120, height: 128)) { image in
                 if let image {
@@ -271,7 +280,7 @@ struct LearningView: View {
                 error: store.conceptLibraryErrorMessage
             ),
             itemTitle: concept?.title,
-            open: { presentedSection = .concepts }
+            open: { presentedSection = KnowledgeSectionPresentation(.concepts) }
         ) {
             KnowledgeHomeImage(url: concept?.coverURL, size: CGSize(width: 68, height: 68)) { image in
                 if let image {
@@ -324,7 +333,7 @@ struct LearningView: View {
         @ViewBuilder artwork: @escaping () -> Artwork
     ) -> some View {
         Button {
-            presentedSection = section
+            presentedSection = KnowledgeSectionPresentation(section)
         } label: {
             KnowledgeDirectoryRow(title: section.title, subtitle: subtitle) {
                 artwork()
@@ -931,7 +940,22 @@ struct LearningView: View {
     }
 }
 
-private enum KnowledgeSection: String, Identifiable {
+final class KnowledgeSectionPresentation: Identifiable {
+    let id = UUID()
+    let section: KnowledgeSection
+    weak var bookshelfAnchor: UIView?
+
+    init(_ section: KnowledgeSection) { self.section = section }
+
+    @MainActor func presentedBookshelf(in root: UIViewController) -> UIViewController? {
+        guard let presented = root.presentedViewController, !presented.isBeingDismissed,
+              let view = presented.viewIfLoaded, let bookshelfAnchor,
+              bookshelfAnchor.isDescendant(of: view) else { return nil }
+        return presented
+    }
+}
+
+enum KnowledgeSection: String, Identifiable {
     case investment
     case books
     case concepts
@@ -2550,7 +2574,7 @@ private struct BookMetadataLine: View {
 final class ReadingReminderManager {
     static let shared = ReadingReminderManager()
 
-    private static let notificationID = "learning.daily-reading-reminder"
+    static let notificationID = "learning.daily-reading-reminder"
     private static let enabledKey = "learning.daily-reading-reminder.enabled"
 
     private(set) var isEnabled = UserDefaults.standard.object(forKey: enabledKey) == nil

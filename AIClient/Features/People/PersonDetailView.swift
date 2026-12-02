@@ -135,26 +135,6 @@ enum PeopleImagePreheater {
     }
 }
 
-enum PersonWikipediaPresentation {
-    static func entity(
-        for person: SpecialPerson,
-        account: PersonSocialAccount
-    ) -> WikipediaEntity? {
-        guard let url = account.profileURL,
-              let host = url.host?.lowercased(),
-              host == "wikipedia.org" || host.hasSuffix(".wikipedia.org") else {
-            return nil
-        }
-        return WikipediaEntity(
-            id: account.id,
-            term: person.name,
-            title: account.displayHandle,
-            summary: person.summary,
-            url: url
-        )
-    }
-}
-
 private struct PersonDetailPage: View {
     private struct ArticleSelection: Identifiable {
         let id: Int64
@@ -191,7 +171,7 @@ private struct PersonDetailPage: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var articleSearchIsFocused: Bool
     @State private var selectedPhoto: PersonPhoto?
-    @State private var presentedWikipediaEntity: WikipediaEntity?
+    @State private var wikipediaArticle: WikipediaArticleLink?
     #if DEBUG
     @State private var didOpenPreview = false
     #endif
@@ -263,8 +243,8 @@ private struct PersonDetailPage: View {
                 .knowledgeWebLinks()
                 .readingSheetPresentation()
         }
-        .appSheet(item: $presentedWikipediaEntity) { entity in
-            WikipediaReaderView(entity: entity)
+        .appSheet(item: $wikipediaArticle) { article in
+            WikipediaReaderView(article: article)
                 .wikipediaReaderPresentation()
         }
         .task(id: request) {
@@ -367,9 +347,9 @@ private struct PersonDetailPage: View {
         _ account: PersonSocialAccount,
         @ViewBuilder label: () -> Label
     ) -> some View {
-        if let entity = PersonWikipediaPresentation.entity(for: person, account: account) {
+        if let url = account.profileURL, url.isWikipediaURL {
             Button {
-                presentedWikipediaEntity = entity
+                WikipediaArticleLink.open(url) { wikipediaArticle = $0 }
             } label: {
                 label()
             }
@@ -471,7 +451,7 @@ private struct PersonDetailPage: View {
                 }
         case .discussions: relatedContent
         case .profile:
-            PersonProfileView(person: person) { presentedWikipediaEntity = $0 }
+            PersonProfileView(person: person) { wikipediaArticle = $0 }
         }
     }
 
@@ -1402,7 +1382,7 @@ struct XReplyContextCard: View {
 
 private struct PersonProfileView: View {
     let person: SpecialPerson
-    let openWikipedia: (WikipediaEntity) -> Void
+    let openWikipedia: (WikipediaArticleLink) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1530,14 +1510,15 @@ private struct PersonProfileView: View {
 
     @ViewBuilder
     private func socialAccountDestination(_ account: PersonSocialAccount) -> some View {
-        if let entity = PersonWikipediaPresentation.entity(for: person, account: account) {
+        if let url = account.profileURL, url.isWikipediaURL {
+            let article = WikipediaArticleLink(url)
             Button {
-                openWikipedia(entity)
+                WikipediaArticleLink.open(url, present: openWikipedia)
             } label: {
-                socialAccountRow(account, opensInApp: true)
+                socialAccountRow(account, opensInApp: article != nil)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("在应用内查看\(account.displayHandle)的维基百科词条")
+            .accessibilityLabel(article != nil ? "在应用内查看\(account.displayHandle)的维基百科词条" : "打开\(account.displayHandle)的维基百科网页")
         } else if let url = account.profileURL {
             Link(destination: url) {
                 socialAccountRow(account, opensInApp: false)
