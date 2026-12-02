@@ -18,71 +18,75 @@ enum HoldingPositionFilter: CaseIterable, Identifiable {
 
     var title: String { action?.title ?? "当前持仓" }
 
-    func count(in manager: FamousHoldingsManager) -> Int {
-        switch self {
-        case .current: manager.positionsCount
-        case .new: manager.summary.new
-        case .increased: manager.summary.increased
-        case .decreased: manager.summary.decreased
-        case .exited: manager.summary.exited
-        case .unchanged: manager.summary.unchanged
-        }
-    }
-
-    func positions(in manager: FamousHoldingsManager) -> [FamousHoldingChange] {
-        if self == .exited { return manager.exitedPositions ?? [] }
-        let positions = manager.positions ?? []
-        guard let action else { return positions }
-        return positions.filter { $0.action == action }
+    func includes(_ group: HoldingPositionGroup) -> Bool {
+        if self == .current { return !group.isExited }
+        return group.action == action
     }
 }
 
 struct HoldingPositionNotes: View {
-    let position: FamousHoldingChange
+    let group: HoldingPositionGroup
     let showsDetails: Bool
     let showsChanges: Bool
 
     var body: some View {
-        let type = HoldingDisclosureType(position: position)
-        if showsDetails || showsChanges || type != .shares {
+        let type = group.positions.count == 1 ? group.positions.first.map(HoldingDisclosureType.init(position:)) : nil
+        let disclosureType = type == .shares ? nil : type
+        if showsDetails || showsChanges || disclosureType != nil {
             VStack(alignment: .leading, spacing: 4) {
-                if type != .shares {
-                    Text(type.rawValue)
-                        .foregroundStyle(HoldingsPalette.blue)
+                if let disclosureType {
+                    Text(disclosureType.rawValue).foregroundStyle(HoldingsPalette.blue)
                 }
                 if showsDetails {
-                    let identifiers = [position.titleOfClass, position.cusip]
-                        .filter { !$0.isEmpty }
-                        .joined(separator: " · ")
-                    if !identifiers.isEmpty {
-                        Text(identifiers)
-                            .monospaced()
-                            .foregroundStyle(.secondary)
+                    ForEach(group.positions) { position in
+                        disclosureDetails(position)
                     }
                 }
                 if showsChanges {
-                    Text(position.action.title)
-                        .foregroundStyle(actionColor(position.action))
-                    + Text(" · 权重 \(holdingPercentagePoints(position.weightChangePct))")
-                        .foregroundStyle(weightChangeColor(position.weightChangePct))
+                    let weightChange = Text("权重 \(holdingPercentagePoints(group.weightChangePct))")
+                        .foregroundStyle(weightChangeColor(group.weightChangePct))
+                    if let action = group.action {
+                        Text(action.title + " · ").foregroundStyle(actionColor(action)) + weightChange
+                    } else {
+                        weightChange
+                    }
                 }
             }
             .font(.caption2)
             .padding(.bottom, 7)
         }
     }
+
+    @ViewBuilder
+    private func disclosureDetails(_ position: FamousHoldingChange) -> some View {
+        let isGrouped = group.positions.count > 1
+        let value = group.isExited ? position.previousValueUsd : position.valueUsd
+        let identifiers = [
+            isGrouped ? position.displaySymbol : nil,
+            position.titleOfClass,
+            position.cusip,
+            isGrouped ? holdingUSD(value) : nil
+        ]
+        .compactMap { $0 }
+        .filter { !$0.isEmpty }
+        .joined(separator: " · ")
+        if !identifiers.isEmpty {
+            Text(identifiers).monospaced().foregroundStyle(.secondary)
+        }
+    }
 }
 
 struct HoldingPositionIdentity: View {
-    let position: FamousHoldingChange
+    let group: HoldingPositionGroup
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(position.name)
+            Text(group.summary.name)
                 .font(.subheadline.weight(.semibold))
                 .fixedSize(horizontal: false, vertical: true)
 
-            let identifiers = [position.symbol, position.titleOfClass]
+            let security = group.positions.count == 1 ? group.positions.first : nil
+            let identifiers = [group.summary.symbol, security?.titleOfClass]
                 .compactMap { $0 }
                 .filter { !$0.isEmpty }
                 .joined(separator: " · ")
@@ -92,8 +96,7 @@ struct HoldingPositionIdentity: View {
                     .foregroundStyle(.secondary)
             }
 
-            let type = HoldingDisclosureType(position: position)
-            if type != .shares {
+            if let security, case let type = HoldingDisclosureType(position: security), type != .shares {
                 Text(type.rawValue)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(HoldingsPalette.blue)
