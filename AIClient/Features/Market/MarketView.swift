@@ -888,7 +888,7 @@ private struct MarketInstrumentDetailView: View {
         .task(id: historicalSymbol) {
             if isIndex {
                 await store.loadIndexConstituents(symbol: historicalSymbol)
-            } else if isStock || (quote != nil && !isCommodity && symbol != "^VIX") {
+            } else if isStock || (quote != nil && !isCommodity && MarketIndicatorIcon.Kind(symbol: symbol) == nil) {
                 await store.loadCompanyLogo(symbol: symbol, name: instrumentName)
             }
             guard !Task.isCancelled else { return }
@@ -1045,9 +1045,12 @@ private struct MarketInstrumentDetailView: View {
 
     private var detailToolbar: some View {
         HStack(spacing: 9) {
-            if let quote {
-                MarketInstrumentLogo(symbol: quote.symbol, name: quote.presentationName, path: companyLogoPath, size: 37)
-                    .accessibilityHidden(true)
+            if quote != nil || MarketIndicatorIcon.Kind(symbol: symbol) != nil {
+                MarketInstrumentLogo(
+                    symbol: quote?.symbol ?? symbol, name: quote?.presentationName ?? instrumentName,
+                    path: companyLogoPath, size: 37
+                )
+                .accessibilityHidden(true)
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text(instrumentName)
@@ -3086,7 +3089,7 @@ private struct MarketConstituentRow: View {
     }
 }
 
-struct MarketInstrumentLogo: View {
+private struct MarketInstrumentLogo: View {
     let symbol: String
     let name: String
     let path: String?
@@ -3094,93 +3097,10 @@ struct MarketInstrumentLogo: View {
 
     @ViewBuilder
     var body: some View {
-        if symbol == "^VIX" {
-            VIXLogo(size: size)
-        } else if let commodity = CommodityLogoKind(symbol: symbol) {
-            CommodityLogo(kind: commodity, size: size)
+        if let indicator = MarketIndicatorIcon.Kind(symbol: symbol) {
+            MarketIndicatorIcon(kind: indicator, size: size)
         } else {
             CompanyLogo(name: name, path: path, size: size)
-        }
-    }
-}
-
-private struct VIXLogo: View {
-    var size: CGFloat = 40
-
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [Color(red: 0.98, green: 0.42, blue: 0.24), Color(red: 0.72, green: 0.12, blue: 0.28)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-            Text("VIX")
-                .font(.system(size: size * 0.28, weight: .heavy, design: .rounded))
-                .foregroundStyle(.white)
-        }
-        .frame(width: size, height: size)
-        .overlay {
-            RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
-                .stroke(Color.white.opacity(0.24), lineWidth: 0.75)
-        }
-        .accessibilityLabel("VIX 恐慌指数标识")
-    }
-}
-
-private struct CommodityLogo: View {
-    let kind: CommodityLogoKind
-    var size: CGFloat = 40
-
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
-                .fill(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing))
-            Circle()
-                .fill(Color.white.opacity(0.14))
-                .frame(width: size * 0.72, height: size * 0.72)
-                .offset(x: size * 0.25, y: size * 0.24)
-            if kind.isLivestock {
-                Text(kind.logoText)
-                    .font(.system(size: size * 0.52))
-            } else {
-                Text(kind.logoText)
-                    .font(.system(size: size * (kind == .crudeOil ? 0.25 : 0.32), weight: .bold, design: .rounded))
-                    .foregroundStyle(.white)
-                    .minimumScaleFactor(0.72)
-            }
-        }
-        .frame(width: size, height: size)
-        .overlay {
-            RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
-                .stroke(Color.white.opacity(0.24), lineWidth: 0.75)
-        }
-        .shadow(color: colors.last?.opacity(0.18) ?? .clear, radius: 2, y: 1)
-        .accessibilityLabel("\(kind.accessibilityName)标识")
-    }
-
-    private var colors: [Color] {
-        switch kind {
-        case .gold:
-            [Color(red: 0.98, green: 0.75, blue: 0.18), Color(red: 0.73, green: 0.43, blue: 0.03)]
-        case .crudeOil:
-            [Color(red: 0.29, green: 0.31, blue: 0.34), Color(red: 0.08, green: 0.09, blue: 0.11)]
-        case .copper:
-            [Color(red: 0.86, green: 0.46, blue: 0.25), Color(red: 0.55, green: 0.20, blue: 0.10)]
-        case .silver:
-            [Color(red: 0.76, green: 0.81, blue: 0.87), Color(red: 0.38, green: 0.46, blue: 0.57)]
-        case .naturalGas:
-            [Color(red: 0.24, green: 0.67, blue: 0.96), Color(red: 0.10, green: 0.32, blue: 0.72)]
-        case .corn:
-            [Color(red: 0.64, green: 0.76, blue: 0.20), Color(red: 0.23, green: 0.48, blue: 0.15)]
-        case .liveCattle:
-            [Color(red: 0.73, green: 0.49, blue: 0.27), Color(red: 0.35, green: 0.20, blue: 0.12)]
-        case .feederCattle:
-            [Color(red: 0.38, green: 0.63, blue: 0.45), Color(red: 0.15, green: 0.34, blue: 0.22)]
-        case .leanHogs:
-            [Color(red: 0.94, green: 0.53, blue: 0.61), Color(red: 0.68, green: 0.23, blue: 0.34)]
         }
     }
 }
