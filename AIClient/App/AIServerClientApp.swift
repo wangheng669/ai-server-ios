@@ -702,7 +702,9 @@ private struct EditorialRootView: View {
     var body: some View {
         ZStack {
             tabContent(.world) {
-                TodayWorldView(store: pageStores.today, marketStore: pageStores.market)
+                TodayWorldView(
+                    store: pageStores.today, marketStore: pageStores.market, feedModel: pageStores.loadedFeed
+                )
             }
             tabContent(.signal) {
                 GoogleSignalView(sentiment: signalSentiment)

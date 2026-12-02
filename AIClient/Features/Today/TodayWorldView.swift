@@ -186,7 +186,7 @@ final class TodayWorldStore: ObservableObject {
     private func prepareSources(baseURL: URL, retry: Bool) {
         guard let edition = displayedEdition, let current = brief, sourcePreparation == nil else { return }
         let missingIDs = current.sourceIDs.filter { current.sources[$0] == nil }
-        guard retry || !missingIDs.isEmpty || !current.hasPreparedPreviews else { return }
+        guard retry || !missingIDs.isEmpty || !current.hasFinishedLoadingSources else { return }
         isLoadingSources = !missingIDs.isEmpty
         sourcePreparation = Task {
             defer {
@@ -219,14 +219,11 @@ final class TodayWorldStore: ObservableObject {
                 await ImageLoader.prefetchAvatars(avatarURLs, maximumCount: avatarURLs.count)
             }
 
-            if usesPublishedSnapshots, !current.hasPreparedPreviews || !fetchedPosts.isEmpty {
+            if usesPublishedSnapshots, !current.hasFinishedLoadingSources || !fetchedPosts.isEmpty {
                 let snapshot = TodayEditionSnapshot(edition: edition, sourcePosts: projection.sources.mapValues(\.post))
                 await DisplaySnapshotCache.editions.save(snapshot, key: baseURL.absoluteString, at: Date())
             }
             guard !Task.isCancelled else { return }
-            await projection.preparePreviews()
-            guard !Task.isCancelled else { return }
-            brief = projection
             await translationPrewarm
         }
     }
@@ -368,15 +365,17 @@ struct TodayWorldView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var store: TodayWorldStore
     private let marketStore: MarketStore
+    private let feedModel: NewsFeedViewModel?
     @State private var waitingForRechargeReturn = false
     @State private var showsStatus = false
     @State private var showsTools = false
     @State private var cardSelection: (date: String, index: Int)?
     @State private var groupJump: TodayBriefGroupJump?
 
-    init(store: TodayWorldStore, marketStore: MarketStore) {
+    init(store: TodayWorldStore, marketStore: MarketStore, feedModel: NewsFeedViewModel?) {
         _store = StateObject(wrappedValue: store)
         self.marketStore = marketStore
+        self.feedModel = feedModel
     }
 
     var body: some View {
@@ -441,6 +440,7 @@ struct TodayWorldView: View {
                         TodayBriefOverviewView(
                             brief: brief,
                             marketStore: marketStore,
+                            feedModel: feedModel,
                             viewport: CGSize(
                                 width: viewport.width,
                                 height: readingHeight - topInset - headingHeight - 8
@@ -705,8 +705,6 @@ struct TodaySourcePresentation: Identifiable, Sendable {
     let avatarURL: URL?
     let quoteAvatarURL: URL?
     let time: String?
-    let media: XPostMediaPresentation
-    let previewURLs: [URL]
 
     var id: Int { post.id }
 
@@ -722,116 +720,5 @@ struct TodaySourcePresentation: Identifiable, Sendable {
         avatarURL = post.avatarURL
         quoteAvatarURL = sourceQuote?.author?.profileImageURL.flatMap(URL.init(string:))
         time = post.articlePostAt.flatMap(TodayBriefDate.timestamp) ?? post.formattedTime
-        let presentation = post.xFeedMedia
-        media = presentation
-        let mainPreviews = if presentation.videoURL != nil {
-            [post.xFeedVideoPoster].compactMap { $0 }
-        } else {
-            presentation.imageURLs
-        }
-        let quotedPreviews = presentation.quotedMedia.compactMap { media in
-            media.playbackURL == nil ? media.feedDisplayURL : media.previewURL
-        }
-        previewURLs = mainPreviews + quotedPreviews
-    }
-}
-
-struct TodaySourceAuthorView: View {
-    let source: TodaySourcePresentation
-
-    var body: some View {
-        HStack(spacing: 10) {
-            AvatarView(url: source.avatarURL, name: source.author, size: 40)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(source.author)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(TodayBriefStyle.accent)
-                if let time = source.time {
-                    Text(time).font(.caption).foregroundStyle(.secondary)
-                }
-            }
-        }
-        .accessibilityElement(children: .combine)
-    }
-}
-
-struct TodayInlineSourceView: View {
-    let source: TodaySourcePresentation
-    let width: CGFloat
-    let allowsTranslation: Bool
-
-    private var chineseText: String? {
-        if let chinese = LocalTranslatedText.chineseText(source.chineseText) { return chinese }
-        guard let tweetID = source.post.xTweetID else { return nil }
-        return FeedTranslationCache.shared.cachedXTranslation(tweetID: tweetID, original: source.originalText)
-    }
-
-    private func cachedTranslation(for input: XTranslationInput?) -> String? {
-        guard let input else { return nil }
-        return FeedTranslationCache.shared.cachedXTranslation(tweetID: input.tweetID, original: input.original)
-    }
-
-    private var quotedPost: XQuotedPost? {
-        guard var quote = source.quote else { return nil }
-        if let translated = cachedTranslation(for: source.post.xQuoteTranslationInput) {
-            quote.textZH = translated
-        }
-        return quote
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if source.post.xBodyContainsOnlyLinks {
-                if source.quote == nil {
-                    Text(source.originalText)
-                        .textSelection(.enabled)
-                }
-            } else if source.post.xBodyHasNoLanguageText {
-                Text(source.originalText)
-                    .textSelection(.enabled)
-            } else {
-                FeedReaderTranslationText(
-                    original: source.originalText, chinese: chineseText, field: .body, isActive: allowsTranslation,
-                    sourceLanguageHint: source.post.xTranslationLanguageHint
-                )
-                .font(.body)
-                .foregroundStyle(TodayBriefStyle.ink)
-                .lineSpacing(5)
-                .textSelection(.enabled)
-            }
-
-            if let reply = source.reply, reply.displayText != nil {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("回复")
-                    FeedReaderTranslationText(
-                        original: reply.text,
-                        chinese: LocalTranslatedText.chineseText(reply.textZH)
-                            ?? cachedTranslation(for: source.post.xReplyTranslationInput),
-                        field: .reply, isActive: allowsTranslation
-                    )
-                }
-                .font(.subheadline)
-                .lineSpacing(4)
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-            }
-            if source.media.videoURL != nil || !source.media.imageURLs.isEmpty {
-                XFeedMediaView(post: source.post, timelineWidth: width, showsQuotedPost: false)
-            }
-            if let quote = quotedPost {
-                XFeedQuotedPostCard(
-                    quote: quote,
-                    media: source.media.quotedMedia,
-                    availableWidth: width,
-                    isDetail: true,
-                    showsTranslationOnly: true,
-                    isTranslationActive: allowsTranslation
-                )
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("today-source-\(source.id)")
     }
 }

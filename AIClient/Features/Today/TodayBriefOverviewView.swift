@@ -219,8 +219,6 @@ struct TodayBriefProjection: Sendable {
     private var activityReportReferences: TodayActivityReportReferences
     private(set) var sources: [Int: TodaySourcePresentation] = [:]
     private(set) var hasFinishedLoadingSources = false
-    private(set) var previews: [URL: UIImage] = [:]
-    private(set) var hasPreparedPreviews = false
 
     func sectionTitle(at index: Int) -> String? {
         guard !cards.isEmpty else { return nil }
@@ -248,22 +246,6 @@ struct TodayBriefProjection: Sendable {
                 [sources[id]?.avatarURL, sources[id]?.quoteAvatarURL].compactMap { $0 }
             }
         }
-    }
-
-    @MainActor
-    mutating func preparePreviews() async {
-        var seen = Set(previews.keys)
-        let scale = UIScreen.main.scale
-        let requests = cards.flatMap { card in
-            card.postIDs.flatMap { sources[$0]?.previewURLs ?? [] }
-        }.compactMap { url -> (URL, ImageLoader.Request)? in
-            guard seen.insert(url).inserted else { return nil }
-            let resolved = ImageLoader.request(for: url, targetSize: nil, scale: scale)
-            return (url, ImageLoader.Request(url: resolved.url, pixelLimit: 640, scale: scale))
-        }
-        let prepared = await ImageLoader.prepareReadingImages(requests)
-        previews.merge(prepared) { saved, _ in saved }
-        hasPreparedPreviews = true
     }
 
     mutating func finishLoadingSources(_ posts: [Int: Post]) {
@@ -363,6 +345,7 @@ struct TodayBriefGroupJump: Equatable {
 struct TodayBriefOverviewView: View {
     let brief: TodayBriefProjection
     let marketStore: MarketStore
+    let feedModel: NewsFeedViewModel?
     let viewport: CGSize
     let isLoadingSources: Bool
     let retryReport: () async -> Void
@@ -379,8 +362,8 @@ struct TodayBriefOverviewView: View {
                     .padding(TodayBriefStyle.horizontalInset)
             } else {
                 TodayBriefDeck(
-                    brief: brief, marketStore: marketStore, viewport: viewport, isLoadingSources: isLoadingSources,
-                    retryReport: retryReport, groupJump: groupJump, selectedIndex: $selectedIndex
+                    brief: brief, marketStore: marketStore, feedModel: feedModel, viewport: viewport,
+                    isLoadingSources: isLoadingSources, retryReport: retryReport, groupJump: groupJump, selectedIndex: $selectedIndex
                 )
             }
         }
@@ -453,128 +436,75 @@ struct TodayBriefGroupBar: View {
     }
 }
 
-private struct TodayOriginalsPanel: View {
-    @AccessibilityFocusState private var headingFocused: Bool
-    @State private var headerHeight: CGFloat?
-    @State private var contentHeight: CGFloat?
+private struct TodaySourceReader: View {
+    @Environment(\.dismiss) private var dismiss
     @State private var selectedSourceID: Int?
 
     let sources: [TodaySourcePresentation]
     let referenceCount: Int
-    let width: CGFloat
-    let isCurrent: Bool
-    let isLoadingSources: Bool
+    let isLoading: Bool
     let retryReport: () async -> Void
-    let measure: (CGFloat) -> Void
-
-    private var selectedSource: TodaySourcePresentation? {
-        sources.first { $0.id == selectedSourceID } ?? sources.first
-    }
-
-    private var naturalHeight: CGFloat? {
-        guard let headerHeight, let contentHeight else { return nil }
-        return ceil(headerHeight + 1 + contentHeight)
-    }
+    let feedModel: NewsFeedViewModel?
 
     var body: some View {
-        VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 0) {
-                Group {
-                    if let selectedSource {
-                        TodaySourceAuthorView(source: selectedSource)
-                    } else {
-                        Text("来源").font(.headline)
+        if let source = sources.first(where: { $0.id == selectedSourceID }) ?? sources.first {
+            FeedPostSheetContent(post: source.post, model: feedModel)
+                .id(source.id)
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if sources.count > 1 || sources.count < referenceCount {
+                        sourceBar(current: source)
                     }
                 }
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                .accessibilityAddTraits(.isHeader)
-                .accessibilityFocused($headingFocused)
-                if sources.count > 1, let selectedSource {
-                    HStack {
-                        Text("来源").font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        Menu {
-                            ForEach(sources) { source in
-                                let label = [source.author, source.time].compactMap { $0 }.joined(separator: " · ")
-                                Button {
-                                    selectedSourceID = source.id
-                                } label: {
-                                    if source.id == selectedSource.id {
-                                        Label(label, systemImage: "checkmark")
-                                    } else {
-                                        Text(label)
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Text(selectedSource.author)
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.caption2)
-                            }
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(TodayBriefStyle.accent)
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: 36)
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 8)
-                                    .strokeBorder(TodayBriefStyle.surfaceOutline)
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel("选择来源")
-                        .accessibilityValue([selectedSource.author, selectedSource.time].compactMap { $0 }.joined(separator: "，"))
-                    }
-                }
+        } else {
+            VStack(spacing: 10) {
+                sourceStatus
             }
-            .padding(.horizontal, TodayBriefStyle.horizontalInset)
-            .padding(.vertical, 9)
-            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { headerHeight = $0 }
-            TodayBriefStyle.rule.frame(height: 1)
-                .padding(.horizontal, TodayBriefStyle.horizontalInset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .floatingSheetClose("关闭阅读", action: dismiss.callAsFunction)
+        }
+    }
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if let source = selectedSource {
-                        TodayInlineSourceView(
-                            source: source,
-                            width: max(1, width - TodayBriefStyle.horizontalInset * 2),
-                            allowsTranslation: isCurrent
-                        )
+    private func sourceBar(current: TodaySourcePresentation) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if sources.count > 1 {
+                Picker(selection: Binding(
+                    get: { current.id },
+                    set: { selectedSourceID = $0 }
+                )) {
+                    ForEach(sources) { source in
+                        Text([source.author, source.time].compactMap { $0 }.joined(separator: " · "))
+                            .tag(source.id)
                     }
+                } label: {
+                    Text("选择来源")
+                }
+                .pickerStyle(.menu)
+            }
+            if sources.count < referenceCount {
+                HStack {
                     sourceStatus
                 }
-                .padding(TodayBriefStyle.horizontalInset)
-                .padding(.bottom, 44)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { contentHeight = $0 }
             }
-            .id(selectedSource?.id)
-            .scrollBounceBehavior(.basedOnSize)
-            .scrollIndicators(.hidden)
         }
-        .accessibilityElement(children: .contain)
-        .onChange(of: naturalHeight, initial: true) { _, height in
-            if let height { measure(height) }
-        }
-        .onChange(of: isCurrent, initial: true) { _, current in headingFocused = current }
+        .font(.subheadline)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(uiColor: .systemBackground))
+        .overlay(alignment: .bottom) { Divider() }
     }
 
     @ViewBuilder
     private var sourceStatus: some View {
-        let missing = referenceCount - sources.count
         if referenceCount == 0 {
             Text("暂无来源内容").font(.footnote).foregroundStyle(.secondary)
-        } else if missing > 0, isLoadingSources {
-            ProgressView("正在加载来源").controlSize(.small)
+        } else if isLoading {
+            ProgressView("正在加载来源").controlSize(.small).font(.footnote)
+        } else {
+            Text("\(referenceCount - sources.count) 条来源暂不可用")
                 .font(.footnote)
-        } else if missing > 0 {
-            HStack {
-                Text("\(missing) 条来源暂不可用").font(.footnote).foregroundStyle(.secondary)
-                Spacer(minLength: 8)
-                TodayReportRetryButton(isRefreshing: false, retry: retryReport)
-            }
+                .foregroundStyle(.secondary)
+            TodayReportRetryButton(isRefreshing: false, retry: retryReport)
         }
     }
 }
@@ -604,8 +534,6 @@ private struct TodayBriefDeck: View {
     @State private var activityStore = TodayActivityStore()
     @State private var presentedStock: MarketDetailRoute?
     @State private var reading: Reading?
-    @State private var activityReadingHeight: CGFloat?
-    @State private var originalsHeights: [String: CGFloat] = [:]
     @State private var summaryHeights: [String: CGFloat] = [:]
     @State private var settlement: Settlement?
     @State private var pendingSelection: PendingSelection?
@@ -613,22 +541,23 @@ private struct TodayBriefDeck: View {
 
     let brief: TodayBriefProjection
     let marketStore: MarketStore
+    let feedModel: NewsFeedViewModel?
     let viewport: CGSize
     let isLoadingSources: Bool
     let retryReport: () async -> Void
     let groupJump: TodayBriefGroupJump?
     @Binding var selectedIndex: Int
 
-    private enum Reading {
-        case brief
-        case activity(TodaySourcePresentation)
-    }
+    private enum Reading: Identifiable {
+        case card(String)
+        case activity(Post)
 
-    private var showsOriginals: Bool { reading != nil }
-
-    private var openedActivity: TodaySourcePresentation? {
-        if case let .activity(source) = reading { return source }
-        return nil
+        var id: String {
+            switch self {
+            case let .card(id): "card-\(id)"
+            case let .activity(post): "activity-\(post.id)"
+            }
+        }
     }
 
     private enum DragAxis {
@@ -700,31 +629,19 @@ private struct TodayBriefDeck: View {
         }
         let currentIsReady = activityIsReady(at: selection)
         let stockSymbols = isActive ? brief.stockSymbols : []
-        let visibleStockSymbol = !stockSymbols.isEmpty && !showsOriginals ? stock?.symbol : nil
+        let visibleStockSymbol = stockSymbols.isEmpty ? nil : stock?.symbol
         ZStack(alignment: .top) {
-            if showsOriginals {
-                Color.clear.contentShape(Rectangle())
-                    .onTapGesture { setOriginals(false) }
-                    .accessibilityHidden(true)
-            }
             if currentIsReady {
                 summaryDeck(
                     selection: selection, width: cardWidth, height: cardHeight, maximumHeight: maximumHeight,
                     serverURL: serverURL
                 )
                 .padding(.bottom, stagePadding)
-                .opacity(showsOriginals ? 0 : 1)
-                .allowsHitTesting(!showsOriginals)
-                .accessibilityHidden(showsOriginals)
-            } else if !showsOriginals {
+            } else {
                 ProgressView("正在准备今日内容")
                     .controlSize(.small)
                     .foregroundStyle(.secondary)
                     .frame(width: cardWidth, height: cardHeight)
-            }
-            if showsOriginals {
-                originalsDeck(selection: selection, width: cardWidth, maximumHeight: maximumHeight, backLayers: backLayers)
-                    .transition(.opacity)
             }
         }
         .padding(.top, 6)
@@ -744,6 +661,24 @@ private struct TodayBriefDeck: View {
         .contentShape(Rectangle())
         .simultaneousGesture(swipeGesture(cardWidth: cardWidth))
         .marketInstrumentDetailSheet(item: $presentedStock, store: marketStore)
+        .appSheet(item: $reading) { destination in
+            Group {
+                switch destination {
+                case let .card(id):
+                    let postIDs = brief.cards.first { $0.id == id }?.postIDs ?? []
+                    TodaySourceReader(
+                        sources: postIDs.compactMap { brief.sources[$0] },
+                        referenceCount: postIDs.count,
+                        isLoading: isLoadingSources,
+                        retryReport: retryReport,
+                        feedModel: feedModel
+                    )
+                case let .activity(post):
+                    FeedPostSheetContent(post: post, model: feedModel)
+                }
+            }
+            .readingSheetPresentation()
+        }
         .task(id: activeServerURL) {
             guard let activeServerURL else { return }
             await activityStore.observeRealtime(baseURL: activeServerURL)
@@ -786,7 +721,6 @@ private struct TodayBriefDeck: View {
             _ = await closingQuotes
         }
         .onChange(of: brief.cards.map(\.id)) { previous, current in
-            if openedActivity != nil { endOriginals() }
             if let id = previous.indices.contains(selectedIndex) ? previous[selectedIndex] : nil,
                let index = current.firstIndex(of: id) {
                 selectedIndex = index
@@ -796,7 +730,7 @@ private struct TodayBriefDeck: View {
             settlement = nil
             pendingSelection = nil
             summaryHeights = summaryHeights.filter { current.contains($0.key) }
-            originalsHeights = originalsHeights.filter { current.contains($0.key) }
+            if case let .card(id) = reading, !current.contains(id) { reading = nil }
         }
         .onChange(of: brief.date) { _, _ in
             settlement = nil
@@ -806,7 +740,6 @@ private struct TodayBriefDeck: View {
             guard let jump, let section = brief.sectionShortcuts.first(where: { $0.title == jump.title }) else {
                 return
             }
-            if openedActivity != nil { endOriginals() }
             settlement = nil
             if activityIsReady(at: section.firstCardIndex) {
                 pendingSelection = nil
@@ -820,7 +753,7 @@ private struct TodayBriefDeck: View {
                 presentedStock = nil
                 settlement = nil
                 pendingSelection = nil
-                endOriginals()
+                reading = nil
             }
         }
         .accessibilityIdentifier("today-card-pager")
@@ -855,8 +788,8 @@ private struct TodayBriefDeck: View {
             viewportWidth: viewport.width,
             frontHeight: height,
             cardHeight: { summaryHeights[brief.cards[$0].id] },
-            direction: showsOriginals ? 1 : shuffle?.direction ?? 1,
-            progress: showsOriginals ? 0 : shuffle?.progress ?? 0
+            direction: shuffle?.direction ?? 1,
+            progress: shuffle?.progress ?? 0
         ) { index, visibleHeight, contentOpacity, depth in
             let card = brief.cards[index]
             let query = brief.activityQuery(for: card, serverURL: serverURL)
@@ -871,7 +804,9 @@ private struct TodayBriefDeck: View {
                     source: card.postIDs.lazy.compactMap { brief.sources[$0] }.first,
                     marketStore: marketStore,
                     maximumHeight: maximumHeight,
-                    openSource: { setOriginals(true) },
+                    openSource: {
+                        if shuffle == nil { reading = .card(card.id) }
+                    },
                     openStock: { stock in
                         presentedStock = MarketDetailRoute(symbol: stock.symbol, companyName: stock.name)
                     }
@@ -893,7 +828,7 @@ private struct TodayBriefDeck: View {
 
                 if contentOpacity > 0, !items.isEmpty || refreshFailed {
                     TodayActivityRows(items: items, refreshFailed: refreshFailed) { post in
-                        openReading(.activity(TodaySourcePresentation(post: post)))
+                        if shuffle == nil { reading = .activity(post) }
                     }
                     .frame(width: width)
                     .opacity(contentOpacity)
@@ -909,7 +844,7 @@ private struct TodayBriefDeck: View {
     private func swipeGesture(cardWidth: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 14)
             .updating($drag) { value, state, _ in
-                guard openedActivity == nil, settlement == nil, pendingSelection == nil, brief.cards.count > 1 else { return }
+                guard reading == nil, settlement == nil, pendingSelection == nil, brief.cards.count > 1 else { return }
                 var current = state ?? Drag(selection: selectedIndex, axis: DragAxis(value.translation))
                 if current.axis == .horizontal, current.selection == selectedIndex {
                     current.shuffle = swipe(for: value.translation.width, cardWidth: cardWidth)
@@ -918,7 +853,7 @@ private struct TodayBriefDeck: View {
             }
             .onEnded { value in
                 let horizontal = value.translation.width
-                guard openedActivity == nil, pendingSelection == nil,
+                guard reading == nil, pendingSelection == nil,
                       (drag?.axis ?? DragAxis(value.translation)) == .horizontal,
                       let swipe = swipe(for: horizontal, cardWidth: cardWidth) else { return }
                 let projected = value.predictedEndTranslation.width
@@ -938,7 +873,7 @@ private struct TodayBriefDeck: View {
     }
 
     private func advance(_ direction: Int) {
-        guard openedActivity == nil, shuffle == nil, pendingSelection == nil else { return }
+        guard reading == nil, shuffle == nil, pendingSelection == nil else { return }
         finishShuffle(Shuffle(direction: direction), commit: true)
     }
 
@@ -954,23 +889,6 @@ private struct TodayBriefDeck: View {
         guard brief.hasFinishedLoadingSources else { return false }
         guard let query = brief.activityQuery(for: card, serverURL: ServerConfiguration.currentURL) else { return true }
         return activityStore.snapshot(for: query) != nil
-    }
-
-    private func setOriginals(_ visible: Bool) {
-        openReading(visible ? .brief : nil)
-    }
-
-    private func openReading(_ destination: Reading?) {
-        guard shuffle == nil else { return }
-        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
-            reading = destination
-            activityReadingHeight = nil
-        }
-    }
-
-    private func endOriginals() {
-        reading = nil
-        activityReadingHeight = nil
     }
 
     private func finishShuffle(_ swipe: Shuffle, commit: Bool) {
@@ -990,10 +908,8 @@ private struct TodayBriefDeck: View {
 
         let pending = Settlement(shuffle: swipe)
         settlement = pending
-        let duration = (showsOriginals ? 0.28 : 0.40) * max(0.45, remaining)
-        let animation: Animation = showsOriginals
-            ? .easeOut(duration: duration)
-            : .timingCurve(0.24, 0.16, 0.31, 1, duration: duration)
+        let duration = 0.40 * max(0.45, remaining)
+        let animation = Animation.timingCurve(0.24, 0.16, 0.31, 1, duration: duration)
         withAnimation(animation, completionCriteria: .logicallyComplete) {
             settlement?.shuffle.progress = target
         } completion: {
@@ -1006,60 +922,6 @@ private struct TodayBriefDeck: View {
             if let next { selectedIndex = next }
             settlement = nil
         }
-    }
-
-    private func originalsDeck(selection: Int, width: CGFloat, maximumHeight: CGFloat, backLayers: Int) -> some View {
-        let activity = openedActivity
-        let measured = activity == nil ? originalsHeights[brief.cards[selection].id] : activityReadingHeight
-        let height = min(420, maximumHeight, measured ?? 211)
-        let next = shuffle.flatMap { adjacentIndex(from: selection, direction: $0.direction) }
-
-        return ZStack(alignment: .top) {
-            if backLayers > 0 {
-                backingCard(width: width, height: height)
-            }
-
-            OriginalsPages(
-                selection: selection, next: next, direction: shuffle?.direction ?? 1,
-                width: width, height: height, progress: shuffle?.progress ?? 0,
-                heightAnimation: reduceMotion ? nil : .easeOut(duration: 0.2)
-            ) { index in
-                let card = brief.cards[index]
-                TodayOriginalsPanel(
-                    sources: activity.map { [$0] } ?? card.postIDs.compactMap { brief.sources[$0] },
-                    referenceCount: activity == nil ? card.postIDs.count : 1,
-                    width: width,
-                    isCurrent: index == selection,
-                    isLoadingSources: isLoadingSources,
-                    retryReport: retryReport,
-                    measure: { reportedHeight in
-                        if let activity, openedActivity?.id == activity.id {
-                            if activityReadingHeight != reportedHeight { activityReadingHeight = reportedHeight }
-                        } else if showsOriginals, openedActivity == nil, activity == nil,
-                                  originalsHeights[card.id] != reportedHeight {
-                            originalsHeights[card.id] = reportedHeight
-                        }
-                    }
-                )
-                .environment(\.preparedReadingMedia, brief.previews)
-                .id(activity.map { "activity-\($0.id)" } ?? card.id)
-            }
-            .clipShape(shape)
-            .modifier(CardSurface(shape: shape, width: width, shadowOpacity: 0.07))
-            .floatingSheetClose("关闭阅读", identifier: "today-close-originals") {
-                setOriginals(false)
-            }
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("today-originals-panel")
-            .accessibilityAction(.escape) { setOriginals(false) }
-            .accessibilityActions {
-                if activity == nil {
-                    Button("下一张") { advance(1) }
-                    Button("上一张") { advance(-1) }
-                }
-            }
-        }
-        .offset(x: -CGFloat(backLayers) * 2)
     }
 
     private func backingCard(width: CGFloat, height: CGFloat) -> some View {
@@ -1090,38 +952,6 @@ private struct TodayBriefDeck: View {
                 }
                 .overlay { shape.strokeBorder(TodayBriefStyle.surfaceOutline).allowsHitTesting(false) }
                 .contentShape(shape)
-        }
-    }
-}
-
-private struct OriginalsPages<Page: View>: View, Animatable {
-    let selection: Int
-    let next: Int?
-    let direction: Int
-    let width: CGFloat
-    let height: CGFloat
-    var progress: CGFloat
-    let heightAnimation: Animation?
-    @ViewBuilder let page: (Int) -> Page
-
-    var animatableData: CGFloat {
-        get { progress }
-        set { progress = newValue }
-    }
-
-    var body: some View {
-        ZStack(alignment: .top) {
-            ForEach([selection] + [next].compactMap { $0 }, id: \.self) { index in
-                let isCurrent = index == selection
-                page(index)
-                    .animation(heightAnimation) { view in
-                        view.frame(width: width, height: height, alignment: .top)
-                    }
-                    .offset(x: (isCurrent ? -progress : 1 - progress) * CGFloat(direction) * width)
-                    .allowsHitTesting(isCurrent)
-                    .accessibilityHidden(!isCurrent)
-                    .transition(.identity)
-            }
         }
     }
 }
