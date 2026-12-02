@@ -662,7 +662,10 @@ struct Post: Codable, Identifiable, Hashable {
     private static let numericHTMLEntityRegex = try! NSRegularExpression(
         pattern: #"&#(?:x([0-9A-Fa-f]+)|([0-9]+));"#
     )
-    private static let xRetweetPrefix = #"^\s*RT\s+@[A-Za-z0-9_]{1,15}\s*:"#
+    private static let xRetweetPrefix = try! NSRegularExpression(
+        pattern: #"^\s*RT\s+@([A-Za-z0-9_]{1,15})\s*:"#,
+        options: .caseInsensitive
+    )
 
     let id: Int
     let title, text, summary, content, contentZH, source, formattedTime, weightReason: String?
@@ -833,17 +836,22 @@ struct Post: Codable, Identifiable, Hashable {
 
     var isXRetweetWrapper: Bool {
         guard sourceName == "X" else { return false }
-        return Self.hasXRetweetPrefix(originalDisplayContent)
+        return Self.xRetweetedHandle(in: originalDisplayContent) != nil
     }
 
-    var isXRepost: Bool {
-        guard sourceName == "X" else { return false }
+    var xRepostedAuthorHandle: String? {
+        guard sourceName == "X" else { return nil }
         // The post list keeps the repost prefix in its title and summary after resolving the body.
-        return [title, summary, originalDisplayContent].contains { Self.hasXRetweetPrefix($0) }
+        return Self.xRetweetedHandle(in: title)
+            ?? Self.xRetweetedHandle(in: summary)
+            ?? Self.xRetweetedHandle(in: originalDisplayContent)
     }
 
-    private static func hasXRetweetPrefix(_ text: String?) -> Bool {
-        text?.range(of: xRetweetPrefix, options: [.regularExpression, .caseInsensitive]) != nil
+    private static func xRetweetedHandle(in text: String?) -> String? {
+        guard let text,
+              let match = xRetweetPrefix.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let handle = Range(match.range(at: 1), in: text) else { return nil }
+        return String(text[handle])
     }
 
     var xRepostAttributionText: String? {
