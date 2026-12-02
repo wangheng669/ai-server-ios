@@ -2026,7 +2026,7 @@ struct PostDetailView: View {
                                         tweetID: reply.id ?? post.meta?.inReplyToStatusID,
                                         text: reply.text, textZH: reply.textZH,
                                         authorName: reply.authorName, screenName: reply.screenName,
-                                        avatarURL: reply.avatarURL
+                                        avatarURL: reply.avatarURL, media: []
                                     )
                                 }
                                 .accessibilityAddTraits(.isButton)
@@ -2060,7 +2060,7 @@ struct PostDetailView: View {
                                     selectedXContextPost = Post.xContextPost(
                                         tweetID: quote.id, text: quote.text, textZH: quote.textZH,
                                         authorName: quote.author?.name, screenName: quote.author?.screenName,
-                                        avatarURL: quote.author?.profileImageURL
+                                        avatarURL: quote.author?.profileImageURL, media: quote.media ?? []
                                     )
                                 }
                                 .accessibilityElement(children: .combine)
@@ -2397,8 +2397,7 @@ struct PostDetailView: View {
 
     private var xDetailMedia: XPostMediaPresentation {
         let storedVideo = post.videoURLs.first
-        let storedImages = post.imageURLs
-        let images = storedImages.isEmpty ? (xLiveDetail?.imageURLs ?? []) : storedImages
+        let images = post.imageURLs + (xLiveDetail?.imageURLs ?? [])
         return XPostMediaPresentation(
             videoURL: storedVideo ?? xLiveDetail?.videoURL,
             videoPoster: storedVideo == nil ? xLiveDetail?.videoPreviewURL : post.videoPoster.flatMap(MediaURL.image),
