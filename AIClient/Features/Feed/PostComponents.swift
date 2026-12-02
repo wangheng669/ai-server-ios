@@ -2519,8 +2519,11 @@ struct ImageGallerySelection: Identifiable {
     var previews: [URL: UIImage] = [:]
 
     init(urls: [URL], initialIndex: Int, previews: [URL: UIImage] = [:]) {
-        self.urls = urls
-        self.initialIndex = initialIndex
+        let requestedURL = urls.indices.contains(initialIndex) ? urls[initialIndex] : urls.first
+        var seen = Set<URL>()
+        let uniqueURLs = urls.filter { seen.insert($0).inserted }
+        self.urls = uniqueURLs
+        self.initialIndex = requestedURL.flatMap(uniqueURLs.firstIndex(of:)) ?? 0
         self.previews = previews
     }
 
@@ -2528,6 +2531,14 @@ struct ImageGallerySelection: Identifiable {
         self.init(urls: urls, initialIndex: initialIndex)
         if urls.indices.contains(initialIndex) {
             previews[urls[initialIndex]] = preview
+        }
+    }
+
+    init(documentPageURLs: [URL], initialIndex: Int, preview: UIImage?) {
+        urls = documentPageURLs
+        self.initialIndex = documentPageURLs.indices.contains(initialIndex) ? initialIndex : 0
+        if documentPageURLs.indices.contains(initialIndex) {
+            previews[documentPageURLs[initialIndex]] = preview
         }
     }
 }
@@ -3733,12 +3744,8 @@ private enum XBookmarkStore {
 extension View {
     func imageGallery(item: Binding<ImageGallerySelection?>) -> some View {
         appFullScreenCover(item: item) { selection in
-            ImageGalleryView(
-                urls: selection.urls,
-                initialIndex: selection.initialIndex,
-                previews: selection.previews
-            )
-            .appPresentationBackground(.black)
+            ImageGalleryView(selection: selection)
+                .appPresentationBackground(.black)
         }
     }
 }
@@ -3750,19 +3757,10 @@ struct ImageGalleryView: View {
     @Environment(\.dismissAppModal) private var dismiss
     @State private var selectedIndex: Int
 
-    init(
-        urls: [URL],
-        initialIndex: Int = 0,
-        previews: [URL: UIImage]
-    ) {
-        let requestedURL = urls.indices.contains(initialIndex) ? urls[initialIndex] : urls.first
-        var seen: Set<URL> = []
-        let uniqueURLs = urls.filter { seen.insert($0).inserted }
-        self.urls = uniqueURLs
-        self.previews = previews
-        _selectedIndex = State(
-            initialValue: requestedURL.flatMap(uniqueURLs.firstIndex(of:)) ?? 0
-        )
+    init(selection: ImageGallerySelection) {
+        urls = selection.urls
+        previews = selection.previews
+        _selectedIndex = State(initialValue: selection.initialIndex)
     }
 
     var body: some View {

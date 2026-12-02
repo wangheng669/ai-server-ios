@@ -94,15 +94,16 @@ actor DisplaySnapshotCache {
 /// Start the authoritative request while restoring the last validated response for this URL.
 func loadDisplayPage<Value>(
     request: URLRequest, session: URLSession,
-    onCached: @escaping @MainActor (Value) -> Void,
+    cache: DisplaySnapshotCache = .pages, unchangedWriteInterval: TimeInterval = 0,
+    onCached: (@MainActor (Value) -> Void)?,
     decode: (Data) throws -> Value
 ) async throws -> Value {
     guard let key = request.url?.absoluteString else { throw URLError(.badURL) }
     async let response = session.data(for: request)
-    let cached = await DisplaySnapshotCache.pages.load(Data.self, key: key, maximumAge: 7 * 86400)
+    let cached = await cache.load(Data.self, key: key, maximumAge: 7 * 86400)
     try Task.checkCancellation()
-    let restored = cached.flatMap { try? decode($0.value) }
-    if let restored {
+    let restored = onCached == nil ? nil : cached.flatMap { try? decode($0.value) }
+    if let restored, let onCached {
         try Task.checkCancellation()
         await onCached(restored)
     }
@@ -111,12 +112,14 @@ func loadDisplayPage<Value>(
     guard let http = metadata as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
         throw URLError(.badServerResponse)
     }
+    let unchanged = cached?.value == data
     let page: Value
-    if let restored, cached?.value == data {
+    if let restored, unchanged {
         page = restored
     } else {
         page = try decode(data)
     }
-    await DisplaySnapshotCache.pages.save(data, key: key, at: Date())
+    try Task.checkCancellation()
+    await cache.save(data, key: key, at: Date(), minimumInterval: unchanged ? unchangedWriteInterval : 0)
     return page
 }

@@ -26,65 +26,70 @@ struct LearningService {
     }
 
     func fetchCatalog(onCached: (@MainActor (LearningCatalog) -> Void)? = nil) async throws -> LearningCatalog {
-        try await fetch(learningURL.appending(path: "catalog"), onCached: onCached)
+        try await fetchOverview("catalog", onCached: onCached)
     }
 
     func fetchTopic(id: String) async throws -> LearningTopic {
-        let topic: LearningTopic = try await fetch(learningURL.appending(path: "topics").appending(path: id))
+        let topic: LearningTopic = try await fetch(request(for: learningURL.appending(path: "topics").appending(path: id)))
         guard topic.id == id, topic.detail != nil else { throw LearningError.invalidResponse }
         return topic
     }
 
     func fetchBookshelf(onCached: (@MainActor (LearningBookshelf) -> Void)? = nil) async throws -> LearningBookshelf {
-        try await fetch(
-            learningURL.appending(path: "bookshelf"),
+        try await fetchOverview(
+            "bookshelf",
             cachePolicy: .reloadIgnoringLocalCacheData,
             onCached: onCached
         )
     }
 
     func fetchConcepts(onCached: (@MainActor (KnowledgeConceptLibrary) -> Void)? = nil) async throws -> KnowledgeConceptLibrary {
-        try await fetch(learningURL.appending(path: "concepts"), onCached: onCached)
+        try await fetchOverview("concepts", onCached: onCached)
     }
 
     func fetchConcept(id: String) async throws -> KnowledgeConceptDetail {
-        try await fetch(learningURL.appending(path: "concepts").appending(path: id))
+        try await fetch(request(for: learningURL.appending(path: "concepts").appending(path: id)))
     }
 
     func fetchVideoLessons(onCached: (@MainActor (LearningVideoLibrary) -> Void)? = nil) async throws -> LearningVideoLibrary {
-        try await fetch(learningURL.appending(path: "video-lessons"), onCached: onCached)
+        try await fetchOverview("video-lessons", onCached: onCached)
     }
 
     func fetchVideoLesson(id: String) async throws -> LearningVideoLesson {
-        try await fetch(learningURL.appending(path: "video-lessons").appending(path: id))
+        let lesson: LearningVideoLesson = try await fetch(request(for: learningURL.appending(path: "video-lessons").appending(path: id)))
+        guard lesson.id == id else { throw LearningError.invalidResponse }
+        return lesson
     }
 
-    private func fetch<Value: Decodable>(
-        _ url: URL,
+    private func fetchOverview<Value: Decodable>(
+        _ path: String,
         cachePolicy: URLRequest.CachePolicy = .reloadRevalidatingCacheData,
         onCached: (@MainActor (Value) -> Void)? = nil
     ) async throws -> Value {
+        let request = request(for: learningURL.appending(path: path), cachePolicy: cachePolicy)
+        guard allowsSnapshots else { return try await fetch(request) }
+        do {
+            return try await loadDisplayPage(request: request, session: session,
+                                             cache: .knowledge, unchangedWriteInterval: 300,
+                                             onCached: onCached, decode: decode)
+        } catch let error as URLError where error.code == .badServerResponse {
+            throw LearningError.invalidResponse
+        }
+    }
+
+    private func request(for url: URL, cachePolicy: URLRequest.CachePolicy = .reloadRevalidatingCacheData) -> URLRequest {
         var request = URLRequest(url: url, cachePolicy: cachePolicy)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let key = url.absoluteString
-        let usesSnapshot = allowsSnapshots && onCached != nil
-        let preparedRequest = request
-        async let reply = session.data(for: preparedRequest)
-        if usesSnapshot, let onCached,
-           let saved = await DisplaySnapshotCache.knowledge.load(Data.self, key: key, maximumAge: 7 * 86_400),
-           let cached: Value = try? decode(saved.value) {
-            try Task.checkCancellation()
-            await onCached(cached)
-        }
-        let (data, response) = try await reply
+        return request
+    }
+
+    private func fetch<Value: Decodable>(_ request: URLRequest) async throws -> Value {
+        let (data, response) = try await session.data(for: request)
+        try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw LearningError.invalidResponse
         }
-        let value: Value = try decode(data)
-        if usesSnapshot {
-            await DisplaySnapshotCache.knowledge.save(data, key: key, at: Date(), minimumInterval: 300)
-        }
-        return value
+        return try decode(data)
     }
 
     private func decode<Value: Decodable>(_ data: Data) throws -> Value {
@@ -142,85 +147,115 @@ final class LearningContentRepository {
 
 @MainActor
 @Observable
-final class LearningStore {
-    private enum OverviewSection { case catalog, bookshelf, concepts, videos }
-    private var restoredSections: Set<OverviewSection> = []
-    private(set) var catalog: LearningCatalog? {
-        didSet { milestones = LearningMilestone.plan(from: catalog?.stockTopics ?? []) }
+private final class LearningPageRefresh {
+    private var request: Task<Void, Never>?
+    @ObservationIgnored private var verifiedAt: Date?
+    private(set) var errorMessage: String?
+    private(set) var showsSavedContent = false
+
+    var isLoading: Bool { request != nil }
+
+    func load<Value>(
+        force: Bool, hasValue: Bool,
+        fetch: @escaping ((@MainActor (Value) -> Void)?) async throws -> Value,
+        apply: @escaping @MainActor (Value) -> Void
+    ) async {
+        guard !Task.isCancelled else { return }
+        if let request {
+            await request.value
+            return
+        }
+        if !force, errorMessage == nil, let verifiedAt, Date().timeIntervalSince(verifiedAt) < 300 { return }
+        let task = Task {
+            defer { request = nil }
+            errorMessage = nil
+            do {
+                let restore: (@MainActor (Value) -> Void)?
+                if hasValue {
+                    restore = nil
+                } else {
+                    restore = { value in
+                        apply(value)
+                        self.showsSavedContent = true
+                    }
+                }
+                let value = try await fetch(restore)
+                apply(value)
+                verifiedAt = .now
+                showsSavedContent = false
+            } catch is CancellationError {
+                return
+            } catch {
+                showsSavedContent = showsSavedContent || verifiedAt != nil
+                errorMessage = error.localizedDescription
+            }
+        }
+        request = task
+        await task.value
     }
-    private(set) var milestones: [LearningMilestone] = []
+}
+
+@MainActor
+@Observable
+final class LearningStore {
+    private let catalogRefresh = LearningPageRefresh()
+    private let booksRefresh = LearningPageRefresh()
+    private let conceptsRefresh = LearningPageRefresh()
+    private let videosRefresh = LearningPageRefresh()
+    private let service: LearningService
+    @ObservationIgnored private var bookCoverTask: Task<Void, Never>?
+    @ObservationIgnored private var conceptCoverTask: Task<Void, Never>?
+
+    private(set) var catalog: LearningCatalog?
+    var milestones: [LearningMilestone] { catalog?.milestones ?? [] }
     private(set) var bookshelf: LearningBookshelf? {
         didSet {
             let covers = bookshelf?.books.prefix(3).compactMap(\.coverURL) ?? []
             if covers != oldValue?.books.prefix(3).compactMap(\.coverURL) {
-                prepareCovers(covers, size: CGSize(width: 120, height: 128))
+                bookCoverTask?.cancel()
+                bookCoverTask = prepareCovers(covers, size: CGSize(width: 120, height: 128))
             }
         }
     }
     private(set) var conceptLibrary: KnowledgeConceptLibrary? {
         didSet {
-            if let cover = conceptLibrary?.concepts.first?.coverURL, cover != oldValue?.concepts.first?.coverURL {
-                prepareCovers([cover], size: CGSize(width: 68, height: 68))
+            let cover = conceptLibrary?.concepts.first?.coverURL
+            if cover != oldValue?.concepts.first?.coverURL {
+                conceptCoverTask?.cancel()
+                conceptCoverTask = cover.flatMap { prepareCovers([$0], size: CGSize(width: 68, height: 68)) }
             }
         }
     }
     private(set) var videoLibrary: LearningVideoLibrary?
-    private(set) var isLoading = false
-    private(set) var isBookshelfLoading = false
-    private(set) var isConceptLibraryLoading = false
-    private(set) var isVideoLibraryLoading = false
-    private(set) var errorMessage: String?
-    private(set) var bookshelfErrorMessage: String?
-    private(set) var bookshelfFetchedAt: Date?
-    private(set) var conceptLibraryErrorMessage: String?
-    private(set) var videoLibraryErrorMessage: String?
-    private(set) var hasLoadedOverview = false
-    private var overviewTask: Task<Void, Never>?
-    private var overviewLoadedAt: Date?
-    private let service: LearningService
+
+    var isLoading: Bool { catalogRefresh.isLoading }
+    var isBookshelfLoading: Bool { booksRefresh.isLoading }
+    var isConceptLibraryLoading: Bool { conceptsRefresh.isLoading }
+    var isVideoLibraryLoading: Bool { videosRefresh.isLoading }
+    var errorMessage: String? { catalogRefresh.errorMessage }
+    var bookshelfErrorMessage: String? { booksRefresh.errorMessage }
+    var conceptLibraryErrorMessage: String? { conceptsRefresh.errorMessage }
+    var videoLibraryErrorMessage: String? { videosRefresh.errorMessage }
 
     init(service: LearningService = LearningService()) { self.service = service }
 
-    var hasOverviewContent: Bool {
-        catalog != nil || bookshelf != nil || conceptLibrary != nil || videoLibrary != nil
-    }
-
     var savedContentNotice: String? {
-        guard !restoredSections.isEmpty else { return nil }
-        let isRefreshing = isLoading || isBookshelfLoading || isConceptLibraryLoading || isVideoLibraryLoading
-        return isRefreshing ? "已显示上次保存的内容 · 正在更新" : "部分内容暂未更新"
+        let saved = [catalogRefresh, booksRefresh, conceptsRefresh, videosRefresh].filter(\.showsSavedContent)
+        guard !saved.isEmpty else { return nil }
+        return saved.contains(where: \.isLoading) ? "已显示上次保存的内容 · 正在更新" : "部分内容暂未更新"
     }
 
     func loadOverview(force: Bool = false) async {
-        if let overviewTask {
-            await overviewTask.value
-            return
-        }
-        if !force, let overviewLoadedAt, Date().timeIntervalSince(overviewLoadedAt) < 300 { return }
-        let refresh = force || hasLoadedOverview
-        let task = Task {
-            async let catalogRequest: Void = load(force: refresh)
-            async let booksRequest: Void = loadBookshelf(force: refresh)
-            async let conceptsRequest: Void = loadConceptLibrary(force: refresh)
-            async let videosRequest: Void = loadVideoLibrary(force: refresh)
-            _ = await (catalogRequest, booksRequest, conceptsRequest, videosRequest)
-            hasLoadedOverview = true
-            if catalog != nil, bookshelf != nil, conceptLibrary != nil, videoLibrary != nil,
-               errorMessage == nil, bookshelfErrorMessage == nil,
-               conceptLibraryErrorMessage == nil, videoLibraryErrorMessage == nil {
-                overviewLoadedAt = Date()
-            } else {
-                overviewLoadedAt = nil
-            }
-        }
-        overviewTask = task
-        await task.value
-        overviewTask = nil
+        async let catalog: Void = load(force: force)
+        async let books: Void = loadBookshelf(force: force)
+        async let concepts: Void = loadConceptLibrary(force: force)
+        async let videos: Void = loadVideoLibrary(force: force)
+        _ = await (catalog, books, concepts, videos)
     }
 
-    private func prepareCovers(_ urls: [URL], size: CGSize) {
-        guard !urls.isEmpty else { return }
-        Task(priority: .utility) {
+    private func prepareCovers(_ urls: [URL], size: CGSize) -> Task<Void, Never>? {
+        guard !urls.isEmpty else { return nil }
+        return Task(priority: .utility) {
             await runWithLimitedConcurrency(urls, maximumConcurrentRequests: 2) { url in
                 _ = await ImageLoader.load(url, targetSize: size)
             }
@@ -228,83 +263,19 @@ final class LearningStore {
     }
 
     func load(force: Bool = false) async {
-        guard !Task.isCancelled, !isLoading, force || catalog == nil || errorMessage != nil else { return }
-        isLoading = true
-        errorMessage = nil
-        defer { isLoading = false }
-        do {
-            catalog = try await service.fetchCatalog { cached in
-                guard self.catalog == nil else { return }
-                self.catalog = cached
-                self.restoredSections.insert(.catalog)
-            }
-            restoredSections.remove(.catalog)
-        } catch is CancellationError {
-            return
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        await catalogRefresh.load(force: force, hasValue: catalog != nil, fetch: service.fetchCatalog) { self.catalog = $0 }
     }
 
     func loadBookshelf(force: Bool = false) async {
-        let isStale = bookshelfFetchedAt.map { Date().timeIntervalSince($0) >= 300 } ?? true
-        guard !Task.isCancelled, !isBookshelfLoading, force || bookshelf == nil || isStale || bookshelfErrorMessage != nil else { return }
-        isBookshelfLoading = true
-        bookshelfErrorMessage = nil
-        defer { isBookshelfLoading = false }
-        do {
-            bookshelf = try await service.fetchBookshelf { cached in
-                guard self.bookshelf == nil else { return }
-                self.bookshelf = cached
-                self.restoredSections.insert(.bookshelf)
-            }
-            restoredSections.remove(.bookshelf)
-            bookshelfFetchedAt = .now
-        } catch is CancellationError {
-            return
-        } catch {
-            bookshelfErrorMessage = error.localizedDescription
-        }
+        await booksRefresh.load(force: force, hasValue: bookshelf != nil, fetch: service.fetchBookshelf) { self.bookshelf = $0 }
     }
 
     func loadConceptLibrary(force: Bool = false) async {
-        guard !Task.isCancelled, !isConceptLibraryLoading,
-              force || conceptLibrary == nil || conceptLibraryErrorMessage != nil else { return }
-        isConceptLibraryLoading = true
-        conceptLibraryErrorMessage = nil
-        defer { isConceptLibraryLoading = false }
-        do {
-            conceptLibrary = try await service.fetchConcepts { cached in
-                guard self.conceptLibrary == nil else { return }
-                self.conceptLibrary = cached
-                self.restoredSections.insert(.concepts)
-            }
-            restoredSections.remove(.concepts)
-        } catch is CancellationError {
-            return
-        } catch {
-            conceptLibraryErrorMessage = error.localizedDescription
-        }
+        await conceptsRefresh.load(force: force, hasValue: conceptLibrary != nil, fetch: service.fetchConcepts) { self.conceptLibrary = $0 }
     }
 
     func loadVideoLibrary(force: Bool = false) async {
-        guard !Task.isCancelled, !isVideoLibraryLoading,
-              force || videoLibrary == nil || videoLibraryErrorMessage != nil else { return }
-        isVideoLibraryLoading = true
-        videoLibraryErrorMessage = nil
-        defer { isVideoLibraryLoading = false }
-        do {
-            videoLibrary = try await service.fetchVideoLessons { cached in
-                guard self.videoLibrary == nil else { return }
-                self.videoLibrary = cached
-                self.restoredSections.insert(.videos)
-            }
-            restoredSections.remove(.videos)
-        } catch is CancellationError {
-            return
-        } catch {
-            videoLibraryErrorMessage = error.localizedDescription
-        }
+        await videosRefresh.load(force: force, hasValue: videoLibrary != nil, fetch: service.fetchVideoLessons) { self.videoLibrary = $0 }
     }
 }
 

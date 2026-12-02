@@ -185,14 +185,13 @@ private struct LearningArticleView: View {
                     .padding(.bottom, 28)
                 }
 
-                ForEach(detail.numberedBlocks, id: \.index) { row in
+                ForEach(detail.blocks.indices, id: \.self) { index in
                     LearningBlockView(
                         topic: topic,
-                        block: row.block,
-                        headingNumber: row.heading
-                    ) { url in
-                        imageSelection = ImageGallerySelection(urls: [url], initialIndex: 0)
-                    }
+                        block: detail.blocks[index],
+                        headingNumber: detail.headingNumbers[index],
+                        onOpenImage: { preview in openImage(at: index, preview: preview) }
+                    )
                 }
 
                 finishSection
@@ -214,6 +213,14 @@ private struct LearningArticleView: View {
         .accessibilityIdentifier("learning-article-scroll")
         .imageGallery(item: $imageSelection)
         .onDisappear { playbackState = .idle }
+    }
+
+    private func openImage(at blockIndex: Int, preview: UIImage?) {
+        let images = detail.imageBlockIndices.compactMap { index in
+            topic.imageURL(detail.blocks[index].imageURLValue).map { (blockIndex: index, url: $0) }
+        }
+        guard let selected = images.firstIndex(where: { $0.blockIndex == blockIndex }) else { return }
+        imageSelection = ImageGallerySelection(documentPageURLs: images.map(\.url), initialIndex: selected, preview: preview)
     }
 
     private var lessonMasthead: some View {
@@ -445,6 +452,8 @@ private struct LearningCourseVideo: View {
 private struct LearningExternalVideoSection: View {
     let reference: LearningVideoReference
     @Environment(\.openURL) private var openURL
+    @Environment(\.displayScale) private var displayScale
+    private let coverSize = CGSize(width: 132, height: 132)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -464,7 +473,7 @@ private struct LearningExternalVideoSection: View {
             } label: {
                 HStack(spacing: 0) {
                     videoCover
-                        .frame(width: 132, height: 132)
+                        .frame(width: coverSize.width, height: coverSize.height)
                         .clipped()
 
                     VStack(alignment: .leading, spacing: 8) {
@@ -509,17 +518,18 @@ private struct LearningExternalVideoSection: View {
             .buttonStyle(.plain)
             .accessibilityLabel("在B站观看\(reference.creator)的视频：\(reference.title)")
 
-            if !reference.recommendationItems.isEmpty {
+            let items = reference.recommendationItems
+            if !items.isEmpty {
                 VStack(alignment: .leading, spacing: 9) {
                     Text("看视频时重点关注")
                         .font(.system(size: 13, weight: .semibold))
-                    ForEach(reference.recommendationItems, id: \.self) { item in
+                    ForEach(items.indices, id: \.self) { index in
                         HStack(alignment: .top, spacing: 9) {
                             Circle()
                                 .fill(KnowledgePagePalette.accent)
                                 .frame(width: 5, height: 5)
                                 .padding(.top, 6)
-                            Text(item)
+                            Text(items[index])
                                 .font(.system(size: 13))
                                 .foregroundStyle(.secondary)
                                 .lineSpacing(3)
@@ -532,9 +542,10 @@ private struct LearningExternalVideoSection: View {
     }
 
     private var videoCover: some View {
-        AsyncImage(url: reference.coverURL) { phase in
-            if let image = phase.image {
-                image
+        let request = reference.coverURL.map { ImageLoader.request(for: $0, targetSize: coverSize, scale: displayScale) }
+        return CachedImageContent(request: request) { image, _ in
+            if let image {
+                Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
                     .overlay {
@@ -643,7 +654,7 @@ private struct LearningBlockView: View {
     let topic: LearningTopic
     let block: LearningBlock
     let headingNumber: Int?
-    let onOpenImage: (URL) -> Void
+    let onOpenImage: (UIImage?) -> Void
 
     var body: some View {
         switch block.type {
@@ -672,14 +683,15 @@ private struct LearningBlockView: View {
 
         case "list":
             VStack(alignment: .leading, spacing: 13) {
-                ForEach(block.items ?? [], id: \.self) { item in
+                let items = block.items ?? []
+                ForEach(items.indices, id: \.self) { index in
                     HStack(alignment: .top, spacing: 11) {
                         Image(systemName: "checkmark")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(KnowledgePagePalette.accent)
                             .frame(width: 21, height: 21)
                             .background(KnowledgePagePalette.accent.opacity(0.10), in: Circle())
-                        Text(item)
+                        Text(items[index])
                             .font(.system(size: 16))
                             .lineSpacing(6)
                     }
@@ -696,33 +708,34 @@ private struct LearningBlockView: View {
 
         case "image":
             if let url = topic.imageURL(block.imageURLValue) {
-                Button {
-                    onOpenImage(url)
-                } label: {
-                    KnowledgePagePalette.surface
-                        .aspectRatio(4 / 3, contentMode: .fit)
-                        .overlay {
-                            GeometryReader { geometry in
-                                let request = ImageLoader.request(
-                                    for: url, targetSize: geometry.size, scale: displayScale
-                                )
-                                CachedImageContent(request: request) { image, finished in
-                                    if let image {
-                                        Image(uiImage: image).resizable().scaledToFit()
-                                    } else if finished {
-                                        ContentUnavailableView("图片暂不可用", systemImage: "photo")
-                                    } else {
-                                        ProgressView()
+                KnowledgePagePalette.surface
+                    .aspectRatio(4 / 3, contentMode: .fit)
+                    .overlay {
+                        GeometryReader { geometry in
+                            let request = ImageLoader.request(
+                                for: url, targetSize: geometry.size, scale: displayScale
+                            )
+                            CachedImageContent(request: request) { image, finished in
+                                Button { onOpenImage(image) } label: {
+                                    ZStack {
+                                        if let image {
+                                            Image(uiImage: image).resizable().scaledToFit()
+                                        } else if finished {
+                                            ContentUnavailableView("图片暂不可用", systemImage: "photo")
+                                        } else {
+                                            ProgressView()
+                                        }
                                     }
+                                    .frame(width: geometry.size.width, height: geometry.size.height)
+                                    .contentShape(Rectangle())
                                 }
-                                .frame(width: geometry.size.width, height: geometry.size.height)
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(block.alt ?? "查看配图")
                             }
                         }
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(block.alt ?? "查看配图")
-                .padding(.vertical, 10)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .padding(.vertical, 10)
             } else {
                 ContentUnavailableView("图片暂不可用", systemImage: "photo")
                     .frame(height: 160)

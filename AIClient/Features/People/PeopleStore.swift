@@ -1,11 +1,27 @@
 import Foundation
 import Observation
 
+enum IdeologyCamp: String, CaseIterable, Identifiable {
+    case loyalist = "忠臣"
+    case rebel = "反贼"
+
+    var id: Self { self }
+
+    init?(person: SpecialPerson) {
+        let tags = person.focusTags
+        guard let camp = Self.allCases.first(where: { tags.contains($0.rawValue) }) else { return nil }
+        self = camp
+    }
+}
+
 // Derived data belongs to the directory response, so a refresh replaces every index together.
 @MainActor
 final class PeopleDirectory {
     let people: [SpecialPerson]
     lazy var orderedByActivity = people.sorted(by: SpecialPerson.activityOrder)
+    private(set) lazy var ideologyPeople = people.filter { $0.topic == .ideology }
+    private(set) lazy var ideologyPeopleByCamp = Dictionary(grouping: ideologyPeople, by: IdeologyCamp.init(person:))
+    private(set) lazy var ideologyPeopleByActivity = ideologyPeople.sorted(by: SpecialPerson.activityOrder)
     lazy var peopleByID = people.reduce(into: [String: SpecialPerson]()) { $0[$1.id] = $1 }
     lazy var defaultCenter = people.max {
         ($0.relatedPeople.count, $0.todayCount, $0.totalCount) <
