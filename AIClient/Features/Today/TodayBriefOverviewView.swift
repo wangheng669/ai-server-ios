@@ -804,7 +804,7 @@ private struct TodayBriefDeck: View {
             let card = brief.cards[index]
             let query = brief.activityQuery(for: card, serverURL: serverURL)
             let snapshot = activityStore.snapshot(for: query)
-            let isLoading = (!card.activityPostIDs.isEmpty && !brief.hasFinishedLoadingSources)
+            let isActivityLoading = (!card.activityPostIDs.isEmpty && !brief.hasFinishedLoadingSources)
                 || (query != nil && snapshot == nil)
             let missingSource = brief.hasFinishedLoadingSources
                 && card.activityPostIDs.contains { brief.sources[$0] == nil }
@@ -826,15 +826,7 @@ private struct TodayBriefDeck: View {
                 .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { measured in
                     if summaryHeights[card.id] != measured { summaryHeights[card.id] = measured }
                 }
-                .opacity(isLoading ? 0 : 1)
-                .allowsHitTesting(!isLoading)
-                .accessibilityHidden(isLoading)
                 .frame(height: visibleHeight, alignment: .top)
-                .overlay {
-                    if isLoading, contentOpacity > 0 {
-                        ProgressView("正在加载卡片和动态")
-                    }
-                }
                 .opacity(contentOpacity)
                 .clipShape(shape)
                 .modifier(CardSurface(
@@ -851,6 +843,14 @@ private struct TodayBriefDeck: View {
                     .frame(width: width)
                     .opacity(contentOpacity)
                     .transition(.identity)
+                } else if index == selection, contentOpacity > 0, isActivityLoading {
+                    ProgressView("正在加载动态")
+                        .controlSize(.small)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(width: width, alignment: .leading)
+                        .opacity(contentOpacity)
+                        .transition(.identity)
                 }
             }
             .allowsHitTesting(index == selection)
