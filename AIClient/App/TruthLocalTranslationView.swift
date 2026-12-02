@@ -742,23 +742,32 @@ private struct FeedDeviceTranslatedText: View {
                 try await cache.acquire()
                 defer { cache.release() }
                 guard display.text == nil, scenePhase != .background else { return }
-                // This session can prompt for downloads. Recheck after waiting for the translation lock.
                 let status = await cache.availability(for: sourceIdentifier, refresh: true)
                 try Task.checkCancellation()
                 guard display.text == nil, scenePhase != .background else { return }
-                switch status {
-                case .installed:
-                    break
-                case .supported where allowDownload:
-                    break
-                case .supported:
-                    phase = .needsDownload
-                    return
-                default:
+                guard status == .installed || status == .supported else {
                     phase = .unavailable
                     return
                 }
-                let response = try await session.translate(original)
+
+                let response: TranslationSession.Response
+                if !allowDownload, #available(iOS 26.0, *) {
+                    // Verify that the text can be translated without asking for a download.
+                    let installedSession = TranslationSession(installedSource: source, target: target)
+                    do {
+                        response = try await installedSession.translate(original)
+                    } catch TranslationError.notInstalled {
+                        try Task.checkCancellation()
+                        phase = .needsDownload
+                        return
+                    }
+                } else {
+                    guard allowDownload || status == .installed else {
+                        phase = .needsDownload
+                        return
+                    }
+                    response = try await session.translate(original)
+                }
                 try Task.checkCancellation()
                 cache.languageWasInstalled(sourceIdentifier, refreshWaitingViews: status == .supported)
                 guard let result = LocalTranslatedText.validTranslation(response.targetText, original: original) else {
@@ -769,9 +778,11 @@ private struct FeedDeviceTranslatedText: View {
                 cache.save(result, key: key)
             } catch {
                 guard !Task.isCancelled, display.text == nil else { return }
-                let status = await cache.availability(for: sourceIdentifier, refresh: true)
+                let downloadStillNeeded = allowDownload
+                    ? await cache.availability(for: sourceIdentifier, refresh: true) == .supported
+                    : false
                 guard !Task.isCancelled else { return }
-                if status == .supported {
+                if downloadStillNeeded {
                     phase = .needsDownload
                 } else {
                     cache.failed(key)
@@ -784,7 +795,7 @@ private struct FeedDeviceTranslatedText: View {
     private func status(for field: FeedTranslationField) -> String {
         switch phase {
         case .preparing, .translating: "\(field.rawValue)翻译中"
-        case .needsDownload: detail ? "\(field.rawValue)待下载语言包" : "\(field.rawValue)待翻译 · 点开下载语言包"
+        case .needsDownload: detail ? "\(field.rawValue)待下载语言包" : "\(field.rawValue)待翻译 · 点开查看"
         case .unavailable, .failed: detail ? "\(field.rawValue)译文暂不可用" : "\(field.rawValue)译文暂不可用 · 点开查看"
         }
     }
@@ -803,6 +814,8 @@ private struct FeedDeviceTranslatedText: View {
         guard !Task.isCancelled, scenePhase == .active, display.text == nil, phase != .translating else { return }
         switch status {
         case .installed:
+            start()
+        case .supported where detail:
             start()
         case .supported:
             phase = .needsDownload
