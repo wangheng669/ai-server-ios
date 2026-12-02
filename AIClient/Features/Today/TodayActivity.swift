@@ -104,7 +104,7 @@ struct TodayActivityQuery: Equatable {
     let serverURL: URL
 }
 
-private struct TodayActivitySnapshot {
+struct TodayActivitySnapshot {
     let query: TodayActivityQuery
     let dayStart: Date
     let updatedAt: Date
@@ -119,15 +119,7 @@ final class TodayActivityStore {
     )?
     private var snapshots: [TodayActivitySource: TodayActivitySnapshot] = [:]
 
-    func items(for query: TodayActivityQuery?) -> [TodayActivityItem] {
-        current(for: query)?.items ?? []
-    }
-
-    func refreshFailed(for query: TodayActivityQuery?) -> Bool {
-        current(for: query)?.refreshFailed ?? false
-    }
-
-    private func current(for query: TodayActivityQuery?) -> TodayActivitySnapshot? {
+    func snapshot(for query: TodayActivityQuery?) -> TodayActivitySnapshot? {
         guard let query, let snapshot = snapshots[query.source], snapshot.query == query,
               snapshot.dayStart == TodayBriefDate.shanghaiCalendar.startOfDay(for: .now) else { return nil }
         return snapshot
@@ -157,9 +149,7 @@ final class TodayActivityStore {
         let (updates, trigger) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let id = UUID()
         observation = (id, query, trigger)
-        let client = APIClient(baseURL: query.serverURL)
-
-        let needsInitialRefresh = current(for: query).map {
+        let needsInitialRefresh = snapshot(for: query).map {
             $0.refreshFailed || Date.now.timeIntervalSince($0.updatedAt) >= 10
         } ?? true
         if needsInitialRefresh { trigger.yield() }
@@ -171,7 +161,7 @@ final class TodayActivityStore {
                 do { try await Task.sleep(for: .seconds(seconds)) }
                 catch { return }
                 guard !Task.isCancelled, observation?.id == id else { return }
-                if let snapshot = snapshots[query.source], snapshot.query == query, current(for: query) == nil {
+                if let cached = snapshots[query.source], cached.query == query, snapshot(for: query) == nil {
                     snapshots[query.source] = nil
                 }
                 trigger.yield()
@@ -184,29 +174,41 @@ final class TodayActivityStore {
         }
 
         for await _ in updates {
-            guard !Task.isCancelled, observation?.id == id,
-                  let day = TodayBriefDate.shanghaiCalendar.dateInterval(of: .day, for: .now) else { return }
-            do {
-                let items = try await Self.fetchToday(query: query, day: day, client: client)
-                guard !Task.isCancelled, observation?.id == id else { return }
-                let now = Date.now
-                guard now >= day.start, now < day.end else { continue }
-                save(TodayActivitySnapshot(query: query, dayStart: day.start, updatedAt: now, items: items))
-            } catch {
-                guard !Task.isCancelled, observation?.id == id else { return }
-                let now = Date.now
-                guard now >= day.start, now < day.end else { continue }
-                if var cached = current(for: query) {
-                    if !cached.refreshFailed {
-                        cached.refreshFailed = true
-                        save(cached)
-                    }
-                } else {
-                    save(TodayActivitySnapshot(
-                        query: query, dayStart: day.start, updatedAt: now, items: [], refreshFailed: true
-                    ))
-                }
+            guard !Task.isCancelled, observation?.id == id else { return }
+            await refresh(query: query, observationID: id)
+        }
+    }
+
+    func prefetch(queries: [TodayActivityQuery]) async {
+        await withTaskGroup(of: Void.self) { group in
+            var sources = Set<TodayActivitySource>()
+            for query in queries where sources.insert(query.source).inserted && snapshot(for: query) == nil {
+                group.addTask { await self.refresh(query: query) }
             }
+        }
+    }
+
+    private func refresh(query: TodayActivityQuery, observationID: UUID? = nil) async {
+        guard !Task.isCancelled,
+              let day = TodayBriefDate.shanghaiCalendar.dateInterval(of: .day, for: .now) else { return }
+        let client = APIClient(baseURL: query.serverURL)
+        let items = try? await Self.fetchToday(query: query, day: day, client: client)
+        let now = Date.now
+        guard !Task.isCancelled, day.start <= now, now < day.end else { return }
+        let cached = snapshot(for: query)
+        if let observationID {
+            guard observation?.id == observationID else { return }
+        } else {
+            guard items != nil, cached == nil, observation?.query != query else { return }
+        }
+
+        if let items {
+            save(TodayActivitySnapshot(query: query, dayStart: day.start, updatedAt: now, items: items))
+        } else if cached?.refreshFailed != true {
+            save(TodayActivitySnapshot(
+                query: query, dayStart: day.start, updatedAt: cached?.updatedAt ?? now,
+                items: cached?.items ?? [], refreshFailed: true
+            ))
         }
     }
 

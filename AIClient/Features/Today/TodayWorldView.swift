@@ -89,7 +89,7 @@ final class TodayWorldStore: ObservableObject {
         let snapshot = saved.value
         let projection = await Task.detached(priority: .userInitiated) {
             var projection = TodayBriefProjection(edition: snapshot.edition)
-            projection.addSources(snapshot.sourcePosts)
+            projection.finishLoadingSources(snapshot.sourcePosts)
             return projection
         }.value
         guard !Task.isCancelled, brief == nil else { return }
@@ -199,10 +199,10 @@ final class TodayWorldStore: ObservableObject {
             let fetchedPosts = (try? await fetchTodayEditionSources(ids: missingIDs, baseURL: baseURL)) ?? [:]
             guard !Task.isCancelled else { return }
             var projection = current
-            if !fetchedPosts.isEmpty {
+            if !current.hasFinishedLoadingSources || !fetchedPosts.isEmpty {
                 projection = await Task.detached(priority: .userInitiated) {
                     var updated = current
-                    updated.addSources(fetchedPosts)
+                    updated.finishLoadingSources(fetchedPosts)
                     return updated
                 }.value
                 guard !Task.isCancelled else { return }
