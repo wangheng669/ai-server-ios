@@ -1222,12 +1222,8 @@ private struct PersonPostTimelineRow: View {
                     .foregroundStyle(.secondary)
             }
 
-            if let quote = post.meta?.quotedTweet {
-                XQuotedPostCard(quote: quote)
-            }
-
-            if post.previewURL != nil || !post.videoURLs.isEmpty {
-                XFeedMediaView(post: post)
+            if post.previewURL != nil || !post.videoURLs.isEmpty || post.xQuotedPost != nil {
+                XFeedMediaView(post: post, onOpenQuote: onOpen)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             } else if let link = post.externalURL {
                 Link(destination: link) {
@@ -1520,85 +1516,6 @@ private struct PersonProfileView: View {
         .padding(.horizontal, 20)
         .padding(.top, 10)
     }
-}
-
-private struct XQuotedPostCard: View {
-    let quote: XQuotedPost
-    @State private var liveTranslation: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 6) {
-                if let avatar = quote.author?.profileImageURL.flatMap(MediaURL.image) {
-                    AvatarView(url: avatar, name: quote.author?.name ?? "引用动态", size: 24)
-                }
-                Text(quote.author?.name ?? "引用动态").font(.subheadline.weight(.semibold)).lineLimit(1)
-                if let handle = quote.author?.handle {
-                    Text(handle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
-            }
-            if let text = displayedText {
-                Text(text).font(.subheadline).lineSpacing(2).foregroundStyle(.primary)
-            }
-            let media = Array((quote.media ?? []).compactMap(\.displayURL).prefix(4))
-            if !media.isEmpty {
-                XQuotedMediaGrid(urls: media)
-            }
-        }
-        .padding(11)
-        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.18)))
-    }
-
-    private var displayedText: String? {
-        return nonempty(quote.textZH)
-            ?? liveTranslation
-            ?? quote.originalText
-    }
-
-    private func nonempty(_ value: String?) -> String? {
-        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !value.isEmpty else { return nil }
-        return value
-    }
-}
-
-private struct XQuotedMediaGrid: View {
-    let urls: [URL]
-
-    var body: some View {
-        GeometryReader { proxy in
-            let spacing: CGFloat = 3
-            let columnCount = urls.count == 1 ? 1 : 2
-            let itemWidth = max(0, (proxy.size.width - spacing * CGFloat(columnCount - 1)) / CGFloat(columnCount))
-            LazyVGrid(
-                columns: Array(repeating: GridItem(.fixed(itemWidth), spacing: spacing), count: columnCount),
-                spacing: spacing
-            ) {
-                ForEach(urls, id: \.self) { url in
-                    RemoteImage(
-                        url: url,
-                        targetWidth: itemWidth,
-                        height: itemHeight,
-                        cornerRadius: 6,
-                        contentMode: urls.count == 1 ? .fit : .fill
-                    )
-                    .frame(width: itemWidth, height: itemHeight)
-                    .background(Color.secondary.opacity(0.05))
-                    .clipped()
-                }
-            }
-            .frame(width: proxy.size.width, alignment: .leading)
-            .clipped()
-        }
-        .frame(height: gridHeight)
-        .frame(maxWidth: .infinity)
-        .clipped()
-    }
-
-    private var itemHeight: CGFloat { urls.count == 1 ? 180 : 100 }
-    private var gridHeight: CGFloat { urls.count > 2 ? itemHeight * 2 + 3 : itemHeight }
 }
 
 private extension Post {

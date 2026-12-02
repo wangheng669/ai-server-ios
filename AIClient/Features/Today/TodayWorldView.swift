@@ -705,7 +705,7 @@ struct TodaySourcePresentation: Identifiable, Sendable {
     let avatarURL: URL?
     let quoteAvatarURL: URL?
     let time: String?
-    let hasMedia: Bool
+    let media: XPostMediaPresentation
     let previewURLs: [URL]
 
     var id: Int { post.id }
@@ -721,15 +721,16 @@ struct TodaySourcePresentation: Identifiable, Sendable {
         avatarURL = post.avatarURL
         quoteAvatarURL = sourceQuote?.author?.profileImageURL.flatMap(URL.init(string:))
         time = post.articlePostAt.flatMap(TodayBriefDate.timestamp) ?? post.formattedTime
-        hasMedia = post.previewURL != nil || !post.videoURLs.isEmpty
-        let mainPreviews = if !post.videoURLs.isEmpty {
+        let presentation = post.xFeedMedia
+        media = presentation
+        let mainPreviews = if presentation.videoURL != nil {
             [post.xFeedVideoPoster].compactMap { $0 }
         } else {
-            post.feedImageURLs + [post.previewURL].compactMap { $0 }
+            presentation.imageURLs
         }
-        let quotedPreviews = sourceQuote?.media?.compactMap { media in
+        let quotedPreviews = presentation.quotedMedia.compactMap { media in
             media.playbackURL == nil ? media.feedDisplayURL : media.previewURL
-        } ?? []
+        }
         previewURLs = mainPreviews + quotedPreviews
     }
 }
@@ -815,12 +816,13 @@ struct TodayInlineSourceView: View {
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
             }
-            if source.hasMedia {
+            if source.media.videoURL != nil || !source.media.imageURLs.isEmpty {
                 XFeedMediaView(post: source.post, timelineWidth: width, showsQuotedPost: false)
             }
             if let quote = quotedPost {
                 XFeedQuotedPostCard(
                     quote: quote,
+                    media: source.media.quotedMedia,
                     availableWidth: width,
                     isDetail: true,
                     showsTranslationOnly: true,

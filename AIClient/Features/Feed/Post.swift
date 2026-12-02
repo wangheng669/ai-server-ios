@@ -314,7 +314,7 @@ struct XTweetDetailItem: Decodable, Equatable {
         }
 
         var displayURL: URL? {
-            (thumbnailURL ?? url).flatMap(MediaURL.image)
+            (xNonempty(thumbnailURL) ?? xNonempty(url)).flatMap(MediaURL.image)
         }
     }
 
@@ -330,7 +330,7 @@ struct XTweetDetailItem: Decodable, Equatable {
     }
 
     var videoURL: URL? {
-        videoMedia?.url.flatMap(MediaURL.video)
+        xNonempty(videoMedia?.url).flatMap(MediaURL.video)
     }
 
     var directVideoURL: URL? {
@@ -338,7 +338,7 @@ struct XTweetDetailItem: Decodable, Equatable {
     }
 
     var videoPreviewURL: URL? {
-        videoMedia?.thumbnailURL.flatMap(MediaURL.image)
+        xNonempty(videoMedia?.thumbnailURL).flatMap(MediaURL.image)
     }
 
     var imageMedia: [Media] {
@@ -1508,14 +1508,20 @@ struct Post: Codable, Identifiable, Hashable {
     }
     var weiboDetailImageURLs: [URL] {
         guard !videoURLs.isEmpty else { return weiboFollowingImageURLs }
-        let galleryURLs = Set((images ?? []).compactMap { image -> URL? in
-            guard let width = image.width,
-                  let height = image.height,
-                  width > 0,
-                  height > 0 else { return nil }
+        let galleryURLs = weiboGalleryURLs
+        let poster = videoPoster.flatMap(MediaURL.image)
+        return weiboFollowingImageURLs.filter { $0 != poster && galleryURLs.contains($0) }
+    }
+    var weiboVideoPreviewURL: URL? {
+        if let poster = videoPoster.flatMap(MediaURL.image) { return poster }
+        let galleryURLs = weiboGalleryURLs
+        return weiboFollowingImageURLs.first { !galleryURLs.contains($0) }
+    }
+    private var weiboGalleryURLs: Set<URL> {
+        Set((images ?? []).compactMap { image -> URL? in
+            guard PostImageDimensions(image.width, image.height) != nil else { return nil }
             return MediaURL.image(image.url)
         })
-        return weiboFollowingImageURLs.filter(galleryURLs.contains)
     }
     func weiboImageAspectRatio(for url: URL) -> CGFloat? {
         imageDimensions(for: url)?.aspectRatio
@@ -1615,8 +1621,20 @@ struct Post: Codable, Identifiable, Hashable {
         imageURLs.first ?? (videos ?? []).compactMap { $0.coverURL ?? $0.previewImageURL ?? $0.preview }.compactMap(MediaURL.image).first
     }
     var xFeedVideoPoster: URL? {
-        let cover = videos?.lazy.compactMap { $0.coverURL ?? $0.previewImageURL ?? $0.preview }.first
-        return (cover ?? feedContentImages.first?.url).flatMap { MediaURL.feedImage($0, variant: .tile) }
+        (videoPoster ?? feedContentImages.first?.url).flatMap { MediaURL.feedImage($0, variant: .tile) }
+    }
+    var videoPoster: String? {
+        videos?.first { xNonempty($0.playURL ?? $0.url).flatMap(MediaURL.video) != nil }
+            .flatMap { xNonempty($0.coverURL) ?? xNonempty($0.previewImageURL) ?? xNonempty($0.preview) }
+    }
+    var xFeedMedia: XPostMediaPresentation {
+        let images = feedImageURLs
+        return XPostMediaPresentation(
+            videoURL: videoURLs.first,
+            videoPoster: videoPoster.flatMap(MediaURL.image),
+            images: images.isEmpty ? [previewURL].compactMap { $0 } : images,
+            quote: xQuotedPost
+        )
     }
     var weChatCardPreviewURL: URL? {
         guard let previewURL else { return nil }
@@ -2283,17 +2301,50 @@ struct XQuotedMedia: Codable, Hashable {
         case thumbnailURL = "thumbnail_url"
     }
 
-    var displayURL: URL? { (thumbnailURL ?? url).flatMap(MediaURL.image) }
     var feedDisplayURL: URL? {
-        let raw = isVideo ? thumbnailURL : (thumbnailURL ?? url)
+        let raw = xNonempty(thumbnailURL) ?? (isVideo ? nil : xNonempty(url))
         return raw.flatMap { MediaURL.feedImage($0, variant: isVideo ? .tile : .single) }
     }
     var isVideo: Bool {
         ["video", "animated_gif", "gif"].contains(type?.lowercased() ?? "")
     }
     var directPlaybackURL: URL? { isVideo ? url.flatMap(MediaURL.directVideo) : nil }
-    var playbackURL: URL? { isVideo ? url.flatMap(MediaURL.video) : nil }
-    var previewURL: URL? { thumbnailURL.flatMap(MediaURL.image) }
+    var playbackURL: URL? { isVideo ? xNonempty(url).flatMap(MediaURL.video) : nil }
+    var previewURL: URL? { xNonempty(thumbnailURL).flatMap(MediaURL.image) }
+}
+
+struct XPostMediaPresentation {
+    let videoURL: URL?
+    let imageURLs: [URL]
+    let quotedMedia: [XQuotedMedia]
+
+    init(videoURL: URL?, videoPoster: URL?, images: [URL], quote: XQuotedPost?) {
+        self.videoURL = videoURL
+        var seenVideos = Set([videoURL].compactMap { $0 }.map(MediaURL.xMediaIdentity))
+        var seenImages = seenVideos
+        if videoURL != nil, let videoPoster {
+            seenImages.insert(MediaURL.xMediaIdentity(videoPoster))
+        }
+        let quotedItems = (quote?.media ?? []).map { media in
+            let videoID = media.playbackURL.map(MediaURL.xMediaIdentity)
+            let imageID = media.feedDisplayURL.map(MediaURL.xMediaIdentity)
+            return (media: media, videoID: videoID, imageID: imageID)
+        }
+        // Keep a playable video when the other occurrence is only its cover image.
+        for item in quotedItems {
+            guard let videoID = item.videoID else { continue }
+            seenImages.insert(videoID)
+            if let imageID = item.imageID { seenImages.insert(imageID) }
+        }
+        imageURLs = videoURL == nil ? images.filter { seenImages.insert(MediaURL.xMediaIdentity($0)).inserted } : []
+        quotedMedia = quotedItems.compactMap { item in
+            if let videoID = item.videoID {
+                return seenVideos.insert(videoID).inserted ? item.media : nil
+            }
+            guard let imageID = item.imageID, seenImages.insert(imageID).inserted else { return nil }
+            return item.media
+        }
+    }
 }
 
 private func xNonempty(_ value: String?) -> String? {
@@ -2510,6 +2561,32 @@ struct PostVideo: Codable, Hashable {
 }
 
 enum MediaURL {
+    static func xMediaIdentity(_ url: URL) -> String {
+        let imageSource = ImageLoader.sourceImageURL(from: url)
+        let source = imageSource.path.hasSuffix("/media-proxy")
+            ? queryURL(in: imageSource, name: "url") ?? imageSource
+            : imageSource
+        let host = source.host?.lowercased()
+        let parts = source.path.split(separator: "/")
+        guard parts.count >= 2 else { return source.absoluteString }
+        let directory = parts[0]
+        if host == "video.twimg.com" || host == "pbs.twimg.com" {
+            switch directory {
+            case "ext_tw_video", "ext_tw_video_thumb":
+                return "x:ext_tw_video/\(parts[1])"
+            case "amplify_video", "amplify_video_thumb":
+                return "x:amplify_video/\(parts[1])"
+            case "tweet_video", "tweet_video_thumb":
+                return "x:tweet_video/\((String(parts[1]) as NSString).deletingPathExtension)"
+            case "media" where host == "pbs.twimg.com":
+                return "x:media/\((String(parts[1]) as NSString).deletingPathExtension)"
+            default:
+                break
+            }
+        }
+        return source.absoluteString
+    }
+
     static func image(_ raw: String) -> URL? {
         let decoded = highResolutionXueqiuImageURL(
             raw.replacingOccurrences(of: "&amp;", with: "&")

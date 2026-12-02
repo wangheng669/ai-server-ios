@@ -1756,7 +1756,7 @@ actor ImageLoader {
                     prefersCompactXAvatar: false
                 ))
             }
-            let quoteURLs = (post.xQuotedPost?.media ?? []).compactMap(\.feedDisplayURL)
+            let quoteURLs = post.xQuotedPost == nil ? [] : post.xFeedMedia.quotedMedia.compactMap(\.feedDisplayURL)
             for quoteImageURL in quoteURLs.prefix(8 - requests.count) {
                 requests.append(.init(
                     url: quoteImageURL,
@@ -1782,14 +1782,14 @@ actor ImageLoader {
 
         var mediaRequests: [PrefetchRequest] = []
         for post in upcomingPosts {
+            let presentation = post.xFeedMedia
             let media: [URL]
-            if post.feedPlaybackURL != nil {
+            if presentation.videoURL != nil {
                 media = [post.xFeedVideoPoster].compactMap { $0 }
             } else {
-                let photos = post.feedImageURLs
-                media = photos.isEmpty ? [post.previewURL].compactMap { $0 } : Array(photos.prefix(4))
+                media = Array(presentation.imageURLs.prefix(4))
             }
-            let quotedMedia = post.xQuotedPost?.media?.compactMap(\.feedDisplayURL) ?? []
+            let quotedMedia = presentation.quotedMedia.compactMap(\.feedDisplayURL)
             mediaRequests += (media + quotedMedia).map {
                 .init(url: $0, width: 0, height: 0, prefersCompactXAvatar: false, isTimelinePreview: true)
             }
@@ -2237,9 +2237,17 @@ struct PostMediaGrid: View {
     }
 
     private var allGalleryImageURLs: [URL] {
-        guard imageURLs == nil else { return allContentImageURLs }
+        let displayed = allContentImageURLs
+        if isXTimelinePreview && imageURLs != nil {
+            let originals = post.originalImageURLs
+            return displayed.map { url in
+                let id = MediaURL.xMediaIdentity(url)
+                return originals.first { MediaURL.xMediaIdentity($0) == id } ?? url
+            }
+        }
+        guard imageURLs == nil else { return displayed }
         let originals = post.originalImageURLs
-        return originals.count == allContentImageURLs.count ? originals : allContentImageURLs
+        return originals.count == displayed.count ? originals : displayed
     }
 
     private var contentImageURLs: [URL] {
@@ -2356,7 +2364,7 @@ struct PostMediaGrid: View {
                         .accessibilityLabel(imageAccessibilityLabel)
                     }
                 }
-            } else if let preview = post.previewURL {
+            } else if imageURLs == nil, let preview = post.previewURL {
                 Button { handleImageTap(at: preview, urls: [preview]) } label: {
                     RemoteImage(
                         url: preview,
@@ -2432,8 +2440,9 @@ struct XFeedMediaView: View {
     var onOpenQuote: (() -> Void)? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if let videoURL = post.feedPlaybackURL {
+        let media = post.xFeedMedia
+        return VStack(alignment: .leading, spacing: 10) {
+            if let videoURL = media.videoURL {
                 XVideoPlayerView(
                     url: videoURL,
                     fallbackURL: post.feedPlaybackFallbackURL,
@@ -2446,18 +2455,20 @@ struct XFeedMediaView: View {
                 .id(videoURL)
                 .frame(height: videoHeight)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            } else {
+            } else if !media.imageURLs.isEmpty {
                 PostMediaGrid(
                     post: post,
+                    imageURLs: media.imageURLs,
                     usesFeedSizedImages: true,
                     singleImageMaxHeight: timelineWidth == nil ? 420 : 280,
                     availableWidth: availableWidth,
-                    cornerRadius: 12
+                    cornerRadius: 12,
+                    displaysVideoPlayer: false
                 )
             }
 
             if showsQuotedPost, let quote = post.xQuotedPost {
-                XFeedQuotedPostCard(quote: quote, availableWidth: availableWidth)
+                XFeedQuotedPostCard(quote: quote, media: media.quotedMedia, availableWidth: availableWidth)
                     .contentShape(Rectangle())
                     .onTapGesture { onOpenQuote?() }
             }
@@ -2501,6 +2512,7 @@ struct XDetailContextText: View {
 
 struct XFeedQuotedPostCard: View {
     let quote: XQuotedPost
+    let media: [XQuotedMedia]
     let availableWidth: CGFloat
     var enablesTextSelection = false
     var isDetail = false
@@ -2541,8 +2553,8 @@ struct XFeedQuotedPostCard: View {
                 quotedText(text)
             }
 
-            ForEach(Array((quote.media ?? []).enumerated()), id: \.offset) { _, media in
-                quotedMedia(media)
+            ForEach(media, id: \.self) { item in
+                quotedMedia(item)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
