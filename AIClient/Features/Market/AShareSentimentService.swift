@@ -5,13 +5,14 @@ struct AShareSentimentReading: Decodable, Sendable {
     let day: Int
     let time: Int
     let score: Double
-    let position: Double
+    let position: Double?
 
     enum CodingKeys: String, CodingKey {
         case day = "1", time = "4", score = "7", position = "10"
     }
 
     var displayScore: Int { Int(score.rounded()) }
+    var positionSuggestion: Double? { position.flatMap { (0...1).contains($0) ? $0 : nil } }
 
     var rating: String {
         switch displayScore {
@@ -57,9 +58,35 @@ struct AShareSentimentBoard: Decodable, Identifiable, Sendable {
     }
 }
 
-struct AShareSentimentQuote: Sendable {
+struct AShareSentimentObservation<Value: Sendable>: Sendable {
     let day: Int
-    let value: Double
+    let value: Value
+}
+
+enum AShareSentimentSource<Value: Sendable>: Sendable {
+    case available(Value)
+    case unpublished
+    case failed
+
+    var value: Value? {
+        guard case let .available(value) = self else { return nil }
+        return value
+    }
+
+    var requestFailed: Bool {
+        if case .failed = self { return true }
+        return false
+    }
+}
+
+struct AShareSentimentMetrics: Decodable, Sendable {
+    let day: Int
+    let valuation: Double?
+    let volatility: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case day = "1", valuation = "5", volatility = "6"
+    }
 }
 
 struct AShareSentimentSummary: Sendable {
@@ -72,16 +99,16 @@ struct AShareSentimentSummary: Sendable {
 }
 
 struct AShareSentimentDetail: Sendable {
-    let sentiment: [AShareSentimentPoint]
-    let index: [AShareSentimentQuote]
-    let turnover: Double?
+    let day: Int
+    let sentiment: AShareSentimentSource<[AShareSentimentPoint]>
+    let index: AShareSentimentSource<[AShareSentimentObservation<Double>]>
+    let turnover: AShareSentimentSource<Double>
     let isPredictedTurnover: Bool
-    let volatility: Double?
-    let valuationPercentile: Double?
-    let bondChange: AShareSentimentQuote?
-    let newHighCount: Int?
-    let marginNetBuy: Double?
-    let boards: [AShareSentimentBoard]
+    let metrics: AShareSentimentSource<AShareSentimentMetrics>
+    let bondChange: AShareSentimentSource<AShareSentimentObservation<Double>>
+    let newHighCount: AShareSentimentSource<AShareSentimentObservation<Int>>
+    let marginNetBuy: AShareSentimentSource<AShareSentimentObservation<Double>>
+    let boards: AShareSentimentSource<[AShareSentimentBoard]>
 }
 
 struct AShareSentimentService {
@@ -97,7 +124,7 @@ struct AShareSentimentService {
 
     func summary() async throws -> AShareSentimentSummary {
         let reading = try await derivative("panicIndextrade", as: AShareSentimentReading.self)
-        guard (0...100).contains(reading.score), (0...1).contains(reading.position),
+        guard (0...100).contains(reading.score),
               Self.date(for: reading.day) != nil, (0..<240000).contains(reading.time),
               reading.time / 100 % 100 < 60, reading.time % 100 < 60 else {
             throw URLError(.cannotParseResponse)
@@ -112,33 +139,60 @@ struct AShareSentimentService {
 
     func detail(for day: Int) async -> AShareSentimentDetail {
         let now = Date()
+        let today = Self.dayNumber(for: now)
         let clock = Self.calendar.dateComponents([.hour, .minute], from: now)
         let minute = (clock.hour ?? 0) * 60 + (clock.minute ?? 0)
-        let isPredictedTurnover = day == Self.dayNumber(for: now) && minute <= 15 * 60 + 5
-        async let history = try? history(endingBefore: day, count: 250)
-        async let index = try? quoteSeries(symbols: ["47.800000"], field: "f53", until: day, lookbackDays: 390)
-        async let bond = try? quoteSeries(symbols: ["220.TLM"], field: "f59", until: day, lookbackDays: 0)
-        async let turnover = try? self.turnover(for: day, predicted: isPredictedTurnover)
-        async let metrics = try? derivative("panicValuation", as: Metrics.self)
-        async let highs = try? report("RPT_MRRKET_HISNEWHIGH1Y", field: "HIS_NEWHIGH_NUM", as: NewHigh.self)
-        async let financing = try? report("RPT_MRRKET_FINNETBUYAMT1Y", field: "FIN_NETBUY_AMT", as: Financing.self)
-        async let boards = try? boardList()
+        let isPredictedTurnover = day == today && minute <= 15 * 60 + 5
+        async let history = load { try await self.history(endingBefore: day, count: 250) }
+        async let index = load {
+            try await quoteSeries(symbols: ["47.800000"], field: "f53", until: today, lookbackDays: 390).first
+        }
+        async let bond = load {
+            try await quoteSeries(symbols: ["220.TLM"], field: "f59", until: today, lookbackDays: 14).first?.last
+        }
+        async let turnover = load { try await self.turnover(for: day, predicted: isPredictedTurnover) }
+        async let metrics = load {
+            let result = try await derivative("panicValuation", as: AShareSentimentMetrics.self)
+            guard Self.date(for: result.day) != nil, result.day <= today else { throw URLError(.cannotParseResponse) }
+            return result
+        }
+        async let highs = load {
+            let row = try await report(
+                "RPT_MRRKET_HISNEWHIGH1Y", field: "HIS_NEWHIGH_NUM", through: today, as: NewHigh.self
+            )
+            return row?.observation
+        }
+        async let financing = load {
+            let row = try await report(
+                "RPT_MRRKET_FINNETBUYAMT1Y", field: "FIN_NETBUY_AMT", through: today, as: Financing.self
+            )
+            return row?.observation
+        }
+        async let boards = load { try await boardList() }
 
-        let currentMetrics = await metrics.flatMap { $0.day == day ? $0 : nil }
-        let points = await history ?? []
-        let previousDay = points.map(\.day).max()
         return await AShareSentimentDetail(
-            sentiment: points,
-            index: index?.first ?? [],
+            day: day,
+            sentiment: history,
+            index: index,
             turnover: turnover,
             isPredictedTurnover: isPredictedTurnover,
-            volatility: currentMetrics?.volatility.flatMap { $0 >= 0 ? $0 : nil },
-            valuationPercentile: currentMetrics?.valuation.flatMap { (0...1).contains($0) ? $0 : nil },
-            bondChange: bond?.first?.first,
-            newHighCount: highs?.first(where: { $0.day == previousDay })?.value,
-            marginNetBuy: financing?.first(where: { $0.day == previousDay })?.value,
-            boards: boards ?? []
+            metrics: metrics,
+            bondChange: bond,
+            newHighCount: highs,
+            marginNetBuy: financing,
+            boards: boards
         )
+    }
+
+    private func load<Value: Sendable>(
+        _ fetch: () async throws -> Value?
+    ) async -> AShareSentimentSource<Value> {
+        do {
+            guard let value = try await fetch() else { return .unpublished }
+            return .available(value)
+        } catch {
+            return .failed
+        }
     }
 
     private static var calendar: Calendar {
@@ -148,6 +202,10 @@ struct AShareSentimentService {
     }
 
     static var today: Int { dayNumber(for: Date()) }
+
+    static func dateLabel(for day: Int) -> String {
+        String(format: "%04d-%02d-%02d", day / 10_000, day / 100 % 100, day % 100)
+    }
 
     private static func dayNumber(for date: Date) -> Int {
         let parts = calendar.dateComponents([.year, .month, .day], from: date)
@@ -159,9 +217,10 @@ struct AShareSentimentService {
         let month = day / 100 % 100
         let date = day % 100
         guard (1900...2100).contains(year), (1...12).contains(month), (1...31).contains(date) else { return nil }
-        return calendar.date(from: DateComponents(
+        guard let result = calendar.date(from: DateComponents(
             timeZone: shanghai, year: year, month: month, day: date, hour: 12
-        ))
+        )), dayNumber(for: result) == day else { return nil }
+        return result
     }
 
     private func history(endingBefore day: Int, count: Int) async throws -> [AShareSentimentPoint] {
@@ -198,7 +257,7 @@ struct AShareSentimentService {
 
     private func quoteSeries(
         symbols: [String], field: String, until day: Int, lookbackDays: Int, adjustment: Int = 1
-    ) async throws -> [[AShareSentimentQuote]] {
+    ) async throws -> [[AShareSentimentObservation<Double>]] {
         guard let end = Self.date(for: day),
               let start = Self.calendar.date(byAdding: .day, value: -lookbackDays, to: end) else {
             throw URLError(.badURL)
@@ -217,13 +276,13 @@ struct AShareSentimentService {
                 let pieces = row.split(separator: ",")
                 guard pieces.count == 2, let date = Int(pieces[0].filter(\.isNumber)),
                       (firstDay...day).contains(date), let value = Double(pieces[1]), value.isFinite else { return nil }
-                return AShareSentimentQuote(day: date, value: value)
+                return AShareSentimentObservation(day: date, value: value)
             }
             .sorted { $0.day < $1.day }
         }
     }
 
-    private func turnover(for day: Int, predicted: Bool) async throws -> Double {
+    private func turnover(for day: Int, predicted: Bool) async throws -> Double? {
         if predicted {
             // Public web client parameters used by Eastmoney's market sentiment page.
             let data = try await request(Self.turnoverForecast, query: [("Fl", "2,4")], headers: [
@@ -231,8 +290,8 @@ struct AShareSentimentService {
                 "Ver": "", "Cver": "", "St": "", "Uid": "", "Dn": "",
             ])
             let forecast = try JSONDecoder().decode(TurnoverForecastResponse.self, from: data)
-            guard forecast.code == 0, let row = forecast.data?.first(where: { $0.day == day }),
-                  row.value.isFinite, row.value > 0 else { throw URLError(.badServerResponse) }
+            guard forecast.code == 0 else { throw URLError(.badServerResponse) }
+            guard let row = forecast.data?.first(where: { $0.day == day }), row.value > 0 else { return nil }
             return row.value
         }
 
@@ -240,18 +299,21 @@ struct AShareSentimentService {
             symbols: Self.turnoverSymbols, field: "f57", until: day, lookbackDays: 0, adjustment: 0
         )
         let values = series.compactMap { $0.first?.value }.filter { $0 > 0 }
-        guard values.count == Self.turnoverSymbols.count else { throw URLError(.badServerResponse) }
+        guard values.count == Self.turnoverSymbols.count else { return nil }
         return values.reduce(0, +)
     }
 
-    private func report<T: Decodable>(_ name: String, field: String, as type: T.Type) async throws -> [T] {
+    private func report<T: Decodable>(
+        _ name: String, field: String, through day: Int, as type: T.Type
+    ) async throws -> T? {
         let data = try await request(Self.reports, query: [
-            ("client", "APP"), ("columns", "TRADE_DATE,\(field)"), ("pageNumber", "1"), ("pageSize", "2"),
+            ("client", "APP"), ("columns", "TRADE_DATE,\(field)"), ("pageNumber", "1"), ("pageSize", "1"),
             ("reportName", name), ("sortColumns", "TRADE_DATE"), ("sortTypes", "-1"), ("source", "SECURITIES"),
+            ("filter", "(TRADE_DATE<='\(Self.dateLabel(for: day))')"),
         ])
         let response = try JSONDecoder().decode(ReportResponse<T>.self, from: data)
-        guard response.success, let result = response.result else { throw URLError(.badServerResponse) }
-        return result.data
+        guard response.success else { throw URLError(.badServerResponse) }
+        return response.result?.data.first
     }
 
     private func request(
@@ -283,16 +345,6 @@ struct AShareSentimentService {
 
     private struct DerivativeStatus: Decodable { let errid: Int }
     private struct DerivativeList<T: Decodable>: Decodable { let data: [T] }
-
-    private struct Metrics: Decodable {
-        let day: Int
-        let valuation: Double?
-        let volatility: Double?
-
-        enum CodingKeys: String, CodingKey {
-            case day = "1", valuation = "5", volatility = "6"
-        }
-    }
 
     private struct QuoteResponse: Decodable {
         struct Series: Decodable {
@@ -329,7 +381,11 @@ struct AShareSentimentService {
     private struct NewHigh: Decodable {
         let date: String
         let value: Int?
-        var day: Int { Int(date.prefix(10).filter(\.isNumber)) ?? Int.max }
+
+        var observation: AShareSentimentObservation<Int>? {
+            guard let day = Int(date.prefix(10).filter(\.isNumber)), let value, value >= 0 else { return nil }
+            return AShareSentimentObservation(day: day, value: value)
+        }
 
         enum CodingKeys: String, CodingKey {
             case date = "TRADE_DATE", value = "HIS_NEWHIGH_NUM"
@@ -339,7 +395,11 @@ struct AShareSentimentService {
     private struct Financing: Decodable {
         let date: String
         let value: Double?
-        var day: Int { Int(date.prefix(10).filter(\.isNumber)) ?? Int.max }
+
+        var observation: AShareSentimentObservation<Double>? {
+            guard let day = Int(date.prefix(10).filter(\.isNumber)), let value, value.isFinite else { return nil }
+            return AShareSentimentObservation(day: day, value: value)
+        }
 
         enum CodingKeys: String, CodingKey {
             case date = "TRADE_DATE", value = "FIN_NETBUY_AMT"

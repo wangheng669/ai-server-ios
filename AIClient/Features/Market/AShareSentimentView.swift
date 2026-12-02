@@ -5,10 +5,12 @@ struct AShareSentimentView: View {
     let summary: AShareSentimentSummary?
     let summaryUnavailable: Bool
 
-    @State private var detail: AShareSentimentDetail?
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var snapshot: AShareSentimentDetail?
     @State private var showsFullHistory = false
 
     private var marketDay: Int { summary?.reading.day ?? AShareSentimentService.today }
+    private var detail: AShareSentimentDetail? { snapshot?.day == marketDay ? snapshot : nil }
 
     var body: some View {
         ScrollView {
@@ -27,11 +29,17 @@ struct AShareSentimentView: View {
             .padding(18)
             .padding(.bottom, 54)
         }
-        .task(id: marketDay) {
-            detail = nil
-            let next = await AShareSentimentService().detail(for: marketDay)
-            guard !Task.isCancelled else { return }
-            detail = next
+        .task(id: scenePhase == .active ? marketDay : nil) {
+            guard scenePhase == .active else { return }
+            let day = marketDay
+            let service = AShareSentimentService()
+            while !Task.isCancelled {
+                let next = await service.detail(for: day)
+                guard !Task.isCancelled else { return }
+                snapshot = next
+                do { try await Task.sleep(for: .seconds(60)) }
+                catch { return }
+            }
         }
         .accessibilityIdentifier("research-ashare-sentiment-detail")
     }
@@ -48,28 +56,25 @@ struct AShareSentimentView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                unavailable(summaryUnavailable ? "暂无数据" : "加载中")
+                unavailable(summaryUnavailable ? "获取失败 · 自动重试" : "加载中")
             }
         }
     }
 
     private var historySection: some View {
-        var points = (detail?.sentiment ?? []).sorted { $0.day < $1.day }
+        var points = (detail?.sentiment.value ?? []).sorted { $0.day < $1.day }
         if let reading = summary?.reading {
             points.append(AShareSentimentPoint(day: reading.day, score: reading.score))
         }
         let visiblePoints = showsFullHistory ? points : Array(points.suffix(30))
-        let firstDay = visiblePoints.first?.day
-        let matchingIndex = (detail?.index ?? []).filter { quote in
-            (firstDay.map { quote.day >= $0 } ?? true) && quote.day <= marketDay && quote.value > 0
-        }
-        let index = showsFullHistory ? matchingIndex : Array(matchingIndex.suffix(30))
+        let indexPoints = (detail?.index.value ?? []).filter { $0.value > 0 }
+        let index = showsFullHistory ? indexPoints : Array(indexPoints.suffix(30))
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 sectionTitle("历史走势")
                 Spacer()
-                if points.count > 30 || (points.count < 2 && (detail?.index.count ?? 0) > 30) {
+                if points.count > 30 || indexPoints.count > 30 {
                     Button(showsFullHistory ? "近 30 日" : "近一年") { showsFullHistory.toggle() }
                         .font(.caption.weight(.semibold))
                         .tint(InvestmentDesign.accent)
@@ -78,39 +83,55 @@ struct AShareSentimentView: View {
             }
             if visiblePoints.count > 1 || index.count > 1 {
                 AShareSentimentChart(sentiment: visiblePoints, index: index)
-                if visiblePoints.count < 2 || index.count < 2 {
-                    unavailable(visiblePoints.count < 2 ? "恐贪历史暂无数据" : "东方财富全 A 走势暂无数据")
+                if visiblePoints.count < 2 {
+                    unavailable("恐贪历史 · \(missingLabel(detail?.sentiment.requestFailed))")
+                }
+                if index.count < 2 {
+                    unavailable("东方财富全 A · \(missingLabel(detail?.index.requestFailed))")
                 }
             } else {
-                unavailable(detail == nil ? "加载中" : "暂无历史数据")
+                let failed = detail.map { $0.sentiment.requestFailed || $0.index.requestFailed }
+                unavailable(missingLabel(failed))
             }
         }
     }
 
     private var evidenceSection: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let metrics = detail?.metrics.value
+        let positionFailed = summary == nil && !summaryUnavailable ? nil : summaryUnavailable
+        let volatility = metrics?.volatility.flatMap { $0 >= 0 ? $0 : nil }
+        let valuation = metrics?.valuation.flatMap { (0...1).contains($0) ? $0 : nil }
+        return VStack(alignment: .leading, spacing: 0) {
             sectionTitle("核心依据")
                 .padding(.bottom, 6)
-            dataRow("东方财富仓位建议", summary?.reading.position.formatted(.percent.precision(.fractionLength(2))))
-            dataRow(detail?.isPredictedTurnover == false ? "成交额" : "预测成交额", detail?.turnover.map {
-                "\(($0 / 100_000_000).formatted(.number.precision(.fractionLength(2)))) 亿元"
-            })
-            dataRow("上一交易日创新高", detail?.newHighCount.map { "\($0) 家" })
-            dataRow("上一交易日融资净买入", detail?.marginNetBuy.map {
-                "\(($0 / 100_000_000).formatted(.number.precision(.fractionLength(2)))) 亿元"
-            })
-            dataRow("市场波动率", detail?.volatility?.formatted(.number.precision(.fractionLength(2))))
-            dataRow("30 年国债主连涨跌幅", detail?.bondChange.map {
-                ($0.value / 100).formatted(.percent.precision(.fractionLength(2)))
-            })
-            dataRow("估值百分位", detail?.valuationPercentile?.formatted(.percent.precision(.fractionLength(2))))
+            dataRow(
+                "东方财富仓位建议", summary?.reading.positionSuggestion?.formatted(.percent.precision(.fractionLength(2))),
+                requestFailed: positionFailed
+            )
+            dataRow(
+                detail?.isPredictedTurnover == false ? "成交额" : "预测成交额",
+                detail?.turnover.value.map(yuanInHundredMillions), requestFailed: detail?.turnover.requestFailed
+            )
+            observationRow("创新高家数", detail?.newHighCount) { "\($0) 家" }
+            observationRow("融资净买入", detail?.marginNetBuy, format: yuanInHundredMillions)
+            dataRow(
+                "市场波动率", volatility?.formatted(.number.precision(.fractionLength(2))),
+                day: metrics?.day, requestFailed: detail?.metrics.requestFailed
+            )
+            observationRow("30 年国债主连涨跌幅", detail?.bondChange) {
+                ($0 / 100).formatted(.percent.precision(.fractionLength(2)))
+            }
+            dataRow(
+                "估值百分位", valuation?.formatted(.percent.precision(.fractionLength(2))),
+                day: metrics?.day, requestFailed: detail?.metrics.requestFailed
+            )
         }
     }
 
     private var boardsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             sectionTitle("板块恐贪交易策略")
-            if let boards = detail?.boards, !boards.isEmpty {
+            if let boards = detail?.boards.value, !boards.isEmpty {
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 12) {
                     GridRow {
                         Text("板块")
@@ -137,7 +158,7 @@ struct AShareSentimentView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                unavailable(detail == nil ? "加载中" : "暂无数据")
+                unavailable(missingLabel(detail?.boards.requestFailed))
             }
         }
     }
@@ -146,22 +167,43 @@ struct AShareSentimentView: View {
         Text(title).font(.headline).accessibilityAddTraits(.isHeader)
     }
 
-    private func dataRow(_ title: String, _ value: String?) -> some View {
+    private func observationRow<Value>(
+        _ title: String, _ source: AShareSentimentSource<AShareSentimentObservation<Value>>?,
+        format: (Value) -> String
+    ) -> some View {
+        dataRow(title, source?.value.map { format($0.value) }, day: source?.value?.day, requestFailed: source?.requestFailed)
+    }
+
+    private func dataRow(_ title: String, _ value: String?, day: Int? = nil, requestFailed: Bool?) -> some View {
         VStack(spacing: 0) {
             Divider()
             HStack(alignment: .firstTextBaseline, spacing: 12) {
                 Text(title).font(.subheadline)
                 Spacer()
                 if let value {
-                    Text(value)
-                        .font(.subheadline.weight(.medium).monospacedDigit())
-                        .multilineTextAlignment(.trailing)
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(value)
+                            .font(.subheadline.weight(.medium).monospacedDigit())
+                            .multilineTextAlignment(.trailing)
+                        if let day {
+                            unavailable(AShareSentimentService.dateLabel(for: day))
+                        }
+                    }
                 } else {
-                    unavailable(detail == nil ? "加载中" : "暂无数据")
+                    unavailable(missingLabel(requestFailed))
                 }
             }
             .padding(.vertical, 9)
         }
+    }
+
+    private func yuanInHundredMillions(_ amount: Double) -> String {
+        "\((amount / 100_000_000).formatted(.number.precision(.fractionLength(2)))) 亿元"
+    }
+
+    private func missingLabel(_ requestFailed: Bool?) -> String {
+        guard let requestFailed else { return "加载中" }
+        return requestFailed ? "获取失败" : "来源暂缺"
     }
 
     private func unavailable(_ text: String) -> some View {
@@ -171,7 +213,7 @@ struct AShareSentimentView: View {
 
 private struct AShareSentimentChart: View {
     let sentiment: [AShareSentimentPoint]
-    let index: [AShareSentimentQuote]
+    let index: [AShareSentimentObservation<Double>]
 
     private let sentimentLabel = "恐贪情绪"
     private let indexLabel = "东方财富全 A"
