@@ -700,12 +700,12 @@ private struct ResearchMarketImage: View {
         Group {
             if let flag {
                 emojiBadge(flag)
-            } else if let commodity = CommodityLogoKind(symbol: symbol) {
-                commodityBadge(commodity)
+            } else if let kind = MarketIndicatorIcon.Kind(symbol: symbol) {
+                MarketIndicatorIcon(kind: kind, size: size)
             } else if symbol.hasPrefix("BINANCE:") {
                 ResearchCompanyImage(symbol: symbol, name: name, size: size, store: store)
             } else {
-                ResearchPictogram(symbol: metricIcon, size: size)
+                ResearchPictogram(symbol: "chart.xyaxis.line", size: size)
             }
         }
         .accessibilityHidden(true)
@@ -726,40 +726,11 @@ private struct ResearchMarketImage: View {
         }
     }
 
-    private var metricIcon: String {
-        switch symbol {
-        case "^VIX": "waveform.path"
-        case "^TNX", "JP10Y", "KR10Y": "building.columns.fill"
-        case "USDCNY", "USDJPY", "USDKRW": "arrow.left.arrow.right"
-        default: "chart.xyaxis.line"
-        }
-    }
-
     private func emojiBadge(_ emoji: String) -> some View {
         Text(emoji)
             .font(.system(size: 14))
             .frame(width: size, height: size)
             .background(ResearchDesign.fill, in: RoundedRectangle(cornerRadius: size * 0.25))
-    }
-
-    @ViewBuilder
-    private func commodityBadge(_ commodity: CommodityLogoKind) -> some View {
-        switch commodity {
-        case .gold:
-            ResearchPictogram(symbol: "square.stack.3d.up.fill", size: size, tint: .brown)
-        case .silver:
-            ResearchPictogram(symbol: "square.stack.3d.up.fill", size: size, tint: .secondary)
-        case .crudeOil:
-            ResearchPictogram(symbol: "drop.fill", size: size)
-        case .copper:
-            ResearchPictogram(symbol: "hexagon.fill", size: size, tint: .orange)
-        case .naturalGas:
-            ResearchPictogram(symbol: "flame.fill", size: size, tint: .indigo)
-        case .corn:
-            ResearchPictogram(symbol: "leaf.fill", size: size, tint: .teal)
-        case .liveCattle, .feederCattle, .leanHogs:
-            emojiBadge(commodity.logoText)
-        }
     }
 }
 
@@ -791,14 +762,13 @@ private struct ResearchCompanyImage: View {
 private struct ResearchPictogram: View {
     let symbol: String
     let size: CGFloat
-    var tint = ResearchDesign.accent
 
     var body: some View {
         Image(systemName: symbol)
             .font(.system(size: size * 0.53, weight: .medium))
-            .foregroundStyle(tint)
+            .foregroundStyle(ResearchDesign.accent)
             .frame(width: size, height: size)
-            .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: size * 0.25))
+            .background(ResearchDesign.selection, in: RoundedRectangle(cornerRadius: size * 0.25))
             .accessibilityHidden(true)
     }
 }

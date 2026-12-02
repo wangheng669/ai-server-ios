@@ -38,68 +38,6 @@ struct MarketAShareIndustryQuote: Decodable, Identifiable {
     var id: String { code }
 }
 
-enum CommodityLogoKind: String, CaseIterable {
-    case gold
-    case crudeOil
-    case copper
-    case silver
-    case naturalGas
-    case corn
-    case liveCattle
-    case feederCattle
-    case leanHogs
-
-    init?(symbol: String) {
-        switch symbol.uppercased() {
-        case "GC1!": self = .gold
-        case "CL1!": self = .crudeOil
-        case "HG1!": self = .copper
-        case "SI1!": self = .silver
-        case "NG1!": self = .naturalGas
-        case "ZC1!": self = .corn
-        case "LE1!": self = .liveCattle
-        case "GF1!": self = .feederCattle
-        case "HE1!": self = .leanHogs
-        default: return nil
-        }
-    }
-
-    var logoText: String {
-        switch self {
-        case .gold: "Au"
-        case .crudeOil: "WTI"
-        case .copper: "Cu"
-        case .silver: "Ag"
-        case .naturalGas: "NG"
-        case .corn: "ZC"
-        case .liveCattle: "🐂"
-        case .feederCattle: "🐄"
-        case .leanHogs: "🐖"
-        }
-    }
-
-    var isLivestock: Bool {
-        switch self {
-        case .liveCattle, .feederCattle, .leanHogs: true
-        default: false
-        }
-    }
-
-    var accessibilityName: String {
-        switch self {
-        case .gold: "黄金"
-        case .crudeOil: "原油"
-        case .copper: "铜"
-        case .silver: "白银"
-        case .naturalGas: "天然气"
-        case .corn: "玉米"
-        case .liveCattle: "活牛"
-        case .feederCattle: "育肥牛"
-        case .leanHogs: "瘦肉猪"
-        }
-    }
-}
-
 struct MarketDashboard: Codable {
     let dataContract: String
     let definitionVersion: String?
