@@ -694,7 +694,7 @@ struct PostDetailView: View {
                         if let videoURL = post.videoURLs.first {
                             XVideoPlayerView(
                                 url: videoURL,
-                                thumbnailURL: post.previewURL
+                                thumbnailURL: post.weiboVideoPreviewURL
                             )
                             .id(videoURL)
                             .frame(height: weiboVideoHeight)
@@ -1054,7 +1054,8 @@ struct PostDetailView: View {
                             imageURLs: presentation.bodyImageURLs,
                             singleImageMaxHeight: 620,
                             availableWidth: UIScreen.main.bounds.width - 32,
-                            cornerRadius: 8
+                            cornerRadius: 8,
+                            displaysVideoPlayer: false
                         )
                     }
 
@@ -1063,7 +1064,7 @@ struct PostDetailView: View {
                     }
 
                     if !post.videoURLs.isEmpty || !presentation.unplacedImageURLs.isEmpty {
-                        xMedia
+                        xueqiuMedia
                     }
 
                     Text("风险提示：用户发表的所有文章仅代表个人观点，与雪球的立场无关。投资决策需建立在独立思考之上。")
@@ -1979,7 +1980,9 @@ struct PostDetailView: View {
     }
 
     private var xDetail: some View {
-        VStack(spacing: 0) {
+        let media = xDetailMedia
+        let hasMainMedia = media.videoURL != nil || !media.imageURLs.isEmpty
+        return VStack(spacing: 0) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: knowledgeReading ? 10 : 0) {
                     if knowledgeReading {
@@ -2046,6 +2049,7 @@ struct PostDetailView: View {
                         if let quote = post.xQuotedPost {
                             XFeedQuotedPostCard(
                                 quote: quote,
+                                media: media.quotedMedia,
                                 availableWidth: UIScreen.main.bounds.width - 20,
                                 enablesTextSelection: true,
                                 isDetail: true
@@ -2082,8 +2086,10 @@ struct PostDetailView: View {
                                 .padding(.top, 16)
                         }
 
-                        xMedia
-                            .padding(.top, xDetailHasMedia ? 16 : 0)
+                        if hasMainMedia {
+                            xDetailMediaView(media)
+                                .padding(.top, 16)
+                        }
 
                         HStack(spacing: 4) {
                             Text(xTimestamp)
@@ -2127,7 +2133,7 @@ struct PostDetailView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.bottom, 76)
                 .measureReadingSheetContent(
-                    when: hasFinishedLoadingDetail && !isLoadingXFullText && !isLoadingXComments && !xDetailHasMedia
+                    when: hasFinishedLoadingDetail && !isLoadingXFullText && !isLoadingXComments && !hasMainMedia
                 )
             }
             // Keep scrolled content inside the viewport, below the status bar.
@@ -2337,12 +2343,12 @@ struct PostDetailView: View {
         return min(availableWidth * CGFloat(height) / CGFloat(width), 620)
     }
 
-    @ViewBuilder private var xMedia: some View {
-        if post.sourceName == "X", let videoURL = xDetailVideoURL {
+    @ViewBuilder
+    private func xDetailMediaView(_ media: XPostMediaPresentation) -> some View {
+        if let videoURL = media.videoURL {
             XVideoPlayerView(
                 url: videoURL,
-                fallbackURL: xDetailVideoFallbackURL,
-                thumbnailURL: xDetailVideoPreviewURL,
+                thumbnailURL: post.videoPoster.flatMap(MediaURL.image) ?? xLiveDetail?.videoPreviewURL ?? post.previewURL,
                 generatesThumbnailWhenMissing: false,
                 reportsPlaybackEvents: true,
                 observationSurface: "x-detail"
@@ -2350,7 +2356,20 @@ struct PostDetailView: View {
                 .id(videoURL)
                 .frame(height: xVideoHeight)
                 .clipShape(RoundedRectangle(cornerRadius: 14))
-        } else if !post.videoURLs.isEmpty {
+        } else {
+            PostMediaGrid(
+                post: post,
+                imageURLs: media.imageURLs,
+                singleImageHeight: detailImageHeight,
+                availableWidth: UIScreen.main.bounds.width - 20,
+                cornerRadius: 14,
+                displaysVideoPlayer: false
+            )
+        }
+    }
+
+    @ViewBuilder private var xueqiuMedia: some View {
+        if !post.videoURLs.isEmpty {
             Group {
                 if let player {
                     VideoPlayer(player: player)
@@ -2368,9 +2387,7 @@ struct PostDetailView: View {
         } else {
             PostMediaGrid(
                 post: post,
-                imageURLs: post.sourceName == "X"
-                    ? xDetailImageURLs
-                    : (post.isXueqiu ? post.xueqiuUnplacedImageURLs : nil),
+                imageURLs: post.xueqiuUnplacedImageURLs,
                 singleImageHeight: detailImageHeight,
                 availableWidth: UIScreen.main.bounds.width - 20,
                 cornerRadius: 14
@@ -2378,24 +2395,16 @@ struct PostDetailView: View {
         }
     }
 
-    private var xDetailVideoURL: URL? {
-        post.videoURLs.first ?? xLiveDetail?.videoURL
-    }
-
-    private var xDetailImageURLs: [URL] {
-        post.imageURLs.isEmpty ? (xLiveDetail?.imageURLs ?? []) : post.imageURLs
-    }
-
-    private var xDetailVideoFallbackURL: URL? {
-        nil
-    }
-
-    private var xDetailVideoPreviewURL: URL? {
-        post.previewURL ?? xLiveDetail?.videoPreviewURL
-    }
-
-    private var xDetailHasMedia: Bool {
-        xDetailVideoURL != nil || !xDetailImageURLs.isEmpty
+    private var xDetailMedia: XPostMediaPresentation {
+        let storedVideo = post.videoURLs.first
+        let storedImages = post.imageURLs
+        let images = storedImages.isEmpty ? (xLiveDetail?.imageURLs ?? []) : storedImages
+        return XPostMediaPresentation(
+            videoURL: storedVideo ?? xLiveDetail?.videoURL,
+            videoPoster: storedVideo == nil ? xLiveDetail?.videoPreviewURL : post.videoPoster.flatMap(MediaURL.image),
+            images: images.isEmpty ? [post.previewURL].compactMap { $0 } : images,
+            quote: post.xQuotedPost
+        )
     }
 
     private var xVideoHeight: CGFloat {

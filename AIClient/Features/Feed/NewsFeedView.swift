@@ -3508,7 +3508,8 @@ struct NewsCardView: View, Equatable {
                     imageURLs: post.xueqiuBodyImageURLs,
                     singleImageMaxHeight: 260,
                     availableWidth: max(UIScreen.main.bounds.width - 32, 240),
-                    cornerRadius: 8
+                    cornerRadius: 8,
+                    displaysVideoPlayer: false
                 )
             }
 
@@ -3528,7 +3529,8 @@ struct NewsCardView: View, Equatable {
                             imageURLs: post.xueqiuQuoteImageURLs,
                             singleImageMaxHeight: 240,
                             availableWidth: max(UIScreen.main.bounds.width - 58, 220),
-                            cornerRadius: 7
+                            cornerRadius: 7,
+                            displaysVideoPlayer: false
                         )
                     }
                 }
