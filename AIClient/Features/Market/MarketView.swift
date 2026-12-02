@@ -2189,6 +2189,12 @@ private struct MarketDetailChart: View {
             if !usesStockLayout { periodPicker }
             plotPanel
             chartLegend
+            if let delaySeconds = chart?.quality.delaySeconds, delaySeconds >= 60 {
+                Text("分时延迟 \(delaySeconds / 60) 分钟")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("market-chart-source-delay")
+            }
             if usesStockLayout { periodPicker }
             if presentation?.lineSegments.contains(where: \.isMissing) == true {
                 Text("虚线表示数据缺口，期间走势未知")

@@ -1408,6 +1408,7 @@ struct MarketChartQuality: Codable, Sendable {
     let actual: Int
     let missing: [MarketChartGap]
     let freshnessSeconds: Int?
+    let delaySeconds: Int
     let isFinal: Bool
 }
 
@@ -1970,6 +1971,7 @@ func marketChartForDisplay(
         actual: chart.quality.actual,
         missing: chart.quality.missing,
         freshnessSeconds: chart.quality.freshnessSeconds,
+        delaySeconds: chart.quality.delaySeconds,
         isFinal: chart.quality.isFinal && !hasProvisionalPoint && !isCurrentCalendarPeriod && !hasOpenMinuteBucket
     )
     let displayedTradingDate: String
