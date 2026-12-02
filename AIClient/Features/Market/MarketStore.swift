@@ -31,6 +31,7 @@ final class MarketStore {
     private let realtime: MarketRealtimeClient
     let stockQuotes: MarketStockQuoteStore
     @ObservationIgnored private var cacheLoadTask: Task<Void, Never>?
+    @ObservationIgnored private var updateSessionID: UUID?
     private var latestRealtimeUpdates: [String: MarketQuoteUpdate] = [:]
     private var loadingTrendFallbacks: Set<String> = []
     private var pendingRealtimeUpdates: [String: MarketQuoteUpdate] = [:]
@@ -56,6 +57,8 @@ final class MarketStore {
     func runUpdates() async {
         await loadCacheIfNeeded()
         guard !Task.isCancelled else { return }
+        let sessionID = UUID()
+        updateSessionID = sessionID
         realtime.onQuote = { [weak self] update in
             self?.enqueueRealtimeUpdate(update)
         }
@@ -65,9 +68,12 @@ final class MarketStore {
         }
         realtime.start()
         defer {
-            realtime.stop()
-            trendBackfillTask?.cancel()
-            trendBackfillTask = nil
+            if updateSessionID == sessionID {
+                updateSessionID = nil
+                realtime.stop()
+                trendBackfillTask?.cancel()
+                trendBackfillTask = nil
+            }
         }
         scheduleMissingTrendBackfill()
         startDashboardRefresh(force: false)

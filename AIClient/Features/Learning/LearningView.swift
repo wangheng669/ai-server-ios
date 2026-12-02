@@ -452,6 +452,8 @@ struct LearningView: View {
     private func resetSectionSelection() {
         selectedRoute = nil
         selectedConcept = nil
+        selectedConceptID = nil
+        shuffledConcepts = []
         selectedIdeologyPerson = nil
     }
 
@@ -714,26 +716,26 @@ struct LearningView: View {
             }
             .onChange(of: library.concepts, initial: true) { _, loadedConcepts in
                 #if DEBUG
+                let isInitialDeck = shuffledConcepts.isEmpty
                 let isConceptPreview = ProcessInfo.processInfo.arguments.contains(
                     "--learning-concepts-preview"
                 ) || ProcessInfo.processInfo.arguments.contains(
                     "--learning-concept-detail-preview"
                 )
-                let shuffled = isConceptPreview
-                    ? loadedConcepts
-                    : Array(loadedConcepts.prefix(1)) + loadedConcepts.dropFirst().shuffled()
+                shuffledConcepts = isConceptPreview ? loadedConcepts : refreshConceptOrder(with: loadedConcepts)
                 #else
-                let shuffled = Array(loadedConcepts.prefix(1)) + loadedConcepts.dropFirst().shuffled()
+                shuffledConcepts = refreshConceptOrder(with: loadedConcepts)
                 #endif
-                shuffledConcepts = shuffled
-                let IDs = shuffled.map(\.id)
+                let IDs = shuffledConcepts.map(\.id)
                 #if DEBUG
-                if let previewIndex = conceptCardPreviewIndex,
+                if isInitialDeck,
+                   let previewIndex = conceptCardPreviewIndex,
                    IDs.indices.contains(previewIndex) {
                     self.selectedConceptID = IDs[previewIndex]
                     return
                 }
                 #endif
+                if let selectedConceptID, IDs.contains(selectedConceptID) { return }
                 self.selectedConceptID = IDs.first
             }
         } else if store.isConceptLibraryLoading {
@@ -749,6 +751,14 @@ struct LearningView: View {
             .frame(maxWidth: .infinity)
             .padding(.top, 36)
         }
+    }
+
+    private func refreshConceptOrder(with loaded: [KnowledgeConceptCard]) -> [KnowledgeConceptCard] {
+        let loadedByID = Dictionary(loaded.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let retained = shuffledConcepts.compactMap { loadedByID[$0.id] }
+        guard !retained.isEmpty else { return Array(loaded.prefix(1)) + loaded.dropFirst().shuffled() }
+        let retainedIDs = Set(retained.map(\.id))
+        return retained + loaded.filter { !retainedIDs.contains($0.id) }.shuffled()
     }
 
     private func conceptLoadFailure(_ message: String) -> some View {
@@ -1501,17 +1511,22 @@ private struct LearningVideoLessonDetailView: View {
             }
         }
         .task(id: lesson.coverURL) {
+            posterImage = nil
             guard let url = lesson.coverURL else { return }
-            posterImage = await ImageLoader.load(
+            let image = await ImageLoader.load(
                 url,
                 targetSize: CGSize(width: 1_200, height: 675)
             )
+            guard !Task.isCancelled, lesson.coverURL == url else { return }
+            posterImage = image
         }
         .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime)) { notification in
             guard let failedItem = notification.object as? AVPlayerItem,
                   failedItem === player?.currentItem else { return }
+            stopObservingPlayback()
             player?.pause()
             player = nil
+            isPlaying = false
             playbackState = .failed
         }
         .onDisappear {
@@ -1573,7 +1588,7 @@ private struct LearningVideoLessonDetailView: View {
                 EmptyView()
             case .failed:
                 Button {
-                    startPlayback()
+                    startPlayback(at: lastPlaybackSecond)
                 } label: {
                     Label("重新加载", systemImage: "arrow.clockwise")
                         .font(.system(size: 13, weight: .bold))
@@ -1689,12 +1704,13 @@ private struct LearningVideoLessonDetailView: View {
                 player = newPlayer
                 playbackState = .playing
                 observePlayback(newPlayer)
-                seek(newPlayer, to: pendingStartSeconds)
+                if pendingStartSeconds > 0 { seek(newPlayer, to: pendingStartSeconds) }
                 newPlayer.play()
                 isPlaying = true
             } catch is CancellationError {
                 return
             } catch {
+                guard !Task.isCancelled else { return }
                 player = nil
                 playbackState = .failed
             }
@@ -1702,9 +1718,8 @@ private struct LearningVideoLessonDetailView: View {
     }
 
     private func seek(_ player: AVPlayer, to seconds: Int) {
-        guard seconds > 0 else { return }
         player.seek(
-            to: CMTime(seconds: Double(seconds), preferredTimescale: 600),
+            to: CMTime(seconds: Double(max(0, seconds)), preferredTimescale: 600),
             toleranceBefore: .zero,
             toleranceAfter: .zero
         )

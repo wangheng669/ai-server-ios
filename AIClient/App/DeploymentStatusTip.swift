@@ -23,7 +23,9 @@ struct DeploymentStatusSnapshot: Equatable {
     init?(message: DeploymentStatusMessage) {
         guard let date = Self.date(from: message.updatedAt) else { return nil }
         switch message.phase {
-        case "running": phase = .running(progress: message.progress)
+        case "running":
+            guard message.progress.isFinite, (0...1).contains(message.progress) else { return nil }
+            phase = .running(progress: message.progress)
         case "succeeded": phase = .succeeded
         case "failed": phase = .failed
         default: return nil
@@ -38,16 +40,18 @@ struct DeploymentStatusSnapshot: Equatable {
     }
 
     var completionIdentity: String {
-        "\(commit)-\(stage ?? "installed")"
+        "\(commit)-\(stage ?? "")"
+    }
+
+    var expiresAt: Date {
+        switch phase {
+        case .running: updatedAt.addingTimeInterval(30 * 60)
+        case .succeeded, .failed: updatedAt.addingTimeInterval(10 * 60)
+        }
     }
 
     func isVisible(at date: Date = Date()) -> Bool {
-        let age = date.timeIntervalSince(updatedAt)
-        guard age >= -60 else { return false }
-        switch phase {
-        case .running: return age <= 30 * 60
-        case .succeeded, .failed: return age <= 10 * 60
-        }
+        date >= updatedAt.addingTimeInterval(-60) && date < expiresAt
     }
 
     private static func date(from value: String) -> Date? {
@@ -59,7 +63,7 @@ struct DeploymentStatusSnapshot: Equatable {
     var title: String {
         switch phase {
         case .running: "自动更新"
-        case .succeeded: "更新完成"
+        case .succeeded: "交付完成"
         case .failed: "更新失败"
         }
     }
@@ -67,7 +71,14 @@ struct DeploymentStatusSnapshot: Equatable {
     var detail: String {
         switch phase {
         case let .running(progress): "\(runningStageTitle) · \(Int(progress * 100))%"
-        case .succeeded: "新版本已安装到此 iPhone"
+        case .succeeded:
+            switch stage {
+            case "installed", "installed-locally", "installed-local-fallback": "新版已安装到交付设备"
+            case "published-pending-install": "已发布，等待安装"
+            case "published-no-app-change": "代码已发布，无需更新 App"
+            case "published-local-fallback": "代码已发布"
+            default: "交付流程已完成"
+            }
         case .failed:
             switch stage {
             case "merge-failed": "代码合并或合并验证未完成"
@@ -137,7 +148,7 @@ final class DeploymentStatusStore: ObservableObject {
     private var latestSnapshot: DeploymentStatusSnapshot?
     private static let acknowledgedCompletionKey = "iosDeploymentAcknowledgedCompletion"
     private static let acknowledgedFailureKey = "iosDeploymentAcknowledgedFailure"
-    private static let successDisplayDuration: Duration = .seconds(3)
+    private static let successDisplayDuration: TimeInterval = 3
 
     init(
         baseURL: URL = ServerConfiguration.currentURL,
@@ -151,7 +162,13 @@ final class DeploymentStatusStore: ObservableObject {
 
     func start() {
         guard realtimeClient == nil else { return }
-        if let snapshot, !snapshot.isVisible() { self.snapshot = nil }
+        if let snapshot {
+            if snapshot.isVisible() {
+                scheduleDismissal(at: snapshot.expiresAt)
+            } else {
+                self.snapshot = nil
+            }
+        }
         snapshotTask?.cancel()
         snapshotTask = Task { [weak self] in await self?.loadSnapshot() }
 
@@ -212,12 +229,7 @@ final class DeploymentStatusStore: ObservableObject {
             }
             defaults.set(value.completionIdentity, forKey: Self.acknowledgedCompletionKey)
             snapshot = value
-            dismissalTask = Task { [weak self] in
-                try? await Task.sleep(for: Self.successDisplayDuration)
-                guard !Task.isCancelled else { return }
-                self?.snapshot = nil
-                self?.dismissalTask = nil
-            }
+            scheduleDismissal(at: min(value.expiresAt, Date().addingTimeInterval(Self.successDisplayDuration)))
             return
         }
         if case .failed = value.phase,
@@ -226,6 +238,18 @@ final class DeploymentStatusStore: ObservableObject {
             return
         }
         snapshot = value
+        scheduleDismissal(at: value.expiresAt)
+    }
+
+    private func scheduleDismissal(at date: Date) {
+        dismissalTask?.cancel()
+        let delay = max(0, date.timeIntervalSinceNow)
+        dismissalTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            self?.snapshot = nil
+            self?.dismissalTask = nil
+        }
     }
 }
 

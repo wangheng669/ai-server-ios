@@ -166,12 +166,18 @@ struct InAppBrowserDestination: Identifiable, Equatable {
 }
 
 struct InAppBrowserSheet: View {
+    private struct TranslationAttempt: Equatable {
+        let articleIdentity: Int?
+        let retry: Int
+    }
+
     let url: URL
     @State private var title = ""
+    @State private var pageURL: URL?
     @State private var englishArticle: EnglishWebArticleCandidate?
     @State private var translatedArticle: TranslatedWebArticle?
-    @State private var isTranslating = false
-    @State private var translatingIdentity: Int?
+    @State private var translationRequest: UUID?
+    @State private var translationRetry = 0
     @State private var translationFailed = false
     @State private var showsOriginal = false
     @State private var translatedBlocks: [String: String] = [:]
@@ -179,6 +185,8 @@ struct InAppBrowserSheet: View {
     @State private var translatedTitleSource = ""
     @Environment(\.dismiss) private var dismiss
     @Environment(\.knowledgeReading) private var knowledgeReading
+
+    private var displayedURL: URL { pageURL ?? url }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -190,13 +198,16 @@ struct InAppBrowserSheet: View {
                     MinimalInAppWebView(
                         url: url,
                         title: $title,
-                        englishArticleLoaded: { englishArticle = $0 }
+                        englishArticleLoaded: { englishArticle = $0 },
+                        pageChanged: resetTranslation
                     )
                     .opacity(translatedArticle != nil && !showsOriginal ? 0 : 1)
                     .allowsHitTesting(translatedArticle == nil || showsOriginal)
 
                     if let translatedArticle, !showsOriginal {
-                        TranslatedWebArticleView(article: translatedArticle, sourceURL: url)
+                        TranslatedWebArticleView(
+                            article: translatedArticle, sourceURL: displayedURL, isTranslating: translationRequest != nil
+                        )
                     }
                 }
             }
@@ -215,9 +226,9 @@ struct InAppBrowserSheet: View {
         }
         .accessibilityIdentifier("in-app-browser")
         .accessibilityAction(.escape) { dismiss() }
-        .task(id: englishArticle?.identity) {
-            guard let englishArticle else { return }
-            await translate(englishArticle)
+        .task(id: TranslationAttempt(articleIdentity: englishArticle?.identity, retry: translationRetry)) { [article = englishArticle] in
+            guard let article else { return }
+            await translate(article)
         }
     }
 
@@ -234,7 +245,7 @@ struct InAppBrowserSheet: View {
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(2)
                     .accessibilityAddTraits(.isHeader)
-                Text(url.host ?? url.absoluteString)
+                Text(displayedURL.host ?? displayedURL.absoluteString)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -250,7 +261,7 @@ struct InAppBrowserSheet: View {
         HStack(spacing: 6) {
             translationControl
             Spacer(minLength: 0)
-            ShareLink(item: url) {
+            ShareLink(item: displayedURL) {
                 Image(systemName: "square.and.arrow.up")
                     .font(.subheadline.weight(.semibold))
                     .frame(width: 44, height: 44)
@@ -266,108 +277,115 @@ struct InAppBrowserSheet: View {
         .overlay(alignment: .top) { Divider() }
     }
 
-    @ViewBuilder
     private var translationControl: some View {
-        if translatedArticle != nil {
-            Button {
-                showsOriginal.toggle()
-                title = showsOriginal ? (englishArticle?.title ?? title) : (translatedArticle?.title ?? title)
-            } label: {
-                Label(showsOriginal ? "查看中文" : "查看原文", systemImage: "character.book.closed")
-                    .font(.system(size: 14, weight: .semibold))
-                    .padding(.horizontal, 16)
-                    .frame(height: 44)
-                    .background(.regularMaterial, in: Capsule())
+        HStack(spacing: 6) {
+            if translatedArticle != nil {
+                Button {
+                    showsOriginal.toggle()
+                    title = showsOriginal ? (englishArticle?.title ?? title) : (translatedArticle?.title ?? title)
+                } label: {
+                    Label(showsOriginal ? "查看中文" : "查看原文", systemImage: "character.book.closed")
+                        .font(.system(size: 14, weight: .semibold))
+                        .padding(.horizontal, 16)
+                        .frame(height: 44)
+                        .background(.regularMaterial, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            } else if translationRequest != nil {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("正在翻译为中文…")
+                }
+                .font(.system(size: 14, weight: .semibold))
+                .padding(.horizontal, 16)
+                .frame(height: 44)
+                .background(.regularMaterial, in: Capsule())
             }
-            .buttonStyle(.plain)
-        } else if isTranslating {
-            HStack(spacing: 8) {
-                ProgressView()
-                Text("正在翻译为中文…")
+            if translationFailed, englishArticle != nil {
+                Button("重试翻译") {
+                    translationRetry += 1
+                }
+                .font(.system(size: 14, weight: .semibold))
+                .padding(.horizontal, 16)
+                .frame(height: 44)
+                .background(.regularMaterial, in: Capsule())
+                .buttonStyle(.plain)
             }
-            .font(.system(size: 14, weight: .semibold))
-            .padding(.horizontal, 16)
-            .frame(height: 44)
-            .background(.regularMaterial, in: Capsule())
-        } else if translationFailed, let englishArticle {
-            Button("重试翻译") {
-                Task { await translate(englishArticle) }
-            }
-            .font(.system(size: 14, weight: .semibold))
-            .padding(.horizontal, 16)
-            .frame(height: 44)
-            .background(.regularMaterial, in: Capsule())
-            .buttonStyle(.plain)
         }
+    }
+
+    private func resetTranslation(pageURL: URL?) {
+        self.pageURL = pageURL
+        englishArticle = nil
+        translatedArticle = nil
+        translationRequest = nil
+        translationFailed = false
+        showsOriginal = false
+        translatedBlocks = [:]
+        translatedTitle = ""
+        translatedTitleSource = ""
     }
 
     @MainActor
     private func translate(_ article: EnglishWebArticleCandidate) async {
-        guard translatedArticle?.sourceIdentity != article.identity || translatedArticle?.isComplete == false else { return }
-        translatingIdentity = article.identity
-        isTranslating = true
+        guard !Task.isCancelled, englishArticle?.identity == article.identity,
+              translatedArticle?.sourceIdentity != article.identity || translatedArticle?.isComplete == false else { return }
+        let requestID = UUID()
+        translationRequest = requestID
         translationFailed = false
         defer {
-            if translatingIdentity == article.identity {
-                isTranslating = false
-                translatingIdentity = nil
-            }
+            if translationRequest == requestID { translationRequest = nil }
         }
-        do {
-            let pending = article.blocks.filter { translatedBlocks[$0.id] == nil }
-            if let first = pending.sorted(by: EnglishWebArticleBlock.translationPriority).first {
-                translatedBlocks[first.id] = try await PersonArticleTranslationService.shared.translate(first.text)
-                guard !Task.isCancelled, englishArticle?.identity == article.identity else { return }
-                publishTranslation(for: article)
-            } else {
-                publishTranslation(for: article)
-            }
+        func isCurrentTranslation() -> Bool {
+            !Task.isCancelled && translationRequest == requestID && englishArticle?.identity == article.identity
+        }
+        let pending = article.blocks.filter { translatedBlocks[$0.id] == nil }
+            .sorted(by: EnglishWebArticleBlock.translationPriority)
+        publishTranslation(for: article)
 
-            if translatedTitleSource != article.title {
-                let value = try await PersonArticleTranslationService.shared.translate(article.title)
-                guard !Task.isCancelled, englishArticle?.identity == article.identity else { return }
-                translatedTitle = value.isEmpty ? article.title : value
-                translatedTitleSource = article.title
-                publishTranslation(for: article)
+        let needsTitle = !article.title.isEmpty && translatedTitleSource != article.title
+        await withTaskGroup(of: (blockID: String?, text: String?).self) { group in
+            var iterator = pending.makeIterator()
+            for _ in 0..<3 {
+                guard let block = iterator.next() else { break }
+                group.addTask {
+                    let value = try? await PersonArticleTranslationService.shared.translate(block.text)
+                    return (block.id, value)
+                }
             }
-
-            let remaining = article.blocks.filter { translatedBlocks[$0.id] == nil }
-                .sorted(by: EnglishWebArticleBlock.translationPriority)
-            await withTaskGroup(of: (String, String?).self) { group in
-                var iterator = remaining.makeIterator()
-                for _ in 0..<3 {
-                    guard let block = iterator.next() else { break }
+            if needsTitle {
+                group.addTask {
+                    let value = try? await PersonArticleTranslationService.shared.translate(article.title)
+                    return (nil, value)
+                }
+            }
+            for await (id, value) in group {
+                guard isCurrentTranslation() else {
+                    group.cancelAll()
+                    return
+                }
+                guard let id else {
+                    if let value, !value.isEmpty {
+                        translatedTitle = value
+                        translatedTitleSource = article.title
+                        publishTranslation(for: article)
+                    }
+                    continue
+                }
+                if let value, !value.isEmpty {
+                    translatedBlocks[id] = value
+                    publishTranslation(for: article)
+                }
+                if let block = iterator.next() {
                     group.addTask {
                         let value = try? await PersonArticleTranslationService.shared.translate(block.text)
                         return (block.id, value)
                     }
                 }
-                for await (id, value) in group {
-                    guard !Task.isCancelled, englishArticle?.identity == article.identity else {
-                        group.cancelAll()
-                        return
-                    }
-                    if let value, !value.isEmpty {
-                        translatedBlocks[id] = value
-                        publishTranslation(for: article)
-                    }
-                    if let block = iterator.next() {
-                        group.addTask {
-                            let value = try? await PersonArticleTranslationService.shared.translate(block.text)
-                            return (block.id, value)
-                        }
-                    }
-                }
-            }
-            guard !Task.isCancelled, englishArticle?.identity == article.identity else { return }
-            publishTranslation(for: article)
-        } catch is CancellationError {
-            return
-        } catch {
-            if translatingIdentity == article.identity {
-                translationFailed = true
             }
         }
+        guard isCurrentTranslation() else { return }
+        translationFailed = translatedArticle?.sourceIdentity != article.identity || translatedArticle?.isComplete != true
     }
 
     @MainActor
@@ -378,14 +396,15 @@ struct InAppBrowserSheet: View {
                 text: translatedBlocks[block.id]
             )
         }
+        guard blocks.contains(where: { $0.text != nil }) else { return }
+        let hasTitle = article.title.isEmpty || translatedTitleSource == article.title
         translatedArticle = TranslatedWebArticle(
-            title: translatedTitle.isEmpty ? article.title : translatedTitle,
+            title: hasTitle && !article.title.isEmpty ? translatedTitle : article.title,
             blocks: blocks,
             sourceIdentity: article.identity,
-            isComplete: blocks.allSatisfy { $0.text != nil }
+            isComplete: hasTitle && blocks.allSatisfy { $0.text != nil }
         )
-        title = translatedArticle?.title ?? title
-        showsOriginal = false
+        if !showsOriginal { title = translatedArticle?.title ?? title }
     }
 }
 
@@ -464,6 +483,7 @@ private struct TranslatedWebArticleBlock: Identifiable, Equatable {
 private struct TranslatedWebArticleView: View {
     let article: TranslatedWebArticle
     let sourceURL: URL
+    let isTranslating: Bool
     @Environment(\.knowledgeReading) private var knowledgeReading
 
     var body: some View {
@@ -497,8 +517,8 @@ private struct TranslatedWebArticleView: View {
                             .textSelection(.enabled)
                     } else {
                         HStack(spacing: 10) {
-                            ProgressView()
-                            Text("正在翻译这一段…")
+                            if isTranslating { ProgressView() }
+                            Text(isTranslating ? "正在翻译这一段…" : "这一段暂未译出")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
@@ -1030,9 +1050,10 @@ private struct MinimalInAppWebView: UIViewRepresentable {
     let url: URL
     @Binding var title: String
     var englishArticleLoaded: ((EnglishWebArticleCandidate) -> Void)?
+    let pageChanged: (URL?) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(title: $title, englishArticleLoaded: englishArticleLoaded)
+        Coordinator(title: $title, englishArticleLoaded: englishArticleLoaded, pageChanged: pageChanged)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -1100,18 +1121,23 @@ private struct MinimalInAppWebView: UIViewRepresentable {
         static let articleMessageName = "codexArticleContent"
         @Binding private var title: String
         private let englishArticleLoaded: ((EnglishWebArticleCandidate) -> Void)?
+        private let pageChanged: (URL?) -> Void
         private var lastArticleIdentity: Int?
         private var attemptedChineseAlternates: Set<URL> = []
 
         init(
             title: Binding<String>,
-            englishArticleLoaded: ((EnglishWebArticleCandidate) -> Void)?
+            englishArticleLoaded: ((EnglishWebArticleCandidate) -> Void)?,
+            pageChanged: @escaping (URL?) -> Void
         ) {
             _title = title
             self.englishArticleLoaded = englishArticleLoaded
+            self.pageChanged = pageChanged
         }
 
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            lastArticleIdentity = nil
+            pageChanged(webView.url)
             updateTitle(from: webView)
         }
 
@@ -1157,13 +1183,13 @@ private struct MinimalInAppWebView: UIViewRepresentable {
         }
 
         private func acceptArticleValues(_ result: Any?, webView: WKWebView?) {
-            guard let values = result as? [String: Any] else { return }
-            let pageURL = values["url"] as? String ?? ""
+            guard let values = result as? [String: Any], let pageURL = values["url"] as? String,
+                  let webView, webView.url?.absoluteString == pageURL else { return }
             if let alternateValue = values["chineseURL"] as? String,
                let alternate = NewYorkTimesLocalePolicy.trustedChineseAlternate(alternateValue, from: pageURL),
                !attemptedChineseAlternates.contains(alternate) {
                 attemptedChineseAlternates.insert(alternate)
-                webView?.load(URLRequest(url: alternate))
+                webView.load(URLRequest(url: alternate))
                 return
             }
             guard
@@ -1185,9 +1211,7 @@ private struct MinimalInAppWebView: UIViewRepresentable {
             let candidate = EnglishWebArticleCandidate(title: title, pageURL: pageURL, blocks: blocks)
             guard candidate.identity != lastArticleIdentity else { return }
             lastArticleIdentity = candidate.identity
-            DispatchQueue.main.async { [weak self] in
-                self?.englishArticleLoaded?(candidate)
-            }
+            englishArticleLoaded?(candidate)
         }
 
         static let articleObservationScript = #"""

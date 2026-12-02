@@ -651,11 +651,12 @@ struct XDeviceTranslation: View {
                    let language = deviceLanguage(request.sourceLanguage) {
                     FeedDeviceTranslatedText(
                         original: original, detail: showsControls, sourceIdentifier: language,
-                        translationOnly: true, field: nil, rendersText: false
-                    ) { translation in
-                        guard display.text == nil else { return }
-                        FeedTranslationCache.shared.save(translation, key: key)
-                    }
+                        translationOnly: true, field: nil, rendersText: false,
+                        onTranslation: { translation in
+                            guard display.text == nil else { return }
+                            FeedTranslationCache.shared.save(translation, key: key)
+                        }
+                    )
                     .id(language)
                 }
             }
