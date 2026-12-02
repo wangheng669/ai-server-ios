@@ -10,7 +10,6 @@ private enum MarketStyle {
     static let loss = InvestmentDesign.loss
     static let accent = Color(red: 0.98, green: 0.36, blue: 0.12)
     static let live = Color(red: 0.08, green: 0.72, blue: 0.40)
-    static let purple = accent
     static let pageSpacing: CGFloat = 12
     static let pageInset: CGFloat = 16
     static let cornerRadius: CGFloat = 18
@@ -705,10 +704,8 @@ private enum MarketDetailPageStyle {
 }
 
 private enum StockDetailStyle {
-    static let ink = Color(red: 0.08, green: 0.14, blue: 0.22)
-    static let plot = Color(red: 0.96, green: 0.97, blue: 0.99)
-    static let rule = Color(red: 0.88, green: 0.90, blue: 0.93)
-    static let inset: CGFloat = 18
+    static let inset: CGFloat = 20
+    static let contentWidth: CGFloat = 640
 }
 
 private struct MarketInstrumentDetailView: View {
@@ -717,6 +714,7 @@ private struct MarketInstrumentDetailView: View {
     let onSelectSymbol: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .largeTitle) private var stockPriceSize: CGFloat = 48
     @State private var selectedPeriod: MarketChartPeriod
     @State private var presentedValuation: CompanyValuationHistoryRoute?
     @State private var stockValuationHistory: MarketCompanyValuationHistory?
@@ -781,14 +779,14 @@ private struct MarketInstrumentDetailView: View {
 
     var body: some View {
         let links = stockLinks
-        let showsStockControls = isStock || links != nil
+        let stock = isStock
         return VStack(spacing: 0) {
-            if isStock { stockToolbar }
-            else { detailToolbar }
+            if !stock { detailToolbar }
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: isStock ? 24 : 10) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        if isStock {
+                LazyVStack(alignment: .leading, spacing: stock ? 20 : 10) {
+                    VStack(alignment: .leading, spacing: stock ? 16 : 0) {
+                        if stock {
+                            stockIdentity
                             stockOverview
                         } else {
                             detailHeader
@@ -798,15 +796,16 @@ private struct MarketInstrumentDetailView: View {
                             selectedPeriod: $selectedPeriod,
                             symbol: chartSymbol,
                             store: store,
-                            usesStockLayout: isStock
+                            usesStockLayout: stock
                         )
                         .id(chartSymbol)
                     }
-                    .background(isStock ? Color.clear : MarketDetailPageStyle.card,
+                    .padding(.top, stock ? 22 : 0)
+                    .background(stock ? Color.clear : MarketDetailPageStyle.card,
                                 in: RoundedRectangle(cornerRadius: MarketDetailPageStyle.cornerRadius))
 
-                    if isStock, showsStockSessionQuotes, let quote {
-                        stockSessionHeader(quote)
+                    if stock, showsStockSessionQuotes, let quote {
+                        stockSessions(quote)
                     }
                     keyData
                     if showsCompanyProfile { companyProfile }
@@ -818,34 +817,49 @@ private struct MarketInstrumentDetailView: View {
                         .background(MarketDetailPageStyle.card, in: RoundedRectangle(cornerRadius: MarketDetailPageStyle.cornerRadius))
                         componentStocks
                     }
-                    if !isStock || quote != nil {
+                    if !stock {
                         MarketSummary(quote: quote, isIndex: isIndex, quoteUnavailable: unavailableQuote != nil)
                     }
-                    if unavailableQuote == nil, !isStock || quote != nil {
-                        Text(quoteSourceText)
+                    if unavailableQuote == nil, !stock || quote != nil {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(quoteSourceText)
+                            if stock {
+                                Text(MarketSummary.referenceNote)
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, stock ? 0 : 4)
+                            .padding(.vertical, stock ? 0 : 6)
                     }
                 }
-                .frame(maxWidth: isStock ? 640 : .infinity)
-                .padding(.horizontal, isStock ? StockDetailStyle.inset : 10)
-                .padding(.bottom, showsStockControls ? 76 : 60)
+                .frame(maxWidth: stock ? StockDetailStyle.contentWidth : .infinity)
+                .padding(.horizontal, stock ? StockDetailStyle.inset : 10)
+                .padding(.bottom, stock ? 18 : (links == nil ? 60 : 76))
                 .frame(maxWidth: .infinity)
             }
             .scrollIndicators(.hidden)
             .accessibilityIdentifier("market-detail-scroll")
-        }
-        .background((isStock ? InvestmentDesign.surface : MarketDetailPageStyle.canvas).ignoresSafeArea())
-        .overlay(alignment: .bottomTrailing) {
-            if showsStockControls {
-                stockDetailControls(links)
-                    .padding(12)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if stock { stockActions(showsShortcuts: links != nil) }
             }
         }
-        .floatingSheetClose("关闭行情详情", identifier: "market-detail-close", isVisible: !showsStockControls, action: dismiss.callAsFunction)
+        .background((stock ? InvestmentDesign.surface : MarketDetailPageStyle.canvas).ignoresSafeArea())
+        .overlay(alignment: .bottomTrailing) {
+            if !stock, links != nil {
+                DetailSheetControls(
+                    closeLabel: "关闭行情详情",
+                    closeIdentifier: "market-detail-close",
+                    onClose: dismiss.callAsFunction
+                ) {
+                    ForEach(MarketStockApp.allCases) { app in stockShortcut(app) }
+                }
+                .padding(12)
+            }
+        }
+        .floatingSheetClose("关闭行情详情", identifier: "market-detail-close", isVisible: !stock && links == nil, action: dismiss.callAsFunction)
         .accessibilityAction(.escape) { dismiss() }
         .alert("无法打开 App", isPresented: Binding(
             get: { stockAppError != nil },
@@ -906,47 +920,44 @@ private struct MarketInstrumentDetailView: View {
         return route.companyName ?? CoreDescriptor(symbol: symbol).name
     }
 
-    private var stockToolbar: some View {
-        HStack(spacing: 10) {
+    private var stockIdentity: some View {
+        let name = instrumentName
+        return HStack(spacing: 11) {
             stockLogo
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(instrumentName)
-                    .font(.headline)
-                    .foregroundStyle(StockDetailStyle.ink)
-                    .lineLimit(2)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(name)
+                    .font(.title3.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("market-detail-title")
-                Text(instrumentSubtitle)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                if instrumentCode != name {
+                    Text(instrumentCode)
+                        .font(.caption.weight(.medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
             }
-            Spacer(minLength: 0)
         }
-        .frame(maxWidth: 640, alignment: .leading)
-        .padding(.horizontal, StockDetailStyle.inset)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity)
-        .background(InvestmentDesign.surface)
-        .overlay(alignment: .bottom) { Rectangle().fill(StockDetailStyle.rule).frame(height: 1) }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
     private var stockLogo: some View {
+        let size: CGFloat = 40
         if let quote {
-            MarketInstrumentLogo(quote: quote, path: companyLogoPath, size: 32)
+            MarketInstrumentLogo(quote: quote, path: companyLogoPath, size: size)
         } else {
             let monogram = Text(String(symbol.prefix(3)))
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(InvestmentDesign.accent)
+                .foregroundStyle(ResearchDesign.accent)
             Group {
                 if let url = marketCompanyLogoURL(companyLogoPath) {
-                    MarketCachedLogoImage(url: url, size: 32, fallback: AnyView(monogram))
+                    MarketCachedLogoImage(url: url, size: size, fallback: AnyView(monogram))
                 } else {
                     monogram
                 }
             }
-            .frame(width: 32, height: 32)
+            .frame(width: size, height: size)
             .background(InvestmentDesign.secondarySurface, in: RoundedRectangle(cornerRadius: 12))
         }
     }
@@ -957,7 +968,7 @@ private struct MarketInstrumentDetailView: View {
         return VStack(alignment: .leading, spacing: 8) {
             if let price = current ?? close {
                 stockPriceHero(price)
-                if !showsStockSessionQuotes, current != nil, let close {
+                if (!showsStockSessionQuotes || quote == nil), current != nil, let close {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(close.label).font(.caption).foregroundStyle(.secondary)
                         Text(close.formattedAmount(symbol: symbol))
@@ -969,23 +980,24 @@ private struct MarketInstrumentDetailView: View {
                 Text(store.stockQuotes.snapshots[symbol] == nil && unavailableQuote == nil ? "正在读取报价" : "报价暂缺")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                    .frame(minHeight: 70)
+                    .frame(minHeight: 72, alignment: .leading)
+                    .accessibilityIdentifier("market-detail-price-status")
             }
             if let lastTrade = latestSessionTrade {
                 MarketLastSessionTradeNote(trade: lastTrade, symbol: symbol)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, 16)
     }
 
     private func stockPriceHero(_ price: MarketStockPrice) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 5) {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
                     stockPriceAmount(price)
                     stockPriceChange(price)
                 }
+                .fixedSize(horizontal: true, vertical: false)
                 VStack(alignment: .leading, spacing: 5) {
                     stockPriceAmount(price)
                     stockPriceChange(price)
@@ -1001,17 +1013,20 @@ private struct MarketInstrumentDetailView: View {
     }
 
     private func stockPriceAmount(_ price: MarketStockPrice) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 5) {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
             Text(number(price.amount, digits: marketPriceDigits(price.amount, symbol: symbol)))
-                .font(.system(.largeTitle, weight: .bold))
-                .tracking(-1.2)
-                .foregroundStyle(StockDetailStyle.ink)
+                .font(.system(size: stockPriceSize, weight: .semibold))
+                .tracking(-1.6)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
                 .accessibilityIdentifier("market-detail-price")
             if let currency = price.currency, !currency.isEmpty {
-                Text(currency).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                Text(currency)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
             }
         }
-        .fixedSize(horizontal: true, vertical: false)
     }
 
     @ViewBuilder
@@ -1020,6 +1035,9 @@ private struct MarketInstrumentDetailView: View {
             Text(marketFormattedChangePercent(change))
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(price.changeColor)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(price.changeColor.opacity(0.09), in: Capsule())
                 .fixedSize()
                 .accessibilityIdentifier("market-detail-change")
         }
@@ -1057,18 +1075,38 @@ private struct MarketInstrumentDetailView: View {
         .padding(.bottom, 8)
     }
 
-    private func stockDetailControls(_ links: MarketStockAppLinks?) -> some View {
-        DetailSheetControls(
-            closeLabel: "关闭行情详情",
-            closeIdentifier: "market-detail-close",
-            onClose: dismiss.callAsFunction
-        ) {
-            if links != nil {
-                ForEach(MarketStockApp.allCases) { app in
-                    stockShortcut(app)
+    private func stockActions(showsShortcuts: Bool) -> some View {
+        HStack(spacing: 10) {
+            if showsShortcuts {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 14) {
+                        ForEach(MarketStockApp.allCases) { app in stockShortcut(app) }
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    Menu {
+                        ForEach(MarketStockApp.allCases) { app in stockShortcut(app) }
+                    } label: {
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.body.weight(.medium))
+                            .frame(width: 44, height: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .disabled(openingStockApp != nil)
+                    .accessibilityLabel("在行情 App 中打开")
                 }
+                .buttonStyle(.plain)
+                .foregroundStyle(ResearchDesign.accent)
             }
+            Spacer(minLength: 0)
+            DetailSheetCloseButton(action: dismiss.callAsFunction, accessibilityLabel: "关闭行情详情")
+                .accessibilityIdentifier("market-detail-close")
         }
+        .frame(maxWidth: StockDetailStyle.contentWidth)
+        .padding(.horizontal, StockDetailStyle.inset)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity)
+        .background(.regularMaterial, ignoresSafeAreaEdges: .bottom)
+        .overlay(alignment: .top) { Divider().allowsHitTesting(false) }
     }
 
     private func stockShortcut(_ app: MarketStockApp) -> some View {
@@ -1104,10 +1142,13 @@ private struct MarketInstrumentDetailView: View {
         }
     }
 
+    private var instrumentCode: String {
+        quote?.detailInstrumentLabel ?? CoreDescriptor(symbol: symbol).code
+    }
+
     private var instrumentSubtitle: String {
-        let instrument = quote?.detailInstrumentLabel ?? CoreDescriptor(symbol: symbol).code
         let currency = quote?.currency ?? unavailableQuote?.currency ?? store.stockQuotes.snapshots[symbol]?.history?.currency
-        return [instrument, currency].compactMap { $0 }.joined(separator: " · ")
+        return [instrumentCode, currency].compactMap { $0 }.joined(separator: " · ")
     }
 
     private var unavailableQuote: MarketDashboardQuoteEntry.Unavailable? {
@@ -1179,37 +1220,35 @@ private struct MarketInstrumentDetailView: View {
             || (isStock && store.chart(symbol: chartSymbol, range: .day)?.market == "US")
     }
 
-    private func stockSessionHeader(_ quote: MarketQuote) -> some View {
+    private func stockSessions(_ quote: MarketQuote) -> some View {
         let extended: MarketTradingSession = quote.tradingSession == .premarket ? .premarket : .overnight
         let sessions = store.stockSessionQuotes(for: quote, chartSymbol: chartSymbol, extendedSession: extended,
                                                 isCurrent: quote.stale != true && !store.isShowingCachedSnapshot)
-        return VStack(alignment: .leading, spacing: 5) {
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: 4) {
-                    stockSessionColumns(sessions, quote: quote)
-                }
-                VStack(alignment: .leading, spacing: 0) {
-                    stockSessionColumns(sessions, quote: quote)
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("交易时段")
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            layout {
+                ForEach(sessions.columns) { column in
+                    StockSessionPriceCell(column: column, symbol: quote.symbol)
                 }
             }
+            .padding(12)
+            .background(ResearchDesign.fill, in: RoundedRectangle(cornerRadius: 14))
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("market-detail-stock-sessions")
 
             Text(StockSessionQuotes.sourceNote(indicative: quote.hasIndicativeOvernightPrice))
                 .font(.caption2)
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, 5)
             if quote.stale == true || store.isShowingCachedSnapshot {
                 Text(quote.marketAsOfLabel)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
-        }
-    }
-
-    private func stockSessionColumns(_ sessions: StockSessionQuotes, quote: MarketQuote) -> some View {
-        ForEach(sessions.columns) { column in
-            StockSessionPriceCell(column: column, symbol: quote.symbol, showsTitle: true)
         }
     }
 
@@ -1272,10 +1311,11 @@ private struct MarketInstrumentDetailView: View {
             : regularQuote?.hasActiveExtendedSessionQuote == true
         let change = bar.flatMap { bar in previousClose.map { bar.close - $0 } } ?? regularQuote?.changeValue
         let dailyStreak = quote?.dailyStreak ?? unavailableQuote?.dailyStreak
-        return VStack(alignment: .leading, spacing: isStock ? 13 : 10) {
+        return VStack(alignment: .leading, spacing: isStock ? 15 : 10) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("行情数据")
-                    .font(isStock ? .title3.weight(.semibold) : .headline)
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("market-detail-statistics")
                 Spacer(minLength: 0)
                 if let date = bar?.tradingDate {
@@ -1288,10 +1328,15 @@ private struct MarketInstrumentDetailView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
+            if isStock {
+                stockTradingRange(low: low, high: high, price: bar?.close ?? regularQuote?.price)
+            }
+            LazyVGrid(columns: columns, alignment: .leading, spacing: isStock ? 15 : 12) {
                 metric(isCrypto ? "24H开盘" : "开盘", bar?.open ?? regularQuote?.openPrice)
-                metric("最高", high)
-                metric("最低", low)
+                if !isStock {
+                    metric("最高", high)
+                    metric("最低", low)
+                }
                 if showsRegularClose {
                     metric("常规收盘", bar?.close ?? regularQuote?.price)
                 }
@@ -1320,11 +1365,43 @@ private struct MarketInstrumentDetailView: View {
                 .accessibilityIdentifier("market-detail-metric-年化波动率")
         }
         .padding(.horizontal, isStock ? 0 : 14)
-        .padding(.vertical, 14)
+        .padding(.top, isStock ? 17 : 14)
+        .padding(.bottom, isStock ? 0 : 14)
         .background(isStock ? Color.clear : MarketDetailPageStyle.card,
                     in: RoundedRectangle(cornerRadius: MarketDetailPageStyle.cornerRadius))
         .overlay(alignment: .top) {
-            if isStock { Rectangle().fill(StockDetailStyle.rule).frame(height: 1) }
+            if isStock { Divider() }
+        }
+    }
+
+    private func stockTradingRange(low: Double?, high: Double?, price: Double?) -> some View {
+        VStack(spacing: 7) {
+            HStack(alignment: .top, spacing: 10) {
+                metric("最低", low)
+                metric("最高", high, alignment: .trailing)
+            }
+            if let low, let high, low.isFinite, high.isFinite, low < high {
+                let position = price.flatMap { (low...high).contains($0) ? CGFloat(($0 - low) / (high - low)) : nil }
+                GeometryReader { proxy in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(ResearchDesign.selection)
+                            .frame(height: 4)
+                        if let position {
+                            Circle()
+                                .fill(ResearchDesign.accent)
+                                .frame(width: 8, height: 8)
+                                .offset(x: max(proxy.size.width - 8, 0) * position)
+                        }
+                    }
+                    .frame(maxHeight: .infinity)
+                }
+                .frame(height: 8)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("区间内的常规盘价格")
+                .accessibilityValue(price.map { number($0, digits: marketPriceDigits($0, symbol: symbol)) } ?? "")
+                .accessibilityHidden(position == nil)
+            }
         }
     }
 
@@ -1358,7 +1435,9 @@ private struct MarketInstrumentDetailView: View {
         let currency = fundamentals?.fundamentalsCurrency ?? fundamentals?.currency ?? ""
         return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline) {
-                Text("公司资料").font(.headline)
+                Text("公司资料")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
                 Text(companyMarketLabel(symbol)).font(.caption2).foregroundStyle(.secondary)
             }
@@ -1382,11 +1461,12 @@ private struct MarketInstrumentDetailView: View {
             }
         }
         .padding(.horizontal, isStock ? 0 : 14)
-        .padding(.vertical, 14)
+        .padding(.top, isStock ? 17 : 14)
+        .padding(.bottom, isStock ? 0 : 14)
         .background(isStock ? .clear : MarketDetailPageStyle.card,
                     in: RoundedRectangle(cornerRadius: MarketDetailPageStyle.cornerRadius))
         .overlay(alignment: .top) {
-            if isStock { Rectangle().fill(StockDetailStyle.rule).frame(height: 1) }
+            if isStock { Divider() }
         }
     }
 
@@ -1413,7 +1493,7 @@ private struct MarketInstrumentDetailView: View {
                     .foregroundStyle(kind.color)
             }
             .font(.footnote)
-            .frame(minHeight: 30)
+            .frame(minHeight: isStock ? 44 : 30)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1440,25 +1520,24 @@ private struct MarketInstrumentDetailView: View {
         )
     }
 
-    private func metric(_ title: String, _ value: Double?, _ color: Color = .primary, compact: Bool = false, suffix: String = "") -> some View {
+    private func metric(_ title: String, _ value: Double?, compact: Bool = false, alignment: Alignment = .leading) -> some View {
         textMetric(title, value.map {
-            (compact ? compactNumber($0) : number($0, digits: marketDetailPriceDigits(value: $0, price: quote?.price, symbol: symbol))) + suffix
-        } ?? "—", color)
+            compact ? compactNumber($0) : number($0, digits: marketDetailPriceDigits(value: $0, price: quote?.price, symbol: symbol))
+        } ?? "—", alignment: alignment)
     }
 
-    private func textMetric(_ title: String, _ value: String, _ color: Color = .primary) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+    private func textMetric(_ title: String, _ value: String, alignment: Alignment = .leading) -> some View {
+        VStack(alignment: alignment.horizontal, spacing: 4) {
             Text(title)
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Text(value)
                 .font(.subheadline.weight(.semibold))
                 .monospacedDigit()
-                .foregroundStyle(color)
         }
         .lineLimit(1)
         .minimumScaleFactor(0.75)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: alignment)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
         .accessibilityValue(value)
@@ -2096,6 +2175,7 @@ private struct MarketDetailChart: View {
     }
     private var points: [MarketChartPoint] { presentation?.points ?? [] }
     private var values: [Double] { presentation?.values ?? [] }
+    private var plotAxisWidth: CGFloat { usesStockLayout ? 56 : 48 }
     private var plotFractions: [CGFloat] {
         presentation?.xFractions ?? []
     }
@@ -2106,9 +2186,10 @@ private struct MarketDetailChart: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: usesStockLayout ? 8 : 7) {
-            periodPicker
+            if !usesStockLayout { periodPicker }
             plotPanel
             chartLegend
+            if usesStockLayout { periodPicker }
             if presentation?.lineSegments.contains(where: \.isMissing) == true {
                 Text("虚线表示数据缺口，期间走势未知")
                     .font(.caption)
@@ -2134,29 +2215,31 @@ private struct MarketDetailChart: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            DisclosureGroup(isExpanded: $showsChartData) {
-                VStack(alignment: .leading, spacing: 12) {
-                    if let inspectedPointIndex {
-                        chartReadout(point: points[inspectedPointIndex], index: inspectedPointIndex)
+            if !usesStockLayout || !points.isEmpty {
+                DisclosureGroup(isExpanded: $showsChartData) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if let inspectedPointIndex {
+                            chartReadout(point: points[inspectedPointIndex], index: inspectedPointIndex)
+                        }
+                        if displayedPeriod.sourceRange == .day, let quote = store.quote(symbol: symbol), quote.hasActiveExtendedSessionQuote {
+                            Text("上方为\(quote.tradingSession.displayLabel)报价；曲线按所示交易日展示")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                    if displayedPeriod.sourceRange == .day, let quote = store.quote(symbol: symbol), quote.hasActiveExtendedSessionQuote {
-                        Text("上方为\(quote.tradingSession.displayLabel)报价；曲线按所示交易日展示")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                    .padding(.top, 8)
+                } label: {
+                    Text("图表数据与指标")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(minHeight: usesStockLayout ? 44 : 32)
                 }
-                .padding(.top, 8)
-            } label: {
-                Text("图表数据与指标")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .frame(minHeight: 32)
+                .tint(.secondary)
+                .accessibilityIdentifier("market-chart-data")
             }
-            .tint(.secondary)
-            .accessibilityIdentifier("market-chart-data")
         }
         .padding(.horizontal, usesStockLayout ? 0 : 14)
-        .padding(.vertical, usesStockLayout ? 14 : 8)
+        .padding(.vertical, usesStockLayout ? 0 : 8)
         .task(id: selectedRange) {
             await loadChart(force: false)
             guard selectedPeriod.isIntraday else { return }
@@ -2173,7 +2256,7 @@ private struct MarketDetailChart: View {
 
     private var plotPanel: some View {
         VStack(alignment: .leading, spacing: 7) {
-            chartContext
+            if !usesStockLayout || !points.isEmpty { chartContext }
             chartPlot
             Color.clear.frame(height: timelineHeight).overlay {
                 if !points.isEmpty { timeline }
@@ -2186,13 +2269,11 @@ private struct MarketDetailChart: View {
                         volumeCeiling: presentation.volumeCeiling,
                         fractionGap: presentation.volumeFractionGap
                     )
-                    .padding(.trailing, 48)
+                    .padding(.trailing, plotAxisWidth)
                     .accessibilityLabel("成交量")
                 }
             }
         }
-        .padding(usesStockLayout ? 11 : 0)
-        .background(usesStockLayout ? StockDetailStyle.plot : .clear, in: RoundedRectangle(cornerRadius: 16))
     }
 
     private var chartContext: some View {
@@ -2243,7 +2324,7 @@ private struct MarketDetailChart: View {
         .monospacedDigit()
         .foregroundStyle(.secondary)
         .frame(maxWidth: .infinity)
-        .padding(.trailing, 48)
+        .padding(.trailing, plotAxisWidth)
     }
 
     private func selectPeriod(_ period: MarketChartPeriod) {
@@ -2256,17 +2337,20 @@ private struct MarketDetailChart: View {
     private var periodPicker: some View {
         VStack(alignment: .leading, spacing: 4) {
             Group {
-                if dynamicTypeSize.isAccessibilitySize {
-                    ScrollView(.horizontal) { periodControls.fixedSize(horizontal: true, vertical: false) }
-                        .scrollIndicators(.hidden)
-                        .accessibilityIdentifier("market-chart-periods-scroll")
+                if usesStockLayout {
+                    ViewThatFits(in: .horizontal) {
+                        periodControls
+                        scrollablePeriodControls
+                    }
+                } else if dynamicTypeSize.isAccessibilitySize {
+                    scrollablePeriodControls
                 } else {
                     periodControls
                 }
             }
-            .padding(.horizontal, usesStockLayout ? 0 : 3)
-            .background(usesStockLayout ? .clear : MarketDetailPageStyle.canvas,
-                        in: RoundedRectangle(cornerRadius: 9))
+            .padding(.horizontal, 3)
+            .background(usesStockLayout ? ResearchDesign.fill : MarketDetailPageStyle.canvas,
+                        in: RoundedRectangle(cornerRadius: usesStockLayout ? 12 : 9))
             if showsMinutePeriods {
                 ScrollView(.horizontal) {
                     HStack(spacing: 4) {
@@ -2281,6 +2365,12 @@ private struct MarketDetailChart: View {
                 .accessibilityIdentifier("market-chart-minute-periods-scroll")
             }
         }
+    }
+
+    private var scrollablePeriodControls: some View {
+        ScrollView(.horizontal) { periodControls.fixedSize(horizontal: true, vertical: false) }
+            .scrollIndicators(.hidden)
+            .accessibilityIdentifier("market-chart-periods-scroll")
     }
 
     private var periodControls: some View {
@@ -2325,8 +2415,10 @@ private struct MarketDetailChart: View {
         }
         .font(.footnote.weight(selectedPeriod.isMinute ? .semibold : .medium))
         .foregroundStyle(periodSelectionTint(isSelected: selectedPeriod.isMinute))
-        .frame(maxWidth: .infinity, minHeight: 44)
+        .padding(.horizontal, usesStockLayout ? 3 : 0)
+        .frame(minWidth: usesStockLayout ? 44 : nil, maxWidth: .infinity, minHeight: 44)
         .background(periodSelectionBackground(isSelected: selectedPeriod.isMinute))
+        .contentShape(Rectangle())
     }
 
     private func periodButton(_ period: MarketChartPeriod) -> some View {
@@ -2334,7 +2426,8 @@ private struct MarketDetailChart: View {
             Text(period.rawValue)
                 .font(.footnote.weight(selectedPeriod == period ? .semibold : .medium))
                 .foregroundStyle(periodSelectionTint(isSelected: selectedPeriod == period))
-                .frame(maxWidth: .infinity, minHeight: 44)
+                .padding(.horizontal, usesStockLayout ? 3 : 0)
+                .frame(minWidth: usesStockLayout ? 44 : nil, maxWidth: .infinity, minHeight: 44)
                 .background(periodSelectionBackground(isSelected: selectedPeriod == period))
                 .contentShape(Rectangle())
         }
@@ -2346,13 +2439,13 @@ private struct MarketDetailChart: View {
 
     private func periodSelectionTint(isSelected: Bool) -> Color {
         guard isSelected else { return .secondary }
-        return usesStockLayout ? .white : MarketDetailPageStyle.accent
+        return usesStockLayout ? ResearchDesign.accent : MarketDetailPageStyle.accent
     }
 
     private func periodSelectionBackground(isSelected: Bool) -> some View {
         RoundedRectangle(cornerRadius: 8)
-            .fill(isSelected ? (usesStockLayout ? StockDetailStyle.ink : MarketDetailPageStyle.accent.opacity(0.11)) : .clear)
-            .padding(.vertical, usesStockLayout ? 6 : 4)
+            .fill(isSelected ? (usesStockLayout ? ResearchDesign.selection : MarketDetailPageStyle.accent.opacity(0.11)) : .clear)
+            .padding(.vertical, 4)
     }
 
     private func periodIdentifier(_ period: MarketChartPeriod) -> String {
@@ -2362,7 +2455,8 @@ private struct MarketDetailChart: View {
     private var chartPlot: some View {
         ZStack {
             if !points.isEmpty || !usesStockLayout {
-                ChartGrid(low: presentation?.low, high: presentation?.high, digits: presentation?.axisDigits ?? 2)
+                ChartGrid(low: presentation?.low, high: presentation?.high, digits: presentation?.axisDigits ?? 2,
+                          axisWidth: plotAxisWidth, tickCount: usesStockLayout ? 3 : 5)
             }
             Group {
                 if values.isEmpty {
@@ -2381,6 +2475,8 @@ private struct MarketDetailChart: View {
                                 .font(.footnote.weight(.semibold))
                                 .frame(minWidth: 88, minHeight: 44)
                         }
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, usesStockLayout ? 14 : 0)
                     } else {
                         Text(chartStatusMessage).font(.caption).foregroundStyle(.secondary)
                     }
@@ -2388,7 +2484,8 @@ private struct MarketDetailChart: View {
                     MarketSessionLineChart(
                         points: points, xFractions: plotFractions,
                         low: presentation?.low, high: presentation?.high,
-                        regularColor: chartColor, segments: presentation?.lineSegments ?? []
+                        regularColor: chartColor, segments: presentation?.lineSegments ?? [],
+                        fillOpacity: usesStockLayout ? 0.10 : 0.18
                     )
                     if let sessionBreak = presentation?.sessionBreak {
                         MarketSessionBreakMarker(sessionBreak: sessionBreak, points: points, xFractions: plotFractions)
@@ -2413,9 +2510,15 @@ private struct MarketDetailChart: View {
                     )
                 }
             }
-            .padding(.trailing, 48)
+            .padding(.trailing, values.isEmpty && usesStockLayout ? 0 : plotAxisWidth)
         }
-        .frame(height: usesStockLayout ? 218 : 212)
+        .frame(height: usesStockLayout ? 204 : 212)
+        .frame(maxWidth: .infinity)
+        .background {
+            if usesStockLayout, values.isEmpty {
+                RoundedRectangle(cornerRadius: 14).fill(ResearchDesign.fill)
+            }
+        }
         .overlay {
             GeometryReader { proxy in
                 Color.clear
@@ -2425,7 +2528,7 @@ private struct MarketDetailChart: View {
                             .sequenced(before: DragGesture(minimumDistance: 0))
                             .onChanged { phase in
                                 guard case let .second(true, value?) = phase else { return }
-                                let width = max(proxy.size.width - 48, 0)
+                                let width = max(proxy.size.width - plotAxisWidth, 0)
                                 let inset = marketLinePlotX(fraction: 0, width: width)
                                 let fraction = (value.location.x - inset) / max(width - inset * 2, 1)
                                 let index = marketNearestChartIndex(fraction: fraction, fractions: plotFractions)
@@ -2434,6 +2537,7 @@ private struct MarketDetailChart: View {
                             .onEnded { _ in selectedPointIndex = nil }
                     )
             }
+            .allowsHitTesting(!values.isEmpty)
         }
         .accessibilityElement(children: values.isEmpty ? .contain : .ignore)
         .accessibilityLabel("行情图表")
@@ -2466,7 +2570,7 @@ private struct MarketDetailChart: View {
             if presentation?.extendedSessionLabel != nil {
                 HStack(spacing: 12) {
                     legendDot("常规", color: chartColor)
-                    legendDot("盘前/盘后/夜盘", color: MarketStyle.purple)
+                    legendDot("盘前/盘后/夜盘", color: MarketDetailPageStyle.extended)
                 }
             }
         }
@@ -2699,33 +2803,36 @@ private struct ChartGrid: View {
     let low: Double?
     let high: Double?
     let digits: Int
+    let axisWidth: CGFloat
+    let tickCount: Int
 
     var body: some View {
         GeometryReader { proxy in
-            ForEach(0..<5, id: \.self) { index in
-                let y = proxy.size.height * (0.06 + CGFloat(index) / 4 * 0.88)
+            ForEach(0..<tickCount, id: \.self) { index in
+                let fraction = Double(index) / Double(tickCount - 1)
+                let y = proxy.size.height * (0.06 + fraction * 0.88)
                 Path { path in
                     path.move(to: CGPoint(x: 0, y: y))
-                    path.addLine(to: CGPoint(x: max(proxy.size.width - 48, 0), y: y))
+                    path.addLine(to: CGPoint(x: max(proxy.size.width - axisWidth, 0), y: y))
                 }
                 .stroke(Color.secondary.opacity(0.10), lineWidth: 0.5)
-                Text(axisLabel(index))
+                Text(axisLabel(fraction: fraction))
                     .font(.system(size: 11))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
-                    .frame(width: 44, alignment: .trailing)
-                    .position(x: proxy.size.width - 22, y: y)
+                    .frame(width: axisWidth - 4, alignment: .trailing)
+                    .position(x: proxy.size.width - (axisWidth - 4) / 2, y: y)
             }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 
-    private func axisLabel(_ index: Int) -> String {
+    private func axisLabel(fraction: Double) -> String {
         guard let low, let high, high > low else { return "—" }
-        return number(high - (high - low) * Double(index) / 4, digits: digits)
+        return number(high - (high - low) * fraction, digits: digits)
     }
 }
 
@@ -2736,6 +2843,7 @@ private struct MarketSessionLineChart: View {
     let high: Double?
     let regularColor: Color
     let segments: [MarketChartLineSegment]
+    let fillOpacity: Double
 
     var body: some View {
         Canvas { context, size in
@@ -2775,7 +2883,7 @@ private struct MarketSessionLineChart: View {
                     context.fill(
                         fill,
                         with: .linearGradient(
-                            Gradient(colors: [regularColor.opacity(0.18), regularColor.opacity(0.01)]),
+                            Gradient(colors: [regularColor.opacity(fillOpacity), regularColor.opacity(0.01)]),
                             startPoint: .zero,
                             endPoint: CGPoint(x: 0, y: size.height)
                         )
@@ -2872,6 +2980,7 @@ private struct VolumeBars: View {
 }
 
 private struct MarketSummary: View {
+    static let referenceNote = "仅供行情参考，不构成投资建议。"
     let quote: MarketQuote?
     let isIndex: Bool
     let quoteUnavailable: Bool
@@ -2884,7 +2993,7 @@ private struct MarketSummary: View {
                 .font(.subheadline)
                 .lineSpacing(4)
                 .foregroundStyle(.primary.opacity(0.88))
-            Text("仅供行情参考，不构成投资建议。")
+            Text(Self.referenceNote)
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
         }
