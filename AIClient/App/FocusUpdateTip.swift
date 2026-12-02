@@ -76,6 +76,9 @@ struct FocusUpdateTip: View {
         VStack(spacing: 0) {
             if let update = visibleUpdate {
                 updateContent(update)
+                    .padding(.leading, 12)
+                    .padding(.trailing, 4)
+                    .background(.regularMaterial, in: Capsule())
                     .padding(.horizontal, 16)
                     .transition(.opacity)
                     .accessibilityIdentifier("focus-update-tip")
@@ -84,7 +87,9 @@ struct FocusUpdateTip: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 8)
+                    .background(.regularMaterial, in: Capsule())
+                    .allowsHitTesting(false)
                     .transition(.opacity)
                     .accessibilityIdentifier("focus-update-completed")
             }
