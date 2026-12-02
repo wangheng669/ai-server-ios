@@ -1353,10 +1353,6 @@ struct AvatarView: View {
     }
 }
 
-extension EnvironmentValues {
-    @Entry var preparedReadingMedia: [URL: UIImage]? = nil
-}
-
 struct RemoteImage: View {
     let url: URL
     var targetWidth: CGFloat? = nil
@@ -1366,7 +1362,6 @@ struct RemoteImage: View {
     var usesTimelinePlaceholder = false
     var decodingSize: CGSize? = nil
     @State private var result: (request: ImageLoader.Request, image: UIImage?)?
-    @Environment(\.preparedReadingMedia) private var preparedReadingMedia
 
     var body: some View {
         let screen = UIScreen.main
@@ -1374,18 +1369,15 @@ struct RemoteImage: View {
         let request = ImageLoader.request(
             for: url, targetSize: size, scale: screen.scale, isTimelinePreview: usesTimelinePlaceholder
         )
-        let image = if let preparedReadingMedia {
-            preparedReadingMedia[url]
-        } else {
-            (result?.request == request ? result?.image : nil) ?? ImageLoader.shared.cachedImage(for: request)
-        }
+        let image = (result?.request == request ? result?.image : nil)
+            ?? ImageLoader.shared.cachedImage(for: request)
         ZStack {
             usesTimelinePlaceholder ? Color(uiColor: .secondarySystemBackground) : Color.clear
             if let image {
                 Image(uiImage: image)
                     .resizable()
                     .aspectRatio(contentMode: contentMode)
-            } else if preparedReadingMedia != nil || result?.request == request {
+            } else if result?.request == request {
                 Image(systemName: "photo").foregroundStyle(.secondary)
                     .accessibilityLabel("图片加载失败")
             } else if usesTimelinePlaceholder {
@@ -1403,7 +1395,6 @@ struct RemoteImage: View {
             transaction.disablesAnimations = true
         }
         .task(id: request) {
-            guard preparedReadingMedia == nil else { return }
             let loadedImage = await ImageLoader.shared.image(for: request)
             guard !Task.isCancelled else { return }
             result = (request, loadedImage)
@@ -1809,51 +1800,6 @@ actor ImageLoader {
             PrefetchRequest(url: $0, width: 44, height: 44, prefersCompactXAvatar: true)
         }
         await prefetch(requests, maximumConcurrentLoads: maximumConcurrentLoads)
-    }
-
-    /// Finishes the initial reading snapshot even if a remote image is slow.
-    static func prepareReadingImages<Key: Hashable & Sendable>(
-        _ requests: [(Key, Request)]
-    ) async -> [Key: UIImage] {
-        guard !requests.isEmpty else { return [:] }
-        let (images, output) = AsyncStream.makeStream(of: (Key, UIImage).self)
-        let worker = Task {
-            await withTaskGroup(of: Void.self) { group in
-                var pending = requests.makeIterator()
-                for _ in 0..<min(requests.count, 8) {
-                    guard let (key, request) = pending.next() else { break }
-                    group.addTask { await prepareImage(key, request: request, output: output) }
-                }
-                while await group.next() != nil {
-                    guard !Task.isCancelled, let (key, request) = pending.next() else { continue }
-                    group.addTask { await prepareImage(key, request: request, output: output) }
-                }
-            }
-            output.finish()
-        }
-        let deadline = Task {
-            try? await Task.sleep(for: .seconds(3))
-            if !Task.isCancelled { output.finish() }
-        }
-        defer {
-            worker.cancel()
-            deadline.cancel()
-        }
-
-        var prepared: [Key: UIImage] = [:]
-        for await (key, image) in images {
-            prepared[key] = image
-        }
-        return prepared
-    }
-
-    private static func prepareImage<Key: Sendable>(
-        _ key: Key, request: Request, output: AsyncStream<(Key, UIImage)>.Continuation
-    ) async {
-        guard !Task.isCancelled else { return }
-        if let image = await shared.image(for: request), !Task.isCancelled {
-            output.yield((key, image))
-        }
     }
 
     static func compactAvatarCandidateURLs(_ url: URL) -> [URL] {
@@ -2707,7 +2653,6 @@ struct XVideoPlayerView: View {
     @State private var observationSessionID: String?
     @State private var observationStartedAt: Date?
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.preparedReadingMedia) private var preparedReadingMedia
     private let fallbackURL: URL?
     private let thumbnailURL: URL?
     private let fallbackThumbnailURL: URL?
@@ -2720,15 +2665,7 @@ struct XVideoPlayerView: View {
     private let observationSurface: String
 
     private var hasPosterSource: Bool {
-        preparedReadingMedia == nil &&
-            (thumbnailURL != nil || fallbackThumbnailURL != nil || generatesThumbnailWhenMissing)
-    }
-
-    private var displayedThumbnail: UIImage? {
-        if let preparedReadingMedia {
-            return thumbnailURL.flatMap { preparedReadingMedia[$0] }
-        }
-        return thumbnail
+        thumbnailURL != nil || fallbackThumbnailURL != nil || generatesThumbnailWhenMissing
     }
 
     private var cachedTimelinePoster: UIImage? {
@@ -2805,8 +2742,8 @@ struct XVideoPlayerView: View {
         ZStack {
             Color.black.ignoresSafeArea(fullscreen ? .container : [])
 
-            if playbackState != .ready, let displayedThumbnail {
-                Image(uiImage: displayedThumbnail)
+            if playbackState != .ready, let thumbnail {
+                Image(uiImage: thumbnail)
                     .resizable()
                     .aspectRatio(contentMode: fullscreen ? .fit : contentMode)
                     .accessibilityHidden(true)
