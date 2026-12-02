@@ -2,6 +2,13 @@ import SwiftUI
 import AVKit
 import WebKit
 
+private func xTweetDate(_ value: String) -> Date? {
+    let parser = DateFormatter()
+    parser.locale = Locale(identifier: "en_US_POSIX")
+    parser.dateFormat = "EEE MMM dd HH:mm:ss Z yyyy"
+    return parser.date(from: value)
+}
+
 enum RSSDetailSummaryPolicy {
     static let maximumVisibleLength = 220
 
@@ -217,12 +224,12 @@ struct PostDetailView: View {
                 }
             }
         }
+        .task(id: xDetailTweetID) {
+            guard post.sourceName == "X" else { return }
+            await loadXComments()
+        }
         .task {
-            if post.sourceName == "X" {
-                await loadXComments()
-            } else if post.isWeiboRSS {
-                await loadWeiboComments()
-            }
+            if post.isWeiboRSS { await loadWeiboComments() }
         }
         .task(id: xDetailTranslationInput) { [input = xDetailTranslationInput] in
             await loadXDetailTranslation(input)
@@ -2013,6 +2020,12 @@ struct PostDetailView: View {
                         KnowledgeSectionHeading("动态详情", detail: "X")
                     }
                     VStack(alignment: .leading, spacing: 0) {
+                        if let attribution = xDetailRepostAttribution {
+                            Label(attribution, systemImage: "arrow.2.squarepath")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.bottom, 8)
+                        }
                         xAuthorHeader
                         VStack(alignment: .leading, spacing: 16) {
                             if showsXTranslationsOnly {
@@ -2162,7 +2175,7 @@ struct PostDetailView: View {
         .background(knowledgeReading ? KnowledgePagePalette.canvas : Color(uiColor: .systemBackground))
         .overlay(alignment: .bottomTrailing) {
             DetailSheetControls(closeLabel: "关闭动态详情", onClose: onClose) {
-                if post.linkURL != nil {
+                if xOriginalPostURL != nil {
                     Button(action: openXOriginal) {
                         Text(verbatim: "𝕏")
                             .font(.system(size: 20, weight: .semibold))
@@ -2185,7 +2198,7 @@ struct PostDetailView: View {
 
     private var xDetailTranslationInput: XTranslationInput? {
         guard !showsXTranslationsOnly, !isLoadingXFullText, post.needsXTranslation,
-              let tweetID = post.xTweetID else { return nil }
+              let tweetID = xDetailTweetID else { return nil }
         let language = xDetailSourceLanguage
         guard language?.hasPrefix("zh") != true else { return nil }
         return XTranslationInput(
@@ -2226,7 +2239,7 @@ struct PostDetailView: View {
             FeedReaderTranslationText(
                 original: original, chinese: chinese, field: .body, isActive: true,
                 sourceLanguageHint: xDetailSourceLanguage.flatMap { $0.hasPrefix("zh") ? nil : $0 },
-                xTweetID: post.xTweetID
+                xTweetID: xDetailTweetID
             )
         }
     }
@@ -2272,7 +2285,8 @@ struct PostDetailView: View {
 
     private var xDetailAuthorName: String {
         let name = xLiveDetail?.author?.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return name.isEmpty ? post.authorName : name
+        if !name.isEmpty { return name }
+        return post.xRepostOriginal?.author.name ?? post.xRepostedAuthorHandle ?? post.authorName
     }
 
     private var xDetailAuthorHandle: String? {
@@ -2281,15 +2295,42 @@ struct PostDetailView: View {
            !screenName.isEmpty {
             return "@\(screenName)"
         }
+        if let handle = post.xRepostOriginal?.author.screenName ?? post.xRepostedAuthorHandle {
+            return "@\(handle)"
+        }
         return post.authorHandle
     }
 
     private var xDetailAuthorAvatarURL: URL? {
-        xLiveDetail?.author?.profileImageURL.flatMap(MediaURL.image) ?? post.avatarURL
+        xLiveDetail?.author?.profileImageURL.flatMap(MediaURL.image)
+            ?? (isXDetailRepost ? nil : post.avatarURL)
     }
 
     private var xDetailAuthorIsVerified: Bool {
-        verificationStore.isVerified(handle: xDetailAuthorHandle, reported: xLiveDetail?.author?.verified ?? post.user?.verified)
+        verificationStore.isVerified(
+            handle: xDetailAuthorHandle,
+            reported: xLiveDetail?.author?.verified ?? (isXDetailRepost ? nil : post.user?.verified)
+        )
+    }
+
+    private var isXDetailRepost: Bool {
+        post.isXRepost || xLiveDetail?.retweetWrapperID != nil
+    }
+
+    private var xDetailRepostAttribution: String? {
+        post.xRepostAttributionText ?? (isXDetailRepost ? "\(post.authorName) 已转帖" : nil)
+    }
+
+    private var xDetailTweetID: String? {
+        guard post.sourceName == "X" else { return nil }
+        if let xLiveDetail { return xLiveDetail.id }
+        if let original = post.xRepostOriginal { return original.tweetID }
+        return post.isXRepost ? nil : post.xTweetID
+    }
+
+    private var xOriginalPostURL: URL? {
+        guard isXDetailRepost else { return post.linkURL }
+        return xDetailTweetID.flatMap { URL(string: "https://x.com/i/status/\($0)") }
     }
 
     private func xStyledParagraph(_ paragraph: String) -> AttributedString {
@@ -2346,13 +2387,25 @@ struct PostDetailView: View {
     }
 
     private var xMetrics: PostMetrics? {
-        xLiveDetail?.metrics ?? post.meta?.metrics
+        xLiveDetail?.metrics ?? (isXDetailRepost ? nil : post.meta?.metrics)
     }
 
     private var xTimestamp: String {
-        guard let raw = post.articlePostAt else { return post.formattedTime ?? "" }
-        let formatter = ISO8601DateFormatter()
-        guard let date = formatter.date(from: raw) else { return post.formattedTime ?? raw }
+        let date: Date
+        if isXDetailRepost {
+            if let publishedAt = post.xRepostOriginal?.publishedAt,
+               let parsed = ISO8601DateFormatter().date(from: publishedAt) {
+                date = parsed
+            } else if let createdAt = xLiveDetail?.createdAt, let parsed = xTweetDate(createdAt) {
+                date = parsed
+            } else {
+                return ""
+            }
+        } else {
+            guard let raw = post.articlePostAt else { return post.formattedTime ?? "" }
+            guard let parsed = ISO8601DateFormatter().date(from: raw) else { return post.formattedTime ?? raw }
+            date = parsed
+        }
         let display = DateFormatter()
         display.locale = Locale(identifier: "zh_CN")
         display.dateFormat = "ah:mm · M/d/yy"
@@ -2450,7 +2503,7 @@ struct PostDetailView: View {
 
     private func xReplyDestination(_ reply: XReplyContext) -> XContextDestination? {
         let id = reply.id ?? post.meta?.inReplyToStatusID
-        guard id != post.xTweetID else { return nil }
+        guard id != xDetailTweetID else { return nil }
         return Post.xContextPost(
             tweetID: id, text: reply.text, textZH: reply.textZH,
             authorName: reply.authorName, screenName: reply.screenName,
@@ -2459,7 +2512,7 @@ struct PostDetailView: View {
     }
 
     private func xQuoteDestination(_ quote: XQuotedPost, displayedMedia: [XQuotedMedia]) -> XContextDestination? {
-        guard quote.id != post.xTweetID, let contextPost = Post.xContextPost(
+        guard quote.id != xDetailTweetID, let contextPost = Post.xContextPost(
             tweetID: quote.id, text: quote.text, textZH: quote.textZH,
             authorName: quote.author?.name, screenName: quote.author?.screenName,
             avatarURL: quote.author?.profileImageURL, media: quote.media ?? []
@@ -2496,7 +2549,7 @@ struct PostDetailView: View {
 
     private var xDetailQuote: XQuotedPost? {
         let stored = post.xQuotedPost
-        guard let live = xLiveDetail?.quotedTweet, let id = live.id, id != post.xTweetID else {
+        guard let live = xLiveDetail?.quotedTweet, let id = live.id, id != xDetailTweetID else {
             return stored
         }
         return stored?.mergingLiveDetail(live) ?? live
@@ -2531,7 +2584,7 @@ struct PostDetailView: View {
     }
 
     private func openXOriginal() {
-        guard let link = post.linkURL else { return }
+        guard let link = xOriginalPostURL else { return }
         guard let appURL = xAppURL(for: link) else {
             openArticleLink(link)
             return
@@ -2598,8 +2651,10 @@ struct PostDetailView: View {
         } else {
             nil
         }
-        if post.sourceName == "X", let tweetID = post.xTweetID {
-            if let liveDetail = try? await client.fetchXTweetDetail(tweetID: tweetID) {
+        if post.sourceName == "X", let tweetID = xDetailTweetID ?? post.xTweetID {
+            if let liveDetail = try? await client.fetchXTweetDetail(tweetID: tweetID),
+               liveDetail.id == tweetID || liveDetail.retweetWrapperID == tweetID {
+                guard !Task.isCancelled else { return }
                 verificationStore.recordLive(handle: liveDetail.author?.screenName, verified: liveDetail.author?.verified)
                 xLiveDetail = liveDetail
                 if prefersFullOriginal,
@@ -2800,27 +2855,31 @@ struct PostDetailView: View {
 
     @MainActor
     private func loadXComments() async {
-        if post.meta?.metrics?.replies == 0 {
+        guard let tweetID = xDetailTweetID else {
+            if !post.isXRepost { xCommentsError = "无法识别帖子 ID" }
+            return
+        }
+        if xMetrics?.replies == 0 {
             xComments = []
             xCommentsError = nil
             return
         }
-        guard let tweetID = post.xTweetID else {
-            xCommentsError = "无法识别帖子 ID"
-            return
-        }
+        xComments = []
         isLoadingXComments = true
         xCommentsError = nil
-        defer { isLoadingXComments = false }
+        defer {
+            if xDetailTweetID == tweetID { isLoadingXComments = false }
+        }
         do {
             let comments = try await APIClient(baseURL: ServerConfiguration.currentURL)
                 .fetchXComments(tweetID: tweetID)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, xDetailTweetID == tweetID else { return }
             xComments = comments
             await ImageLoader.prefetchAvatars(comments.prefix(4).compactMap(\.author.avatarURL))
         } catch is CancellationError {
             return
         } catch {
+            guard !Task.isCancelled, xDetailTweetID == tweetID else { return }
             xCommentsError = NetworkErrorPresentation.message(for: error)
         }
     }
@@ -3263,11 +3322,7 @@ private struct XCommentRow: View {
     }
 
     private var relativeTime: String? {
-        guard let raw = comment.createdAt else { return nil }
-        let parser = DateFormatter()
-        parser.locale = Locale(identifier: "en_US_POSIX")
-        parser.dateFormat = "EEE MMM dd HH:mm:ss Z yyyy"
-        guard let date = parser.date(from: raw) else { return nil }
+        guard let raw = comment.createdAt, let date = xTweetDate(raw) else { return nil }
         let seconds = max(0, Date().timeIntervalSince(date))
         if seconds < 60 { return "刚刚" }
         if seconds < 3_600 { return "\(Int(seconds / 60))分钟" }

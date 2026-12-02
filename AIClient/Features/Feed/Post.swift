@@ -285,6 +285,7 @@ struct XTweetDetailItem: Decodable, Equatable {
     let metrics: PostMetrics?
     let lang: String?
     let quotedTweet: XQuotedPost?
+    let retweetWrapperID: String?
 
     struct Author: Decodable, Equatable {
         let name: String?
@@ -837,6 +838,23 @@ struct Post: Codable, Identifiable, Hashable {
     var isXRetweetWrapper: Bool {
         guard sourceName == "X" else { return false }
         return Self.xRetweetedHandle(in: originalDisplayContent) != nil
+    }
+
+    var isXRepost: Bool {
+        guard sourceName == "X" else { return false }
+        return meta?.isRetweet ?? (xRepostedAuthorHandle != nil || xReposterName != nil)
+    }
+
+    var xRepostOriginal: XRepostOriginal? {
+        guard meta?.isRetweet == true,
+              let wrapperID = xTweetID,
+              let tweetID = meta?.xTranslationSourceID,
+              let numericID = UInt64(tweetID), numericID > 0, String(numericID) == tweetID,
+              tweetID != wrapperID,
+              let provenance = meta?.retweetOriginalProvenance,
+              !provenance.author.name.isEmpty, !provenance.author.screenName.isEmpty,
+              !provenance.publishedAt.isEmpty else { return nil }
+        return XRepostOriginal(tweetID: tweetID, author: provenance.author, publishedAt: provenance.publishedAt)
     }
 
     var xRepostedAuthorHandle: String? {
@@ -2125,6 +2143,27 @@ struct Post: Codable, Identifiable, Hashable {
     }
 }
 
+struct XRepostOriginal: Equatable {
+    struct Author: Codable, Hashable {
+        let name: String
+        let screenName: String
+    }
+
+    let tweetID: String
+    let author: Author
+    let publishedAt: String
+}
+
+struct XRetweetOriginalProvenance: Codable, Hashable {
+    let author: XRepostOriginal.Author
+    let publishedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case author
+        case publishedAt = "published_at"
+    }
+}
+
 struct PostMeta: Codable, Hashable {
     let metrics: PostMetrics?
     let lang: String?
@@ -2158,6 +2197,9 @@ struct PostMeta: Codable, Hashable {
     let flashSimilarCount: Int?
     let flashPlatformCount: Int?
     let flashPlatforms: [String]?
+    var isRetweet: Bool? = nil
+    var xTranslationSourceID: String? = nil
+    var retweetOriginalProvenance: XRetweetOriginalProvenance? = nil
     enum CodingKeys: String, CodingKey {
         case metrics, lang, urls
         case rawText = "raw_text"
@@ -2183,6 +2225,9 @@ struct PostMeta: Codable, Hashable {
         case rssFeedName = "rss_feed_name"
         case rssFeedIcon = "rss_feed_icon"
         case rssArticleLink = "rss_article_link"
+        case isRetweet = "is_retweet"
+        case xTranslationSourceID = "x_translation_source_id"
+        case retweetOriginalProvenance = "retweet_original_provenance"
         case flashCategory, flashSimilarityGroupId, flashSimilarityScore, flashSimilarCount, flashPlatformCount, flashPlatforms
     }
 
@@ -2254,7 +2299,10 @@ struct PostMeta: Codable, Hashable {
             flashSimilarityScore: flashSimilarityScore,
             flashSimilarCount: flashSimilarCount,
             flashPlatformCount: flashPlatformCount,
-            flashPlatforms: flashPlatforms
+            flashPlatforms: flashPlatforms,
+            isRetweet: isRetweet,
+            xTranslationSourceID: xTranslationSourceID,
+            retweetOriginalProvenance: retweetOriginalProvenance
         )
     }
 }
