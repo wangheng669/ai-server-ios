@@ -174,7 +174,7 @@ final class FocusSceneDelegate: NSObject, UIWindowSceneDelegate {
 enum PushNotificationContent {
     case post(Post)
     case retailOpinionVideo(InvestorMoodItem)
-    case unavailableRetailOpinion(PushNotificationDetails)
+    case retailOpinionPreview(PushNotificationDetails, canRetryVideo: Bool)
     case detail(PushNotificationDetails)
 }
 
@@ -207,14 +207,7 @@ private extension PushNotificationDestination.Target {
             return .post(try await api.fetchPost(id: id))
         case .retailOpinion(let id):
             let details = try await api.fetchPushNotification(id: id)
-            guard let contentID = details.contentID, !contentID.isEmpty else {
-                throw APIError.invalidResponse
-            }
-            let mood = try await MarketService(baseURL: api.baseURL).investorMood(refresh: true)
-            guard let video = mood.items.first(where: { $0.id == contentID }) else {
-                return .unavailableRetailOpinion(details)
-            }
-            return .retailOpinionVideo(video)
+            return try await details.loadRetailOpinionVideo(baseURL: api.baseURL)
         case .detail(let id):
             return .detail(try await api.fetchPushNotification(id: id))
         }
@@ -240,6 +233,22 @@ struct PushNotificationDetails: Decodable {
         case imageURL = "image_url"
         case contentID = "id"
     }
+
+    fileprivate func loadRetailOpinionVideo(baseURL: URL) async throws -> PushNotificationContent {
+        guard let contentID, !contentID.isEmpty else {
+            return .retailOpinionPreview(self, canRetryVideo: false)
+        }
+        do {
+            let mood = try await MarketService(baseURL: baseURL).investorMood(refresh: true)
+            guard let video = mood.items.first(where: { $0.id == contentID }) else {
+                return .retailOpinionPreview(self, canRetryVideo: false)
+            }
+            return .retailOpinionVideo(video)
+        } catch {
+            try Task.checkCancellation()
+            return .retailOpinionPreview(self, canRetryVideo: true)
+        }
+    }
 }
 
 struct PushNotificationDetailsView: View {
@@ -254,6 +263,7 @@ struct PushNotificationDetailsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var failure: LoadFailure?
     @State private var attempt = 0
+    @State private var isRetryingVideo = false
     @State private var browser: InAppBrowserDestination?
     @State private var gallerySelection: ImageGallerySelection?
 
@@ -282,8 +292,12 @@ struct PushNotificationDetailsView: View {
                 )
             case .retailOpinionVideo(let video):
                 InvestorMoodVideoDetailSheet(item: video)
-            case .unavailableRetailOpinion(let details):
-                content(details, notice: "今日散户样本中找不到这条视频，可查看抖音原视频。")
+            case .retailOpinionPreview(let details, let canRetryVideo):
+                content(
+                    details,
+                    notice: canRetryVideo ? "暂时无法加载应用内视频。" : "今日散户样本中找不到这条视频。",
+                    canRetryVideo: canRetryVideo
+                )
             case .detail(let details):
                 if let snapshot = details.sec13f {
                     Sec13FNotificationView(snapshot: snapshot)
@@ -330,12 +344,17 @@ struct PushNotificationDetailsView: View {
     }
 
     private func fetchContent() async {
+        defer {
+            if !Task.isCancelled { isRetryingVideo = false }
+        }
         failure = nil
         let api = APIClient(baseURL: ServerConfiguration.currentURL)
         do {
             let loaded: PushNotificationContent
             if attempt == 0, let initialLoad = destination.initialLoad {
                 loaded = try await initialLoad.value
+            } else if case .retailOpinionPreview(let details, _) = loadedContent {
+                loaded = try await details.loadRetailOpinionVideo(baseURL: api.baseURL)
             } else if case .detail(let id) = destination.target, let loadDetails {
                 loaded = .detail(try await loadDetails(id))
             } else {
@@ -367,12 +386,22 @@ struct PushNotificationDetailsView: View {
         }
     }
 
-    private func content(_ details: PushNotificationDetails, notice: String? = nil) -> some View {
+    private func content(
+        _ details: PushNotificationDetails, notice: String? = nil, canRetryVideo: Bool = false
+    ) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 message(title: details.title, body: details.body)
                 if let notice {
                     Text(notice).foregroundStyle(.secondary)
+                }
+                if canRetryVideo {
+                    Button(isRetryingVideo ? "正在加载视频" : "重试加载视频") {
+                        isRetryingVideo = true
+                        attempt += 1
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isRetryingVideo)
                 }
                 if let imageURL = details.imageURL {
                     Button {

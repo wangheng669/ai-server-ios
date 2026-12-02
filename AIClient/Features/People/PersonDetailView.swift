@@ -595,13 +595,13 @@ private struct PersonDetailPage: View {
             ProgressView("正在载入更多动态…")
                 .frame(maxWidth: .infinity)
                 .padding(20)
-        } else if store.ownPostsLoadMoreError != nil, let last = store.ownPosts.last {
-            Button("加载失败，点按重试") {
+        } else if store.canLoadMoreOwnPosts, let last = store.ownPosts.last {
+            Button(store.ownPostsLoadMoreError == nil ? "载入更多动态" : "加载失败，点按重试") {
                 Task { await store.loadMoreOwnPostsIfNeeded(current: last, person: person) }
             }
             .font(.footnote)
             .frame(maxWidth: .infinity)
-            .padding(20)
+            .frame(minHeight: 44)
         } else if !store.canLoadMoreOwnPosts, !store.ownPosts.isEmpty {
             Text("已显示全部动态")
                 .font(.footnote)
@@ -945,52 +945,53 @@ private struct PersonArticleRow: View {
 }
 
 private struct PersonArticleDetailView: View {
+    private struct ArticleRequest: Equatable {
+        let id: PersonArticle.ID
+        let retry: Int
+    }
+
+    private enum ArticleLoadState {
+        case loaded(ArticleRequest, PersonArticle)
+        case failed(ArticleRequest, String)
+    }
+
     let articles: [PersonArticle]
-    let initialArticleID: PersonArticle.ID
     @Environment(\.openURL) private var openURL
     @Environment(\.dismiss) private var dismiss
     @State private var currentIndex: Int
-    @State private var loadedArticle: PersonArticle?
-    @State private var errorMessage: String?
+    @State private var retry = 0
+    @State private var loadState: ArticleLoadState?
     @State private var horizontalOffset: CGFloat = 0
 
     init(articles: [PersonArticle], initialArticleID: PersonArticle.ID) {
         self.articles = articles
-        self.initialArticleID = initialArticleID
         _currentIndex = State(
             initialValue: articles.firstIndex { $0.id == initialArticleID } ?? 0
         )
     }
 
-    private var article: PersonArticle {
-        guard articles.indices.contains(currentIndex) else {
-            return articles.first!
-        }
-        return articles[currentIndex]
-    }
-
     var body: some View {
-        VStack(spacing: 0) {
-            Group {
-                if let loadedArticle { articleBody(loadedArticle) }
-                else {
-                    VStack(spacing: 0) {
-                        if let errorMessage { failureView(errorMessage) }
-                        else { loadingView }
-                        articlePager
-                    }
+        if articles.indices.contains(currentIndex) {
+            let summary = articles[currentIndex]
+            let request = ArticleRequest(id: summary.id, retry: retry)
+            VStack(spacing: 0) {
+                switch loadState {
+                case let .loaded(loadedRequest, article) where loadedRequest == request:
+                    articleBody(article)
+                        .id(article.id)
+                case let .failed(failedRequest, message) where failedRequest == request:
+                    failureView(message)
+                default:
+                    loadingView
                 }
+                articlePager(url: summary.canonicalURL)
             }
             .offset(x: horizontalOffset)
-        }
-        .background(KnowledgePagePalette.canvas)
-        .toolbar(.hidden, for: .navigationBar)
-        .toolbar(.hidden, for: .tabBar)
-        .simultaneousGesture(pageGesture)
-        .task(id: article.id) {
-            loadedArticle = nil
-            errorMessage = nil
-            await load()
+            .background(KnowledgePagePalette.canvas)
+            .toolbar(.hidden, for: .navigationBar)
+            .toolbar(.hidden, for: .tabBar)
+            .simultaneousGesture(pageGesture)
+            .task(id: request) { await load(request) }
         }
     }
 
@@ -1010,9 +1011,7 @@ private struct PersonArticleDetailView: View {
                 .font(.system(size: 14))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            Button("重新加载") {
-                Task { await load() }
-            }
+            Button("重新加载") { retry += 1 }
             .buttonStyle(.borderedProminent)
         }
         .padding(28)
@@ -1020,63 +1019,59 @@ private struct PersonArticleDetailView: View {
     }
 
     private func articleBody(_ article: PersonArticle) -> some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 17) {
-                    VStack(alignment: .leading, spacing: 9) {
-                        Label(article.sourceName, systemImage: "doc.text")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(KnowledgePagePalette.accent)
-                        Text(displayTitle(for: article))
-                            .font(.largeTitle.weight(.bold))
-                            .lineSpacing(3)
-                            .accessibilityAddTraits(.isHeader)
-                        Text([
-                            article.publishedDateLabel,
-                            article.readingMinutes > 0 ? "\(article.readingMinutes) 分钟阅读" : nil
-                        ].compactMap { $0 }.joined(separator: " · "))
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(14)
-                    .background(KnowledgePagePalette.accent.opacity(0.08), in: .rect(cornerRadius: 14))
-
-                    ForEach(Array(Self.paragraphs(from: article.displayContent).enumerated()), id: \.offset) { _, paragraph in
-                        Text(paragraph)
-                            .font(.body)
-                            .lineSpacing(8)
-                            .textSelection(.enabled)
-                    }
-
-                    if let url = article.canonicalURL {
-                        Button { openURL(url) } label: {
-                            HStack {
-                                Label("英文原文", systemImage: "safari")
-                                Spacer()
-                                Image(systemName: "arrow.up.right").accessibilityHidden(true)
-                            }
-                            .font(.subheadline.weight(.semibold))
-                            .padding(12)
-                            .foregroundStyle(KnowledgePagePalette.accent)
-                            .knowledgeCard(cornerRadius: 12)
-                        }
-                        .buttonStyle(.plain)
-                    }
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 17) {
+                VStack(alignment: .leading, spacing: 9) {
+                    Label(article.sourceName, systemImage: "doc.text")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(KnowledgePagePalette.accent)
+                    Text(displayTitle(for: article))
+                        .font(.largeTitle.weight(.bold))
+                        .lineSpacing(3)
+                        .accessibilityAddTraits(.isHeader)
+                    Text([
+                        article.publishedDateLabel,
+                        article.readingMinutes > 0 ? "\(article.readingMinutes) 分钟阅读" : nil
+                    ].compactMap { $0 }.joined(separator: " · "))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
                 }
-                .frame(maxWidth: 650, alignment: .leading)
-                .padding(.horizontal, 20)
-                .padding(.vertical, 17)
-                .frame(maxWidth: .infinity)
-                .measureReadingSheetContent(when: article.id == self.article.id, additionalHeight: 55)
-            }
-            .accessibilityIdentifier("person-article-scroll")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .background(KnowledgePagePalette.accent.opacity(0.08), in: .rect(cornerRadius: 14))
 
-            articlePager
+                ForEach(Array(Self.paragraphs(from: article.displayContent).enumerated()), id: \.offset) { _, paragraph in
+                    Text(paragraph)
+                        .font(.body)
+                        .lineSpacing(8)
+                        .textSelection(.enabled)
+                }
+
+                if let url = article.canonicalURL {
+                    Button { openURL(url) } label: {
+                        HStack {
+                            Label("英文原文", systemImage: "safari")
+                            Spacer()
+                            Image(systemName: "arrow.up.right").accessibilityHidden(true)
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .padding(12)
+                        .foregroundStyle(KnowledgePagePalette.accent)
+                        .knowledgeCard(cornerRadius: 12)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .frame(maxWidth: 650, alignment: .leading)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 17)
+            .frame(maxWidth: .infinity)
+            .measureReadingSheetContent(when: true, additionalHeight: 55)
         }
+        .accessibilityIdentifier("person-article-scroll")
     }
 
-    private var articlePager: some View {
+    private func articlePager(url: URL?) -> some View {
         HStack(spacing: 5) {
             Button { changeArticle(by: -1) } label: {
                 Image(systemName: "chevron.left").frame(width: 44, height: 44)
@@ -1094,7 +1089,7 @@ private struct PersonArticleDetailView: View {
             .disabled(!canAdvance)
             .accessibilityIdentifier("person-article-next")
             Spacer(minLength: 0)
-            if let url = article.canonicalURL {
+            if let url {
                 Menu {
                     ShareLink(item: url) { Label("分享文章", systemImage: "square.and.arrow.up") }
                     Button("查看文章原文", systemImage: "safari") { openURL(url) }
@@ -1155,16 +1150,18 @@ private struct PersonArticleDetailView: View {
     private var canAdvance: Bool { currentIndex < articles.count - 1 }
     private var canGoBack: Bool { currentIndex > 0 }
 
-    private func load() async {
-        errorMessage = nil
+    private func load(_ request: ArticleRequest) async {
+        loadState = nil
         do {
-            let value = try await PeopleService().article(id: article.id)
-            guard !Task.isCancelled else { return }
-            loadedArticle = value
+            let article = try await PeopleService().article(id: request.id)
+            try Task.checkCancellation()
+            guard article.id == request.id else { throw PeopleServiceError.invalidResponse }
+            loadState = .loaded(request, article)
         } catch is CancellationError {
             return
         } catch {
-            errorMessage = error.localizedDescription
+            guard !Task.isCancelled else { return }
+            loadState = .failed(request, NetworkErrorPresentation.message(for: error))
         }
     }
 

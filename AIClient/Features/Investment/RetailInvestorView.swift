@@ -204,8 +204,16 @@ struct RetailInvestorView: View {
             Group {
                 if store.isLoadingInvestorMood {
                     ProgressView("正在读取今日视频")
+                } else if let message = store.investorMoodErrorMessage {
+                    VStack(spacing: 4) {
+                        Text(message)
+                        Button("重试") {
+                            Task { await store.refreshInvestorMood(force: true) }
+                        }
+                        .frame(minHeight: 44)
+                    }
                 } else {
-                    Text(store.investorMoodErrorMessage ?? "暂无今日视频")
+                    Text("暂无今日视频")
                 }
             }
             .font(.subheadline)
@@ -521,7 +529,7 @@ struct InvestorMoodVideoDetailSheet: View {
         let deadline = ContinuousClock.now.advanced(by: Self.playbackPreparationTimeout)
         while !Task.isCancelled, ContinuousClock.now < deadline {
             if playerItem.status == .failed {
-                return false
+                break
             }
             if playerItem.status == .readyToPlay {
                 withAnimation(.easeOut(duration: 0.18)) {
@@ -530,6 +538,10 @@ struct InvestorMoodVideoDetailSheet: View {
                 return true
             }
             try? await Task.sleep(for: .milliseconds(100))
+        }
+        if player.currentItem === playerItem {
+            player.pause()
+            player.replaceCurrentItem(with: nil)
         }
         return false
     }

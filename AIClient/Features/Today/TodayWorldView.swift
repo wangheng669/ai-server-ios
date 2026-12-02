@@ -426,7 +426,7 @@ private func fetchTodayWorldPostBatch(ids: ArraySlice<Int>, baseURL: URL) async 
     guard (200..<300).contains(http.statusCode) else { throw APIError.httpStatus(http.statusCode) }
     let decoded = try JSONDecoder().decode(TodayWorldPostBatchResponse.self, from: data)
     guard decoded.success else { throw APIError.invalidResponse }
-    return decoded.posts.filter { $0.contentZH != nil || $0.content != nil || $0.text != nil || $0.summary != nil }
+    return decoded.posts
 }
 
 struct TodayWorldView: View {

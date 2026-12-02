@@ -50,6 +50,19 @@ struct CompanyNewsItem: Codable, Sendable, Identifiable, Equatable {
     var displayTitle: String { title.isEmpty ? String(originalContent.prefix(100)) : title }
     var displayAuthor: String { authorName.isEmpty ? source : authorName }
 
+    fileprivate var sourceWebURL: URL? {
+        guard let url = URL(string: sourceURL), let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http", let host = url.host, !host.isEmpty else { return nil }
+        return url
+    }
+
+    fileprivate func companySentiment(for id: String) -> GoogleSignalSentimentFilter? {
+        guard let decision = companies[id] else { return nil }
+        if decision == "related" { return .uncertain }
+        guard let sentiment = GoogleSignalSentimentFilter(rawValue: decision), sentiment != .all else { return nil }
+        return sentiment
+    }
+
     fileprivate var xTweetID: String? {
         guard source == "x", !articleID.isEmpty, articleID.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
         return articleID
@@ -582,9 +595,13 @@ private struct CompanyNewsDetail: View {
                 VStack(alignment: .leading, spacing: 16) {
                     CompanyNewsTitle(item: item, detail: true).font(.title2.bold())
                     Text(item.displayAuthor).foregroundStyle(.secondary)
-                    HStack { ForEach(companies.filter { item.companies[$0.id] != "unrelated" }) { company in
-                        Text("\(company.name) · \(GoogleSignalSentimentFilter(rawValue: item.companies[company.id] ?? "uncertain")?.title ?? "待判断")").font(.caption)
-                    } }
+                    HStack {
+                        ForEach(companies) { company in
+                            if let sentiment = item.companySentiment(for: company.id) {
+                                Text("\(company.name) · \(sentiment.title)").font(.caption)
+                            }
+                        }
+                    }
                     if item.source != "x" {
                         LocalTranslatedText(original: originalArticle ?? item.originalContent, serverChinese: originalArticle == nil ? item.contentZH : nil, detail: true)
                             .textSelection(.enabled)
@@ -601,7 +618,9 @@ private struct CompanyNewsDetail: View {
                             LocalTranslatedText(original: item.replyContent, detail: true).textSelection(.enabled)
                         }
                     }
-                    if let url = URL(string: item.sourceURL) { Button("阅读来源网页") { browser = InAppBrowserDestination(url: url) } }
+                    if let url = item.sourceWebURL {
+                        Button("阅读来源网页") { browser = InAppBrowserDestination(url: url) }
+                    }
                 }.padding(20)
                     .padding(.bottom, 76)
             }
@@ -611,8 +630,7 @@ private struct CompanyNewsDetail: View {
         }
         .inAppBrowserCover(item: $browser)
         .task(id: item.id) {
-            guard item.source != "x", let url = URL(string: item.sourceURL),
-                  ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+            guard item.source != "x", let url = item.sourceWebURL,
                   let payload = try? await APIClient(baseURL: ServerConfiguration.currentURL)
                     .fetchArticlePreview(url: url, preferRemote: true).data,
                   !Task.isCancelled else { return }
