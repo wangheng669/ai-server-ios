@@ -17,10 +17,57 @@ enum HoldingPositionFilter: CaseIterable, Identifiable {
     }
 
     var title: String { action?.title ?? "当前持仓" }
+}
 
-    func includes(_ group: HoldingPositionGroup) -> Bool {
-        if self == .current { return !group.isExited }
-        return group.action == action
+struct HoldingsPortfolioReport: Identifiable {
+    let loadID = UUID()
+    let manager: FamousHoldingsManager
+    let preview: [FamousHoldingPositionSummary]
+    let majorChanges: [HoldingPositionGroup]
+    let allocation: [(type: HoldingDisclosureType, weight: Double)]
+    private let current: [HoldingPositionGroup]
+    private let byAction: [FamousHoldingAction: [HoldingPositionGroup]]
+
+    var id: String { manager.key }
+
+    init(_ manager: FamousHoldingsManager) {
+        self.manager = manager
+        guard manager.hasCompletePositions else {
+            preview = FamousHoldingPositionSummary.preview(manager.topPositions ?? [])
+            current = []
+            byAction = [:]
+            majorChanges = []
+            allocation = []
+            return
+        }
+
+        preview = []
+        let groups = HoldingPositionGroup.groups(in: manager)
+        var current: [HoldingPositionGroup] = []
+        var byAction: [FamousHoldingAction: [HoldingPositionGroup]] = [:]
+        for group in groups {
+            if !group.isExited { current.append(group) }
+            if let action = group.action { byAction[action, default: []].append(group) }
+        }
+        self.current = current
+        self.byAction = byAction
+        majorChanges = manager.canCompare ? Array(groups.filter { $0.weightChangePct != 0 }.sorted {
+            let left = abs($0.weightChangePct)
+            let right = abs($1.weightChangePct)
+            return left == right ? $0.id < $1.id : left > right
+        }.prefix(3)) : []
+
+        let amounts = (manager.positions ?? []).reduce(into: [HoldingDisclosureType: Double]()) { values, position in
+            values[HoldingDisclosureType(position: position), default: 0] += position.valueUsd
+        }
+        allocation = manager.totalValueUsd > 0 ? HoldingDisclosureType.allCases.compactMap { type in
+            amounts[type].map { (type, $0 / manager.totalValueUsd * 100) }
+        } : []
+    }
+
+    func positions(for filter: HoldingPositionFilter) -> [HoldingPositionGroup] {
+        guard let action = filter.action else { return current }
+        return byAction[action] ?? []
     }
 }
 
