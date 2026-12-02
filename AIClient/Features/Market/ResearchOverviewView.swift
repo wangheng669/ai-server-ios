@@ -39,7 +39,9 @@ private enum ResearchTopic: String, Identifiable {
 }
 
 enum ResearchHomeContent {
-    static let primaryMarkets = [("标普500", "^GSPC"), ("沪深300", "000300.SS"), ("日经225", "^N225")]
+    static let primaryMarkets = [
+        ("标普500", "^GSPC"), ("沪深300", "000300.SS"), ("日经225", "^N225"), ("科创50", "000688.SS"),
+    ]
     static var chartSymbols: [String] { primaryMarkets.map(\.1) }
 }
 
@@ -80,7 +82,6 @@ struct ResearchHomeView: View {
         return nil
     }()
 
-    private var chartSymbols: [String] { ResearchHomeContent.chartSymbols }
     private var isLoadingMarket: Bool { store.dashboard == nil && store.errorMessage == nil }
     private var shouldRefreshCharts: Bool { rootTabIsActive && scenePhase == .active && presentedTopic == nil }
     private var shouldRefreshIndustryQuotes: Bool {
@@ -91,8 +92,7 @@ struct ResearchHomeView: View {
         VStack(spacing: 0) {
             pageSelector
                 .padding(.horizontal, ResearchDesign.inset)
-                .padding(.bottom, 6)
-                .overlay(alignment: .bottom) { Rectangle().fill(ResearchDesign.line).frame(height: 1) }
+                .overlay(alignment: .bottom) { Divider() }
 
             TabView(selection: $selectedPage) {
                 ForEach(ResearchPage.allCases) { page in
@@ -106,9 +106,7 @@ struct ResearchHomeView: View {
             researchShortcuts
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, ResearchDesign.inset)
-                .padding(.top, 4)
-                .padding(.bottom, 6)
-                .overlay(alignment: .top) { Rectangle().fill(ResearchDesign.line).frame(height: 1) }
+                .overlay(alignment: .top) { Divider() }
         }
         .background(InvestmentDesign.surface)
         .accessibilityIdentifier("research-overview")
@@ -153,7 +151,7 @@ struct ResearchHomeView: View {
         .task(id: shouldRefreshCharts && store.dashboard != nil) {
             guard shouldRefreshCharts, store.dashboard != nil else { return }
             while !Task.isCancelled {
-                await store.preloadListCharts(symbols: chartSymbols)
+                await store.preloadListCharts(symbols: ResearchHomeContent.chartSymbols)
                 do { try await Task.sleep(for: .seconds(30)) }
                 catch { return }
             }
@@ -174,7 +172,11 @@ struct ResearchHomeView: View {
                         .foregroundStyle(isSelected ? ResearchDesign.accent : ResearchStyle.muted)
                         .padding(.vertical, 6)
                         .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(isSelected ? ResearchDesign.selection : .clear, in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(alignment: .bottom) {
+                            if isSelected {
+                                Capsule().fill(ResearchDesign.accent).frame(width: 24, height: 2)
+                            }
+                        }
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -187,7 +189,7 @@ struct ResearchHomeView: View {
 
     private func pageContent(_ page: ResearchPage) -> some View {
         ScrollView {
-            VStack(spacing: 16) {
+            VStack(spacing: 6) {
                 switch page {
                 case .globalMarkets:
                     marketContent { globalMarkets }
@@ -198,17 +200,18 @@ struct ResearchHomeView: View {
                 }
             }
             .padding(.horizontal, ResearchDesign.inset)
-            .padding(.top, 12)
-            .padding(.bottom, 16)
+            .padding(.vertical, 6)
+            .frame(maxWidth: 720)
+            .frame(maxWidth: .infinity)
         }
         .scrollIndicators(.hidden)
         .id(page == .coreStocks ? stockRegion : nil)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        .safeAreaInset(edge: .top, spacing: 0) {
             if page == .coreStocks {
                 stockRegionSelector
                     .padding(.horizontal, ResearchDesign.inset)
                     .background(InvestmentDesign.surface)
-                    .overlay(alignment: .top) { Rectangle().fill(ResearchDesign.line).frame(height: 1) }
+                    .overlay(alignment: .bottom) { Divider() }
             }
         }
     }
@@ -241,47 +244,56 @@ struct ResearchHomeView: View {
     }
 
     private var researchShortcuts: some View {
-        let columns = dynamicTypeSize.isAccessibilitySize ? 2 : 4
-        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: columns), spacing: 4) {
-            ForEach(ResearchTopic.shortcuts) { topic in
-                researchShortcut(topic.rawValue, icon: topic.icon, accessibilityLabel: topic.title) {
-                    presentedTopic = topic
+        let directTopics = ResearchTopic.shortcuts.prefix(4)
+        let menuTopics = dynamicTypeSize.isAccessibilitySize ? ResearchTopic.shortcuts[...] : ResearchTopic.shortcuts.dropFirst(4)
+        return HStack(spacing: 4) {
+            if !dynamicTypeSize.isAccessibilitySize {
+                ForEach(directTopics) { topic in
+                    Button { presentedTopic = topic } label: {
+                        shortcutLabel(topic.rawValue, icon: topic.icon)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(topic.title)
+                    .accessibilityIdentifier("research-shortcut-\(topic.rawValue)")
                 }
             }
-            researchShortcut("机构持仓", icon: "person.2", action: onOpenInvestors)
-            researchShortcut("资产排行", icon: "list.number", action: onOpenGlobalRanking)
-            researchShortcut("散户观点", icon: "bubble.left.and.bubble.right", action: onOpenRetailInvestors)
+            Menu {
+                ForEach(menuTopics) { topic in
+                    Button { presentedTopic = topic } label: {
+                        Label(topic.rawValue, systemImage: topic.icon)
+                    }
+                }
+                Button(action: onOpenInvestors) { Label("机构持仓", systemImage: "person.2") }
+                Button(action: onOpenGlobalRanking) { Label("资产排行", systemImage: "list.number") }
+                Button(action: onOpenRetailInvestors) { Label("散户观点", systemImage: "bubble.left.and.bubble.right") }
+            } label: {
+                shortcutLabel(dynamicTypeSize.isAccessibilitySize ? "研究快捷入口" : "更多", icon: "ellipsis")
+            }
+            .accessibilityIdentifier("research-shortcut-more")
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("研究快捷入口")
     }
 
-    private func researchShortcut(
-        _ title: String, icon: String, accessibilityLabel: String? = nil, action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            VStack(spacing: 3) {
-                Image(systemName: icon)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(ResearchDesign.accent)
-                    .accessibilityHidden(true)
-                Text(title)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.vertical, 5)
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .contentShape(Rectangle())
+    private func shortcutLabel(_ title: String, icon: String) -> some View {
+        VStack(spacing: 2) {
+            Image(systemName: icon)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(ResearchDesign.accent)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(accessibilityLabel ?? title)
-        .accessibilityIdentifier("research-shortcut-\(title)")
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, minHeight: 44)
+        .contentShape(Rectangle())
     }
 
     private var globalMarkets: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 0) {
             if store.isShowingCachedSnapshot {
                 Text("缓存行情")
                     .font(.caption)
@@ -300,7 +312,7 @@ struct ResearchHomeView: View {
         let market = store.dashboard?.ashareOverview
         let industry = store.ashareIndustryQuotes
         let showsCachedMarket = store.isShowingCachedSnapshot || store.errorMessage != nil
-        return VStack(spacing: 8) {
+        return VStack(spacing: 0) {
             ResearchBreadthTable(rows: [
                 ResearchBreadthRow(
                     title: "全 A 股",
@@ -316,10 +328,7 @@ struct ResearchHomeView: View {
                     emptyLabel: industry == nil && !store.industryQuotesUnavailable ? "加载中" : "暂无数据"
                 ),
             ])
-            sectionHeading("申万一级行业", trailing: "全部行业") {
-                presentedTopic = .industryQuotes
-            }
-            ResearchIndustryPerformance(store: store)
+            ResearchIndustryPerformance(store: store, onOpenRanking: { presentedTopic = .industryQuotes })
         }
     }
 
@@ -369,52 +378,6 @@ struct ResearchHomeView: View {
         .accessibilityLabel("股票市场")
         .accessibilityIdentifier("research-stock-region")
     }
-
-    private func sectionHeading(
-        _ title: String, trailing: String, status: String? = nil,
-        action: @escaping () -> Void
-    ) -> some View {
-        let layout = dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
-            : AnyLayout(HStackLayout(spacing: 8))
-        return layout {
-            sectionTitle(title, status: status)
-            sectionAction(trailing, action: action)
-                .accessibilityIdentifier("research-all-\(title)")
-        }
-    }
-
-    private func sectionAction(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Text(title).font(.footnote.weight(.medium))
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .accessibilityHidden(true)
-            }
-            .foregroundStyle(ResearchDesign.accent)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(ResearchDesign.selection, in: Capsule())
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func sectionTitle(_ title: String, status: String?) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title)
-                .font(.title3.weight(.bold))
-                .accessibilityAddTraits(.isHeader)
-            if let status {
-                Text(status)
-                    .font(.caption)
-                    .foregroundStyle(ResearchStyle.muted)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
 }
 
 private struct ResearchGlobalMarketSnapshot: View {
@@ -422,62 +385,72 @@ private struct ResearchGlobalMarketSnapshot: View {
     let onOpenQuote: (String) -> Void
     let onOpenSentiment: () -> Void
     let onOpenChinaMarketStructure: () -> Void
+
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .caption) private var priceWidth: CGFloat = 82
+    @ScaledMetric(relativeTo: .caption) private var movementWidth: CGFloat = 66
+    @ScaledMetric(relativeTo: .caption2) private var trendHeight: CGFloat = 17
     @State private var showsMore = false
-    @ScaledMetric(relativeTo: .caption) private var quoteCardHeight: CGFloat = 76
-    @ScaledMetric(relativeTo: .caption2) private var sparklineHeight: CGFloat = 16
 
     private static let tickers: [(title: String, symbol: String)] = [
-        ("科创50", "000688.SS"),
+        ("纳斯达克100", "^NDX"),
+        ("恒生科技", "^HSTECH"),
         ("黄金", "GC1!"),
-        ("比特币", "BINANCE:BTCUSDT")
+        ("WTI 原油", "CL1!"),
+        ("比特币", "BINANCE:BTCUSDT"),
     ]
     private static let metrics: [(title: String, symbol: String, isYield: Bool)] = [
-        ("VIX", "^VIX", false),
-        ("美债 10 年期", "^TNX", true)
+        ("VIX", "^VIX", false), ("美债 10 年期", "^TNX", true),
     ]
 
-    private var columns: [GridItem] {
-        let column = GridItem(.flexible(minimum: 0), spacing: 6, alignment: .topLeading)
-        return Array(repeating: column, count: dynamicTypeSize >= .xxxLarge ? 1 : 2)
-    }
+    private var stacksColumns: Bool { dynamicTypeSize >= .xxxLarge }
 
     var body: some View {
-        LazyVStack(spacing: 6) {
-            LazyVGrid(columns: columns, spacing: 6) {
-                ForEach(ResearchHomeContent.primaryMarkets, id: \.1) { title, symbol in
-                    indexCard(title, symbol: symbol)
+        LazyVStack(spacing: 0) {
+            if !stacksColumns {
+                columns {
+                    Text("行情").frame(maxWidth: .infinity, alignment: .leading)
+                } price: {
+                    Text("最新")
+                } movement: {
+                    Text("涨跌")
                 }
-                ForEach(Self.tickers, id: \.symbol) { item in
-                    ticker(item.title, symbol: item.symbol, quote: store.quote(symbol: item.symbol))
-                }
-                ForEach(Self.metrics, id: \.symbol) { item in
-                    metric(item.title, symbol: item.symbol, isYield: item.isYield)
-                }
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(ResearchStyle.muted)
+                .padding(.vertical, 5)
+                .overlay(alignment: .bottom) { Divider() }
+                .accessibilityHidden(true)
             }
-            sentimentCard
+            ForEach(ResearchHomeContent.primaryMarkets, id: \.1) { title, symbol in
+                ticker(title, symbol: symbol, showsTrend: true)
+            }
+            ForEach(Self.tickers, id: \.symbol) { item in
+                ticker(item.title, symbol: item.symbol)
+            }
+            ForEach(Self.metrics, id: \.symbol) { item in
+                metric(item.title, symbol: item.symbol, isYield: item.isYield)
+            }
+            sentiment
             if let dashboard = store.dashboard {
+                chinaMarketStructure(dashboard.marketStructure)
                 moreButton
                 if showsMore {
-                    LazyVGrid(columns: columns, spacing: 6) {
-                        ForEach(additionalQuotes(in: dashboard)) { entry in
-                            ticker(marketCardTitle(symbol: entry.id, name: entry.stockName), symbol: entry.id, quote: entry.quote)
-                        }
+                    ForEach(additionalQuotes(in: dashboard)) { entry in
+                        ticker(marketCardTitle(symbol: entry.id, name: entry.stockName), symbol: entry.id)
                     }
-                    marketLink("中国市场结构", icon: "chevron.right", action: onOpenChinaMarketStructure)
-                        .accessibilityIdentifier("research-china-market-structure")
                 }
             }
         }
     }
 
     private func additionalQuotes(in dashboard: MarketDashboard) -> [MarketDashboardQuoteEntry] {
-        let symbols = MarketRegion.allCases.flatMap { region in
-            let regionalMetrics = dashboard.regions.first { $0.id == region.dashboardID }?.metricSymbols ?? []
-            return region.marketSymbols + regionalMetrics
+        let indexSymbols = (dashboard.referenceIndices + dashboard.coreIndices).map(\.symbol)
+        let regionalSymbols = MarketRegion.allCases.flatMap { region in
+            let metrics = dashboard.regions.first { $0.id == region.dashboardID }?.metricSymbols ?? []
+            return region.marketSymbols + metrics
         }
         var seen = Set(ResearchHomeContent.chartSymbols + Self.tickers.map(\.symbol) + Self.metrics.map(\.symbol))
-        return symbols.compactMap { symbol -> MarketDashboardQuoteEntry? in
+        return (indexSymbols + regionalSymbols).compactMap { symbol -> MarketDashboardQuoteEntry? in
             guard seen.insert(symbol).inserted else { return nil }
             if let quote = store.quote(symbol: symbol) { return .quote(quote) }
             return dashboard.unavailableQuote(symbol: symbol).map(MarketDashboardQuoteEntry.unavailable)
@@ -485,183 +458,159 @@ private struct ResearchGlobalMarketSnapshot: View {
     }
 
     private var moreButton: some View {
-        marketLink(showsMore ? "收起更多行情" : "更多行情", icon: showsMore ? "chevron.up" : "chevron.down") {
-            showsMore.toggle()
-        }
-        .accessibilityIdentifier("research-more-market-indicators")
-    }
-
-    private func marketLink(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Text(title).font(.subheadline.weight(.medium))
-                Spacer(minLength: 0)
-                Image(systemName: icon)
-                    .font(.footnote.weight(.semibold))
+        lineButton("research-more-market-indicators", action: { showsMore.toggle() }) {
+            HStack(spacing: 5) {
+                Text(showsMore ? "收起更多行情" : "更多行情")
+                Image(systemName: showsMore ? "chevron.up" : "chevron.down")
+                    .font(.caption2.weight(.semibold))
                     .accessibilityHidden(true)
             }
+            .font(.footnote.weight(.medium))
             .foregroundStyle(ResearchDesign.accent)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-            .researchPanel()
         }
-        .buttonStyle(.plain)
     }
 
-    private func indexCard(_ title: String, symbol: String) -> some View {
+    private func ticker(_ title: String, symbol: String, showsTrend: Bool = false) -> some View {
         let quote = store.quote(symbol: symbol)
-        let value = price(quote)
-        let change = quote?.marketDisplayFormattedPercent ?? "—"
-        let tint = ResearchStyle.tint(quote)
-        return quoteCard(title, status: quoteStatus(quote, symbol: symbol), symbol: symbol) {
-            quoteReading(value, change: change, tint: tint)
-            ResearchSparkline(
-                values: store.listTrendValues(for: quote),
-                color: tint,
-                emptyLabel: trendStatus(symbol: symbol, hasQuote: quote != nil)
-            )
-            .equatable()
-            .frame(height: sparklineHeight)
-        }
-    }
-
-    private func ticker(_ title: String, symbol: String, quote: MarketQuote?) -> some View {
-        let change = quote?.marketDisplayFormattedPercent ?? "—"
-        let unit = quote?.priceUnit ?? quote?.currency
+        let unit = quote?.priceUnit ?? (showsTrend ? nil : quote?.currency)
         let status = [quoteStatus(quote, symbol: symbol), unit == "%" ? nil : unit]
             .compactMap { $0 }.joined(separator: " · ")
-
-        return quoteCard(title, status: status, symbol: symbol) {
-            quoteReading(quote.map(marketQuotePriceText) ?? "—", change: change, tint: ResearchStyle.tint(quote))
-        }
+        let values = showsTrend ? store.listTrendValues(for: quote) : []
+        let detail = showsTrend && values.count < 2
+            ? "\(status) · \(trendStatus(symbol: symbol, hasQuote: quote != nil))"
+            : status
+        return quoteRow(
+            title, symbol: symbol, detail: detail, price: quote.map(marketQuotePriceText) ?? "—",
+            movement: quote?.marketDisplayFormattedPercent ?? "—", tint: ResearchStyle.tint(quote), trend: values
+        )
     }
 
     private func metric(_ title: String, symbol: String, isYield: Bool) -> some View {
         let quote = store.quote(symbol: symbol)
-        let status = quoteStatus(quote, symbol: symbol)
-        let timestamp = quote?.marketAsOfTimestamp.map(marketShortTimestamp)
-        let value = quote.map { String(format: isYield ? "%.2f%%" : "%.2f", $0.marketDisplayPrice) } ?? "—"
-        let change = quote?.marketDisplayChangeValue.map {
-            isYield ? String(format: "%+.0f bp", $0 * 100) : String(format: "%+.2f 点", $0)
+        let detail = [quoteStatus(quote, symbol: symbol), quote?.marketAsOfTimestamp.map(marketShortTimestamp)]
+            .compactMap { $0 }.joined(separator: " · ")
+        let price = quote.map { String(format: isYield ? "%.2f%%" : "%.2f", $0.marketDisplayPrice) } ?? "—"
+        let movement = quote?.marketDisplayChangeValue.map {
+            isYield ? String(format: "%+.1f bp", $0 * 100) : String(format: "%+.2f 点", $0)
         } ?? "—"
+        return quoteRow(title, symbol: symbol, detail: detail, price: price,
+                        movement: movement, tint: ResearchStyle.tint(quote))
+    }
 
-        return quoteCard(
-            title, status: [status, timestamp].compactMap { $0 }.joined(separator: " · "), symbol: symbol
-        ) {
-            quoteReading(value, change: change, tint: ResearchStyle.tint(quote))
+    private func quoteRow(
+        _ title: String, symbol: String, detail: String, price: String, movement: String,
+        tint: Color, trend: [Double] = []
+    ) -> some View {
+        lineButton("research-market-\(symbol)", action: { onOpenQuote(symbol) }) {
+            columns {
+                HStack(spacing: 8) {
+                    rowTitle(title, detail: detail)
+                    if trend.count > 1 {
+                        ResearchSparkline(values: trend, color: tint)
+                            .equatable()
+                            .frame(width: 35, height: trendHeight)
+                            .accessibilityHidden(true)
+                    }
+                }
+            } price: {
+                Text(price)
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .accessibilityLabel(price == "—" ? "价格暂缺" : "价格 \(price)")
+            } movement: {
+                changeText(movement, tint: tint)
+                    .accessibilityLabel(movement == "—" ? "涨跌暂缺" : "涨跌 \(movement)")
+            }
         }
     }
 
-    private var sentimentCard: some View {
+    private var sentiment: some View {
         let sentiment = store.dashboard?.sentiment.flatMap { $0.available == false ? nil : $0 }
         let timestamp = marketISODate(sentiment?.updatedAt).map {
             marketShortTimestamp(Int64($0.timeIntervalSince1970 * 1000))
         }
-        let status = [sentiment?.ratingZh ?? "暂无数据", timestamp, sentiment?.stale == true ? "待更新" : nil]
-            .compactMap { $0 }
-            .joined(separator: " · ")
+        let detail = [sentiment?.ratingZh ?? "暂无数据", timestamp, sentiment?.stale == true ? "待更新" : nil]
+            .compactMap { $0 }.joined(separator: " · ")
+        let change = sentiment.flatMap { reading in reading.previousClose.map { reading.score - $0 } }
+        let movement = change.map { String(format: "%+.1f 分", $0) } ?? "—"
+        return lineButton("research-sentiment", action: onOpenSentiment) {
+            columns {
+                rowTitle("CNN 市场情绪", detail: detail)
+            } price: {
+                Text(sentiment.map { String(format: "%.1f 分", $0.score) } ?? "—")
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+            } movement: {
+                changeText(movement, tint: ResearchStyle.muted)
+                    .accessibilityLabel(change == nil ? "较前收变动暂缺" : "较前收变动 \(movement)")
+            }
+        }
+    }
 
-        let layout = dynamicTypeSize.isAccessibilitySize
+    private func chinaMarketStructure(_ structure: MarketStructure?) -> some View {
+        let detail = structure.map { readings in
+            [readings.combinedSignal?.title, "ETF \(readings.etfSubscription.asOf)", "两融 \(readings.marginBalance.asOf)"]
+                .compactMap { $0 }.joined(separator: " · ")
+        } ?? "暂无数据"
+        return lineButton("research-china-market-structure", action: onOpenChinaMarketStructure) {
+            HStack(spacing: 8) {
+                rowTitle("资金与杠杆", detail: detail)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(ResearchDesign.accent)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
+    private func columns<Name: View, Price: View, Movement: View>(
+        @ViewBuilder name: () -> Name, @ViewBuilder price: () -> Price, @ViewBuilder movement: () -> Movement
+    ) -> some View {
+        let layout = stacksColumns
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
             : AnyLayout(HStackLayout(spacing: 8))
-        return cardButton("research-sentiment", minHeight: 44, action: onOpenSentiment) {
-            layout {
-                VStack(alignment: .leading, spacing: 2) {
-                    cardTitle("CNN 市场情绪")
-                    cardStatus(status)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                VStack(alignment: .trailing, spacing: 3) {
-                    Text(sentiment.map { String(format: "%.1f / 100", $0.score) } ?? "—")
-                        .font(.subheadline.weight(.semibold).monospacedDigit())
-                        .fixedSize(horizontal: true, vertical: false)
-                    if let score = sentiment?.score, (0...100).contains(score) {
-                        ProgressView(value: score, total: 100)
-                            .tint(ResearchDesign.accent)
-                            .frame(width: 64)
-                            .accessibilityHidden(true)
-                    }
-                }
-            }
+        return layout {
+            name()
+            price()
+                .lineLimit(stacksColumns ? nil : 1)
+                .minimumScaleFactor(0.8)
+                .frame(width: stacksColumns ? nil : priceWidth, alignment: .trailing)
+            movement()
+                .lineLimit(stacksColumns ? nil : 1)
+                .minimumScaleFactor(0.8)
+                .frame(width: stacksColumns ? nil : movementWidth, alignment: .trailing)
         }
     }
 
-    private func quoteCard<Readings: View>(
-        _ title: String,
-        status: String,
-        symbol: String,
-        @ViewBuilder readings: () -> Readings
-    ) -> some View {
-        cardButton("research-market-\(symbol)", minHeight: quoteCardHeight, action: { onOpenQuote(symbol) }) {
-            VStack(alignment: .leading, spacing: 2) {
-                cardTitle(title)
-                readings()
-                cardStatus(status)
-            }
+    private func rowTitle(_ title: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(title)
+                .font(.footnote.weight(.semibold))
+            Text(detail)
+                .font(.caption2)
+                .foregroundStyle(ResearchStyle.muted)
         }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func cardButton<Content: View>(
-        _ identifier: String,
-        minHeight: CGFloat,
-        action: @escaping () -> Void,
-        @ViewBuilder content: () -> Content
+    private func changeText(_ movement: String, tint: Color) -> some View {
+        Text(movement)
+            .font(.footnote.weight(.semibold).monospacedDigit())
+            .foregroundStyle(tint)
+    }
+
+    private func lineButton<Label: View>(
+        _ identifier: String, action: @escaping () -> Void, @ViewBuilder label: () -> Label
     ) -> some View {
         Button(action: action) {
-            content()
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .topLeading)
+            label()
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
-                .researchPanel()
         }
         .buttonStyle(.plain)
+        .overlay(alignment: .bottom) { Divider() }
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier(identifier)
-    }
-
-    private func cardTitle(_ title: String) -> some View {
-        Text(title)
-            .font(.caption.weight(.semibold))
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func cardStatus(_ status: String) -> some View {
-        Text(status)
-            .font(.caption2)
-            .foregroundStyle(ResearchStyle.muted)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func quoteReading(_ value: String, change: String, tint: Color) -> some View {
-        let price = Text(value)
-            .font(.subheadline.weight(.semibold).monospacedDigit())
-            .accessibilityLabel("价格 \(value)")
-        let movement = Text(change)
-            .font(.caption2.weight(.semibold).monospacedDigit())
-            .foregroundStyle(tint)
-            .accessibilityLabel("变动 \(change)")
-
-        return ViewThatFits(in: .horizontal) {
-            HStack(alignment: .firstTextBaseline, spacing: 5) {
-                price
-                movement
-            }
-            .fixedSize(horizontal: true, vertical: false)
-
-            VStack(alignment: .leading, spacing: 1) {
-                price.lineLimit(1).minimumScaleFactor(0.8)
-                movement
-            }
-        }
-    }
-
-    private func price(_ quote: MarketQuote?) -> String {
-        guard let quote else { return "—" }
-        return quote.marketDisplayPrice.formatted(.number.precision(.fractionLength(2)))
     }
 
     private func quoteStatus(_ quote: MarketQuote?, symbol: String) -> String {
@@ -733,15 +682,15 @@ private struct ResearchBreadthTable: View {
                 table
             }
         }
-        .padding(12)
+        .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .researchPanel(fill: ResearchDesign.fill)
+        .overlay(alignment: .bottom) { Divider() }
     }
 
     private var table: some View {
         Grid(alignment: .trailing, horizontalSpacing: 8, verticalSpacing: 6) {
             GridRow {
-                Text("范围")
+                Text("市场宽度")
                     .gridColumnAlignment(.leading)
                 ForEach(ResearchBreadthDirection.allCases, id: \.self) { direction in
                     Text(direction.rawValue)
@@ -848,48 +797,71 @@ private extension MarketAShareIndustryQuotes {
 private struct ResearchIndustryPerformance: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let store: MarketStore
+    let onOpenRanking: () -> Void
 
     var body: some View {
-        if let snapshot = store.ashareIndustryQuotes {
-            let quotes = snapshot.rankedQuotes
-            let leaders = quotes.prefix(while: { ($0.changePercent ?? 0) > 0 }).prefix(3)
-            let laggards = quotes.prefix(snapshot.availableCount).reversed()
-                .prefix(while: { ($0.changePercent ?? 0) < 0 }).prefix(3)
-            let unchanged = quotes.filter { $0.changePercent == 0 }.prefix(3)
-            let layout = dynamicTypeSize.isAccessibilitySize
-                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
-                : AnyLayout(HStackLayout(alignment: .top, spacing: 16))
-
-            VStack(alignment: .leading, spacing: 8) {
-                if snapshot.availableCount > 0 {
-                    layout {
-                        if leaders.isEmpty && laggards.isEmpty {
-                            quoteGroup("平盘", quotes: unchanged, tint: ResearchStyle.muted)
-                        } else {
-                            if !leaders.isEmpty {
-                                quoteGroup("领涨", quotes: leaders, tint: InvestmentDesign.gain)
-                            }
-                            if !laggards.isEmpty {
-                                quoteGroup("领跌", quotes: laggards, tint: InvestmentDesign.loss)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .researchPanel()
-                }
+        VStack(alignment: .leading, spacing: 6) {
+            rankingHeader
+            if let snapshot = store.ashareIndustryQuotes {
+                leadersAndLaggards(snapshot)
                 ResearchIndustryQuoteCaption(snapshot: snapshot)
+                    .padding(.top, 4)
+            } else {
+                ResearchIndustryQuoteStatus(store: store)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        } else {
-            ResearchIndustryQuoteStatus(store: store)
-                .padding(.horizontal, 12)
-                .researchPanel()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var rankingHeader: some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+            : AnyLayout(HStackLayout(spacing: 8))
+        return layout {
+            Text("申万一级行业")
+                .font(.subheadline.weight(.semibold))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityAddTraits(.isHeader)
+            Button(action: onOpenRanking) {
+                Text("全部行业")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(ResearchDesign.accent)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("research-all-申万一级行业")
+        }
+    }
+
+    private func leadersAndLaggards(_ snapshot: MarketAShareIndustryQuotes) -> some View {
+        let ranked = snapshot.rankedQuotes.prefix(snapshot.availableCount)
+        let leaders = ranked.prefix(while: { ($0.changePercent ?? 0) > 0 }).prefix(5)
+        let laggards = ranked.reversed().prefix(while: { ($0.changePercent ?? 0) < 0 }).prefix(5)
+        let scale = ranked.compactMap(\.changePercent).map { abs($0) }.max() ?? 0
+        let layout = dynamicTypeSize >= .xxLarge
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: 14))
+        return layout {
+            if ranked.isEmpty {
+                Text("暂无行业涨跌幅")
+                    .font(.footnote)
+                    .foregroundStyle(ResearchStyle.muted)
+            } else if scale == 0 {
+                quoteGroup("平盘", quotes: ranked.prefix(5), tint: ResearchStyle.muted, scale: scale)
+            } else {
+                if !leaders.isEmpty {
+                    quoteGroup("领涨", quotes: leaders, tint: InvestmentDesign.gain, scale: scale)
+                }
+                if !laggards.isEmpty {
+                    quoteGroup("领跌", quotes: laggards, tint: InvestmentDesign.loss, scale: scale)
+                }
+            }
         }
     }
 
     private func quoteGroup(
-        _ title: String, quotes: some RandomAccessCollection<MarketAShareIndustryQuote>, tint: Color
+        _ title: String, quotes: some RandomAccessCollection<MarketAShareIndustryQuote>, tint: Color, scale: Double
     ) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(title)
@@ -899,7 +871,7 @@ private struct ResearchIndustryPerformance: View {
                 .padding(.bottom, 5)
             ForEach(quotes) { quote in
                 ResearchDesign.line.frame(height: 1)
-                ResearchIndustryQuoteRow(quote: quote)
+                ResearchIndustryQuoteRow(quote: quote, changeScale: scale)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -959,12 +931,9 @@ private struct ResearchIndustryQuoteCaption: View {
         let format = Date.FormatStyle(date: .numeric, time: .shortened,
                                       locale: Locale(identifier: "zh_CN"),
                                       timeZone: TimeZone(identifier: "Asia/Shanghai") ?? .gmt)
-        VStack(alignment: .leading, spacing: 3) {
-            Text("\(snapshot.source) · \(snapshot.collectionTime.formatted(format))（北京时间）")
-            Text("涨跌幅覆盖 \(snapshot.availableCount)/\(snapshot.quotes.count) 个行业")
-        }
-        .font(.caption)
-        .foregroundStyle(ResearchStyle.muted)
+        Text("\(snapshot.source) · \(snapshot.collectionTime.formatted(format)) 北京时间 · 涨跌幅覆盖 \(snapshot.availableCount)/\(snapshot.quotes.count) 个行业")
+            .font(.caption2)
+            .foregroundStyle(ResearchStyle.muted)
     }
 }
 
@@ -996,6 +965,7 @@ private struct ResearchIndustryQuoteRow: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let quote: MarketAShareIndustryQuote
     var showsPrice = false
+    var changeScale: Double = 0
 
     var body: some View {
         let layout = dynamicTypeSize.isAccessibilitySize
@@ -1030,6 +1000,17 @@ private struct ResearchIndustryQuoteRow: View {
                 .frame(minWidth: showsPrice && !dynamicTypeSize.isAccessibilitySize ? 74 : nil, alignment: .trailing)
         }
         .padding(.vertical, showsPrice ? 7 : 6)
+        .background(alignment: .bottomLeading) {
+            if changeScale > 0 {
+                GeometryReader { proxy in
+                    Rectangle()
+                        .fill(tint.opacity(0.26))
+                        .frame(width: proxy.size.width * min(1, abs(change) / changeScale), height: 2)
+                }
+                .frame(height: 2)
+                .accessibilityHidden(true)
+            }
+        }
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("research-sector-\(quote.code)")
     }
@@ -1084,8 +1065,8 @@ private struct ResearchStockQuotes: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var columns: [GridItem] {
-        let count = dynamicTypeSize.isAccessibilitySize ? 1 : dynamicTypeSize >= .xxLarge ? 2 : 3
-        return Array(repeating: GridItem(.flexible(minimum: 0), spacing: 6, alignment: .top), count: count)
+        let count = dynamicTypeSize >= .xxLarge ? 1 : 2
+        return Array(repeating: GridItem(.flexible(minimum: 0), spacing: 14, alignment: .top), count: count)
     }
 
     private var extendedPriceSymbols: [String] {
@@ -1103,16 +1084,17 @@ private struct ResearchStockQuotes: View {
     }
 
     var body: some View {
-        LazyVGrid(columns: columns, spacing: 6) {
+        LazyVGrid(columns: columns, spacing: 0) {
             ForEach(entries) { entry in
                 Button { onOpen(entry.id) } label: {
-                    ResearchStockCard(
+                    ResearchStockRow(
                         entry: entry,
                         region: region,
                         price: store.coreStockPrice(for: entry, includesExtendedHours: includesExtendedHours(entry))
                     )
                 }
                 .buttonStyle(.plain)
+                .overlay(alignment: .top) { Divider() }
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("research-stock-\(entry.id)")
             }
@@ -1136,7 +1118,7 @@ private struct ResearchStockQuotes: View {
     }
 }
 
-private struct ResearchStockCard: View {
+private struct ResearchStockRow: View {
     let entry: MarketDashboardQuoteEntry
     let region: MarketRegion
     let price: MarketStockPrice?
@@ -1156,64 +1138,43 @@ private struct ResearchStockCard: View {
     }
 
     var body: some View {
-        let tint = price?.changeColor ?? ResearchStyle.muted
-        let amount = price.map {
-            $0.amount.formatted(.number.precision(.fractionLength(marketPriceDigits($0.amount, symbol: entry.id))))
-        }
-        VStack(alignment: .leading, spacing: 3) {
-            Text(code)
-                .font(.caption.weight(.semibold))
-                .lineLimit(1)
-            Text(entry.stockName)
-                .font(.caption)
-                .foregroundStyle(ResearchStyle.muted)
-                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
+        let amount = price?.formattedAmount(symbol: entry.id)
+        let change = price?.changePercent.map(marketFormattedChangePercent)
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 4))
+        return VStack(alignment: .leading, spacing: 2) {
+            layout {
+                Text(entry.stockName)
+                    .font(.footnote.weight(.semibold))
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text(change ?? (amount == nil ? "—" : "涨跌暂缺"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(price?.changeColor ?? ResearchStyle.muted)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityLabel(change.map { "涨跌幅 \($0)" } ?? "涨跌幅暂缺")
+            }
+            layout {
+                Text(code)
+                    .font(.caption2)
+                    .foregroundStyle(ResearchStyle.muted)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(amount ?? "—")
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
+                    .font(.caption.weight(.medium))
+                    .fixedSize(horizontal: true, vertical: false)
                     .accessibilityLabel(amount.map { "价格 \($0)" } ?? "价格暂缺")
-                if let currency = price?.currency {
-                    Text(currency)
-                        .font(.caption2)
-                        .foregroundStyle(ResearchStyle.muted)
-                        .fixedSize()
-                }
             }
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    changeText(tint: tint)
-                    Spacer(minLength: 0)
-                    statusText
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                VStack(alignment: .leading, spacing: 2) {
-                    changeText(tint: tint)
-                    statusText
-                }
-            }
+            Text(price?.label ?? status)
+                .font(.caption2)
+                .foregroundStyle(ResearchStyle.muted)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .monospacedDigit()
-        .padding(.horizontal, 8)
-        .padding(.vertical, 7)
-        .frame(maxWidth: .infinity, minHeight: 82, alignment: .topLeading)
-        .background(tint.opacity(price == nil ? 0.06 : 0.09), in: RoundedRectangle(cornerRadius: 11))
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .topLeading)
         .contentShape(Rectangle())
-    }
-
-    private func changeText(tint: Color) -> some View {
-        let text = price.map { $0.changePercent.map(marketFormattedChangePercent) ?? "涨跌暂缺" } ?? "—"
-        return Text(text)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(tint)
-            .accessibilityLabel(price == nil ? "涨跌幅暂缺" : "涨跌幅 \(text)")
-    }
-
-    private var statusText: some View {
-        Text(price?.label ?? status)
-            .font(.caption2)
-            .foregroundStyle(ResearchStyle.muted)
     }
 }
 
@@ -1249,7 +1210,6 @@ struct MarketUnavailableQuoteRow: View {
 private struct ResearchSparkline: View, Equatable {
     let values: [Double]
     let color: Color
-    let emptyLabel: String
 
     var body: some View {
         GeometryReader { proxy in
@@ -1268,13 +1228,6 @@ private struct ResearchSparkline: View, Equatable {
                         .stroke(color, style: StrokeStyle(lineWidth: 1.3, lineCap: .round, lineJoin: .round))
                 }
                 .accessibilityHidden(true)
-            } else {
-                Text(emptyLabel)
-                    .font(.caption2)
-                    .foregroundStyle(ResearchStyle.muted)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             }
         }
     }
