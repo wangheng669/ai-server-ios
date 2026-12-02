@@ -856,18 +856,26 @@ private struct CityAdministrativeMap: View {
         at point: CGPoint, projection: CityMapProjection,
         features: [CityMapFeature], regions: [Int: CityRegion]
     ) {
-        let selectable = features.filter { regions[$0.id] != nil }
-        if let feature = selectable.reversed().first(where: { projection.contains(point, in: $0) }),
-           let region = regions[feature.id] {
-            onSelect(region)
-            return
+        let mapPoint = point.applying(projection.transform.inverted())
+        var nearestRegion: CityRegion?
+        var nearestDistance: CGFloat = 30
+        for feature in features.reversed() {
+            guard let region = regions[feature.id] else { continue }
+            if feature.geometry.bounds.contains(mapPoint),
+               feature.geometry.outline.contains(mapPoint, eoFill: true) {
+                onSelect(region)
+                return
+            }
+            if let coordinate = feature.labelCoordinate {
+                let label = projection.point(for: coordinate)
+                let distance = hypot(label.x - point.x, label.y - point.y)
+                if distance <= nearestDistance {
+                    nearestRegion = region
+                    nearestDistance = distance
+                }
+            }
         }
-        let nearest = selectable.compactMap { feature -> (CityMapFeature, CGFloat)? in
-            guard let coordinate = feature.labelCoordinate else { return nil }
-            let location = projection.point(for: coordinate)
-            return (feature, hypot(location.x - point.x, location.y - point.y))
-        }.filter { $0.1 <= 30 }.min { $0.1 < $1.1 }
-        if let feature = nearest?.0, let region = regions[feature.id] { onSelect(region) }
+        if let nearestRegion { onSelect(nearestRegion) }
     }
 
     private func selectionHint(for region: CityRegion, isSelected: Bool) -> String {

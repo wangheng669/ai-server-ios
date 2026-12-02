@@ -37,7 +37,7 @@ struct CountryGDP: Decodable, Identifiable {
     let previousGDPCurrentUSD: Double?
     let gdpGrowthPercent: Double?
 
-    var id: String { "\(countryCode)-\(rank)" }
+    var id: String { countryCode }
 
     var localizedName: String {
         if iso2Code == "CN" { return "中国" }
@@ -183,6 +183,8 @@ final class GlobalRankingStore {
     private(set) var countryGDPLoadFailed = false
     private(set) var globalAssetsLoadFailed = false
     private var globalAssetsLoadedAt: Date?
+    @ObservationIgnored private var countryGDPRequest: Task<Void, Never>?
+    @ObservationIgnored private var globalAssetsRequest: Task<Void, Never>?
 
     private let countryGDPService: CountryGDPService
     private let globalAssetsService: GlobalAssetsService
@@ -193,10 +195,23 @@ final class GlobalRankingStore {
     }
 
     func loadCountryGDP() async {
-        guard !isLoadingCountryGDP else { return }
+        guard !Task.isCancelled else { return }
+        if let countryGDPRequest {
+            await countryGDPRequest.value
+            return
+        }
+        let task = Task { await fetchCountryGDP() }
+        countryGDPRequest = task
+        await task.value
+    }
+
+    private func fetchCountryGDP() async {
         isLoadingCountryGDP = true
         countryGDPLoadFailed = false
-        defer { isLoadingCountryGDP = false }
+        defer {
+            isLoadingCountryGDP = false
+            countryGDPRequest = nil
+        }
         do {
             countryGDP = try await countryGDPService.ranking { cached in
                 if self.countryGDP == nil { self.countryGDP = cached }
@@ -204,16 +219,29 @@ final class GlobalRankingStore {
         } catch is CancellationError {
             return
         } catch {
-            if countryGDP == nil { countryGDPLoadFailed = true }
+            countryGDPLoadFailed = true
         }
     }
 
     func loadGlobalAssets(force: Bool = false) async {
-        guard !isLoadingGlobalAssets else { return }
+        guard !Task.isCancelled else { return }
+        if let globalAssetsRequest {
+            await globalAssetsRequest.value
+            return
+        }
         if !force, let globalAssetsLoadedAt, Date().timeIntervalSince(globalAssetsLoadedAt) < 60 { return }
+        let task = Task { await fetchGlobalAssets() }
+        globalAssetsRequest = task
+        await task.value
+    }
+
+    private func fetchGlobalAssets() async {
         isLoadingGlobalAssets = true
         globalAssetsLoadFailed = false
-        defer { isLoadingGlobalAssets = false }
+        defer {
+            isLoadingGlobalAssets = false
+            globalAssetsRequest = nil
+        }
         do {
             globalAssets = try await globalAssetsService.ranking { cached in
                 if self.globalAssets == nil { self.globalAssets = cached }
@@ -260,6 +288,12 @@ struct CountryGDPRankingView: View {
                         ScrollView {
                             LazyVStack(spacing: 0) {
                                 overview(ranking)
+                                if store.countryGDPLoadFailed {
+                                    Button("更新失败，点击重试") { Task { await store.loadCountryGDP() } }
+                                        .font(.caption)
+                                        .padding(.horizontal, InvestmentDesign.pageInset)
+                                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                }
                                 rankingSection(ranking)
                                 sourceFooter(ranking)
                             }
@@ -288,7 +322,7 @@ struct CountryGDPRankingView: View {
                 .appPresentationCornerRadius(28)
                 .appPresentationBackground(InvestmentDesign.surface)
         }
-        .task(id: "\(rootTabIsActive):\(category.rawValue)") {
+        .task(id: rootTabIsActive && category == .countryGDP) {
             if rootTabIsActive, category == .countryGDP, store.countryGDP == nil {
                 await store.loadCountryGDP()
             }
@@ -342,7 +376,7 @@ struct CountryGDPRankingView: View {
     @ViewBuilder
     private func countries(_ ranking: CountryGDPRanking) -> some View {
         LazyVStack(spacing: 0) {
-            ForEach(Array(ranking.countries.enumerated()), id: \.element.id) { index, country in
+            ForEach(ranking.countries) { country in
                 Button {
                     selectedCountry = CountryGDPRoute(country: country)
                 } label: {
@@ -350,7 +384,7 @@ struct CountryGDPRankingView: View {
                 }
                 .buttonStyle(.plain)
 
-                if index < ranking.countries.count - 1 {
+                if country.id != ranking.countries.last?.id {
                     Divider()
                         .overlay(InvestmentDesign.divider)
                         .padding(.leading, 58)

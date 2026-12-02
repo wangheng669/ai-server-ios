@@ -3,18 +3,18 @@ import UIKit
 
 struct PersonDetailSheet: View {
     @Binding var selectedPerson: SpecialPerson?
-    let people: [SpecialPerson]
+    let orderedPeople: [SpecialPerson]
     let onClose: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var incomingEdge: Edge = .trailing
 
     init(
         selectedPerson: Binding<SpecialPerson?>,
-        people: [SpecialPerson],
+        orderedPeople: [SpecialPerson],
         onClose: @escaping () -> Void
     ) {
         _selectedPerson = selectedPerson
-        self.people = people
+        self.orderedPeople = orderedPeople
         self.onClose = onClose
     }
 
@@ -29,7 +29,7 @@ struct PersonDetailSheet: View {
                         .transition(reduceMotion ? .opacity : personTransition)
 
                     HStack(spacing: 5) {
-                        if people.count > 1 {
+                        if orderedPeople.count > 1 {
                             personPageButton("上一个人物", symbol: "chevron.left", offset: -1)
                             personPageButton("下一个人物", symbol: "chevron.right", offset: 1)
                             Divider().frame(height: 20)
@@ -76,7 +76,6 @@ struct PersonDetailSheet: View {
     }
 
     private func movePerson(_ offset: Int) {
-        let orderedPeople = orderedPeople
         guard orderedPeople.count > 1, let currentPerson = selectedPerson,
               let currentIndex = orderedPeople.firstIndex(where: { $0.id == currentPerson.id }) else { return }
         let nextIndex = (currentIndex + offset + orderedPeople.count) % orderedPeople.count
@@ -87,12 +86,7 @@ struct PersonDetailSheet: View {
         }
     }
 
-    private var orderedPeople: [SpecialPerson] {
-        people.sorted(by: SpecialPerson.activityOrder)
-    }
-
     private func preheatAdjacentPeople(around person: SpecialPerson) async {
-        let orderedPeople = orderedPeople
         guard orderedPeople.count > 1,
               let currentIndex = orderedPeople.firstIndex(where: { $0.id == person.id }) else {
             return
@@ -171,6 +165,7 @@ private struct PersonDetailPage: View {
     @State private var selectedPost: Post?
     @State private var selectedArticle: ArticleSelection?
     @State private var articleSearchText = ""
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var articleSearchIsFocused: Bool
     @State private var selectedPhoto: PersonPhoto?
     @State private var presentedWikipediaEntity: WikipediaEntity?
@@ -205,13 +200,12 @@ private struct PersonDetailPage: View {
                 .frame(maxWidth: .infinity)
                 .padding(.bottom, 80)
             }
-            .onChange(of: articleSearchIsFocused) { _, isFocused in
-                guard isFocused else { return }
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(180))
-                    withAnimation(.snappy(duration: 0.28)) {
-                        reader.scrollTo(Self.articleSearchAnchor, anchor: .center)
-                    }
+            .task(id: articleSearchIsFocused) {
+                guard articleSearchIsFocused else { return }
+                do { try await Task.sleep(for: .milliseconds(180)) }
+                catch { return }
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.28)) {
+                    reader.scrollTo(Self.articleSearchAnchor, anchor: .center)
                 }
             }
         }

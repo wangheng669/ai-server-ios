@@ -1,10 +1,39 @@
 import Foundation
 import Observation
 
+// Derived data belongs to the directory response, so a refresh replaces every index together.
+@MainActor
+final class PeopleDirectory {
+    let people: [SpecialPerson]
+    lazy var orderedByActivity = people.sorted(by: SpecialPerson.activityOrder)
+    lazy var peopleByID = people.reduce(into: [String: SpecialPerson]()) { $0[$1.id] = $1 }
+    lazy var defaultCenter = people.max {
+        ($0.relatedPeople.count, $0.todayCount, $0.totalCount) <
+            ($1.relatedPeople.count, $1.todayCount, $1.totalCount)
+    }
+    private var lastRelationships: (centerID: String, clusters: [PeopleRelationshipCluster])?
+
+    init(_ people: [SpecialPerson]) {
+        self.people = people
+    }
+
+    func relationships(around center: SpecialPerson) -> [PeopleRelationshipCluster] {
+        if let lastRelationships, lastRelationships.centerID == center.id {
+            return lastRelationships.clusters
+        }
+        let clusters = PeopleRelationshipPlanner.clusters(
+            around: center, allPeople: people, peopleByID: peopleByID, maximumClusters: 4
+        )
+        lastRelationships = (center.id, clusters)
+        return clusters
+    }
+}
+
 @MainActor
 @Observable
 final class PeopleStore {
-    private(set) var people: [SpecialPerson] = []
+    private(set) var directory = PeopleDirectory([])
+    var people: [SpecialPerson] { directory.people }
     private(set) var xSearchQuery = ""
     private(set) var xSearchResults: [XPersonSearchResult] = []
     private(set) var isSearchingX = false
@@ -48,9 +77,9 @@ final class PeopleStore {
             }
             do {
                 let payload = try await service.specialPeople { cached in
-                    if self.loadedAt == nil { self.people = cached.users }
+                    if self.loadedAt == nil { self.directory = PeopleDirectory(cached.users) }
                 }
-                people = payload.users
+                directory = PeopleDirectory(payload.users)
                 loadedAt = Date()
                 let avatars = payload.users.lazy.filter { $0.avatarAssetName == nil }
                     .compactMap { $0.avatarURL(baseURL: self.baseURL) }.prefix(12)

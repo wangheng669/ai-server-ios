@@ -33,6 +33,7 @@ struct LearningDetailView: View {
                     isCompleted: progressStore.isCompleted(topic.id),
                     onComplete: completeLesson
                 )
+                .id(loaded.id)
             } else if let errorMessage = repository.errorMessages[topic.id] {
                 ContentUnavailableView {
                     Label("内容载入失败", systemImage: "wifi.exclamationmark")
@@ -51,7 +52,7 @@ struct LearningDetailView: View {
         .background(KnowledgePagePalette.canvas.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
         .simultaneousGesture(edgeBackGesture)
-        .task { await repository.load(id: topic.id) }
+        .task(id: topic.id) { await repository.load(id: topic.id) }
     }
 
     private var detailActions: some View {
@@ -152,10 +153,7 @@ private struct LearningArticleView: View {
     let detail: LearningDetail
     let isCompleted: Bool
     let onComplete: () -> Void
-    private enum PlaybackState { case idle, loading, playing, failed }
-    @State private var playbackState = PlaybackState.idle
-    @State private var playbackGeneration = 0
-    @State private var playbackSeconds = 0
+    @State private var playbackState = LearningCourseVideo.PlaybackState.idle
     @State private var imageSelection: ImageGallerySelection?
 
     var body: some View {
@@ -167,8 +165,8 @@ private struct LearningArticleView: View {
                     lessonObjective.padding(.top, 20)
                 }
 
-                if !detail.uniqueCompanyExamples.isEmpty {
-                    let examples = detail.uniqueCompanyExamples
+                let examples = detail.uniqueCompanyExamples
+                if !examples.isEmpty {
                     LearningCompanyExamplesView(examples: examples)
                         .padding(.top, 24)
                         .padding(.bottom, 28)
@@ -180,15 +178,18 @@ private struct LearningArticleView: View {
                 }
 
                 if let videoURL = topic.mediaURL(detail.videoURLValue) {
-                    video(url: videoURL)
-                        .padding(.bottom, 28)
+                    LearningCourseVideo(
+                        url: videoURL, posterURL: topic.imageURL(detail.videoPosterURLValue),
+                        sourcePage: topic.url, playbackState: $playbackState
+                    )
+                    .padding(.bottom, 28)
                 }
 
-                ForEach(Array(detail.blocks.enumerated()), id: \.element.id) { index, block in
+                ForEach(detail.numberedBlocks, id: \.index) { row in
                     LearningBlockView(
                         topic: topic,
-                        block: block,
-                        headingNumber: headingNumber(at: index)
+                        block: row.block,
+                        headingNumber: row.heading
                     ) { url in
                         imageSelection = ImageGallerySelection(urls: [url], initialIndex: 0)
                     }
@@ -212,9 +213,7 @@ private struct LearningArticleView: View {
         .scrollIndicators(.hidden)
         .accessibilityIdentifier("learning-article-scroll")
         .imageGallery(item: $imageSelection)
-        .onDisappear {
-            playbackState = .idle
-        }
+        .onDisappear { playbackState = .idle }
     }
 
     private var lessonMasthead: some View {
@@ -356,14 +355,19 @@ private struct LearningArticleView: View {
         }
         return detail.updatedAt
     }
+}
 
-    private func headingNumber(at blockIndex: Int) -> Int? {
-        guard detail.blocks[blockIndex].type == "heading" else { return nil }
-        return detail.blocks[..<blockIndex].filter { $0.type == "heading" }.count + 1
-    }
+private struct LearningCourseVideo: View {
+    let url: URL
+    let posterURL: URL?
+    let sourcePage: URL
 
-    @ViewBuilder
-    private func video(url: URL) -> some View {
+    enum PlaybackState { case idle, loading, playing, failed }
+    @Binding var playbackState: PlaybackState
+    @State private var playbackGeneration = 0
+    @State private var playbackSeconds = 0
+
+    var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(Color.black)
@@ -372,7 +376,7 @@ private struct LearningArticleView: View {
                     source: VideoPlaybackSource(
                         url: url,
                         label: nil,
-                        httpHeaders: ["Referer": topic.url.absoluteString]
+                        httpHeaders: ["Referer": sourcePage.absoluteString]
                     ),
                     onReady: { playbackState = .playing },
                     onFailed: { playbackState = .failed },
@@ -385,8 +389,10 @@ private struct LearningArticleView: View {
             }
             if playbackState != .playing {
                 Color.black.overlay {
-                    AsyncImage(url: topic.imageURL(detail.videoPosterURLValue)) { phase in
-                        if let image = phase.image { image.resizable().scaledToFill() }
+                    if let posterURL {
+                        GeometryReader { geometry in
+                            RemoteImage(url: posterURL, targetWidth: geometry.size.width, height: geometry.size.height)
+                        }
                     }
                 }
                 Color.black.opacity(0.5)
@@ -633,6 +639,7 @@ private struct LearningCompanyExamplesView: View {
 }
 
 private struct LearningBlockView: View {
+    @Environment(\.displayScale) private var displayScale
     let topic: LearningTopic
     let block: LearningBlock
     let headingNumber: Int?
@@ -695,14 +702,20 @@ private struct LearningBlockView: View {
                     KnowledgePagePalette.surface
                         .aspectRatio(4 / 3, contentMode: .fit)
                         .overlay {
-                            AsyncImage(url: url) { phase in
-                                if let image = phase.image {
-                                    image.resizable().scaledToFit()
-                                } else if phase.error != nil {
-                                    ContentUnavailableView("图片暂不可用", systemImage: "photo")
-                                } else {
-                                    ProgressView()
+                            GeometryReader { geometry in
+                                let request = ImageLoader.request(
+                                    for: url, targetSize: geometry.size, scale: displayScale
+                                )
+                                CachedImageContent(request: request) { image, finished in
+                                    if let image {
+                                        Image(uiImage: image).resizable().scaledToFit()
+                                    } else if finished {
+                                        ContentUnavailableView("图片暂不可用", systemImage: "photo")
+                                    } else {
+                                        ProgressView()
+                                    }
                                 }
+                                .frame(width: geometry.size.width, height: geometry.size.height)
                             }
                         }
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))

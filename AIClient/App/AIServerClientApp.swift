@@ -716,12 +716,40 @@ private final class EditorialPageStores {
         return model
     }
     lazy var research = InstitutionResearchStore()
+
+    func prefetchOtherTabs(whileViewing tab: EditorialTab) async {
+        var work: [@MainActor @Sendable () async -> Void] = []
+        if tab == .world {
+            work.append { await self.feed.loadInitial() }
+        } else {
+            work.append { await self.today.load() }
+        }
+        if tab != .investment {
+            work.append { await self.market.preloadDashboard() }
+            work.append { await self.market.preloadListCharts(symbols: ResearchHomeContent.chartSymbols) }
+        }
+        if tab == .world {
+            work.append { await GoogleSignalService().prepareFirstPage() }
+            work.append { await self.feed.prepareAdjacentSources() }
+        }
+        if tab != .learning {
+            work.append { await self.learning.loadOverview() }
+            work.append { await self.people.load() }
+        }
+        work.append { await self.feed.prepareXForOpening() }
+        work.append { await self.feed.prepareXueqiuForOpening() }
+        work.append { await self.feed.prepareVideoAndFlashPages() }
+
+        // Prioritize landing pages. Visible tabs can immediately join any shared request.
+        await runWithLimitedConcurrency(work, maximumConcurrentRequests: 2) { prepare in
+            await prepare()
+        }
+    }
 }
 
 private struct EditorialRootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @StateObject private var deploymentStore = DeploymentStatusStore()
     @StateObject private var personPushNavigation = PersonPushNavigationStore.shared
     @State private var pageStores = EditorialPageStores()
     @State private var selectedTab = EditorialPreview.initialTab
@@ -733,25 +761,9 @@ private struct EditorialRootView: View {
     @State private var showsSignalFilters = false
     @State private var visitedTabs: Set<EditorialTab> = []
     @State private var rootBottomChromeHeight: CGFloat = 0
-    @State private var dismissedDeploymentIdentity: String?
-    @State private var backgroundPrefetchReady = false
 
     private var canPrefetchBackground: Bool {
         scenePhase == .active && personPushNavigation.request == nil && presentedNotificationDetails == nil
-    }
-
-    private var canPrefetchOtherTabs: Bool {
-        canPrefetchBackground && backgroundPrefetchReady
-    }
-
-    private var deploymentStatus: DeploymentStatusSnapshot? {
-        #if DEBUG
-        if ProcessInfo.processInfo.environment["AI_FEED_UI_FIXTURE"] != nil { return nil }
-        #endif
-        guard !EditorialPreview.opensResearchSheet else { return nil }
-        let value = EditorialPreview.deployment ?? deploymentStore.snapshot
-        guard value?.identity != dismissedDeploymentIdentity else { return nil }
-        return value
     }
 
     var body: some View {
@@ -807,20 +819,7 @@ private struct EditorialRootView: View {
                 .presentationDragIndicator(.hidden)
         }
         .overlay(alignment: .topLeading) {
-            if let deploymentStatus {
-                DeploymentStatusTip(
-                    snapshot: deploymentStatus,
-                    initiallyExpanded: EditorialPreview.expandsDeployment,
-                    onDismiss: {
-                        dismissedDeploymentIdentity = deploymentStatus.identity
-                        deploymentStore.dismissFailure(deploymentStatus)
-                    }
-                )
-                .id(deploymentStatus.identity)
-                .padding(.leading, 12)
-                .padding(.top, 8)
-                .transition(.move(edge: .top).combined(with: .opacity))
-            }
+            EditorialDeploymentOverlay()
         }
         .overlay(alignment: .bottom) {
             FocusUpdateTip()
@@ -851,10 +850,6 @@ private struct EditorialRootView: View {
                     )
                 }
             }
-            .animation(
-                reduceMotion ? nil : .smooth(duration: 0.22, extraBounce: 0),
-                value: deploymentStatus?.identity
-            )
             .background(.clear)
         }
         .onPreferenceChange(RootBottomChromeHeightPreferenceKey.self) { height in
@@ -872,55 +867,11 @@ private struct EditorialRootView: View {
             reduceMotion ? nil : AppModalMotion.animation,
             value: showsSignalFilters
         )
-        .sensoryFeedback(.success, trigger: deploymentStatus?.identity) { _, _ in
-            if case .succeeded = deploymentStatus?.phase { return true }
-            return false
-        }
-        .onChange(of: scenePhase, initial: true) { _, phase in
-            if phase == .active {
-                deploymentStore.start()
-            } else {
-                deploymentStore.stop()
-            }
-        }
         .task(id: canPrefetchBackground, priority: .utility) {
-            backgroundPrefetchReady = false
             guard canPrefetchBackground else { return }
-            do {
-                try await Task.sleep(for: .seconds(1))
-                backgroundPrefetchReady = true
-            } catch {}
-        }
-        .task(id: canPrefetchOtherTabs, priority: .utility) {
-            guard canPrefetchOtherTabs, selectedTab != .world else { return }
-            await pageStores.today.load()
-        }
-        .task(id: canPrefetchOtherTabs, priority: .utility) {
-            guard canPrefetchOtherTabs, selectedTab == .world else { return }
-            async let signal: Void = GoogleSignalService().prepareFirstPage()
-            async let adjacentFeeds: Void = pageStores.feed.prepareAdjacentSources()
-            await pageStores.feed.loadInitial()
-            _ = await (signal, adjacentFeeds)
-        }
-        .task(id: canPrefetchOtherTabs, priority: .utility) {
-            guard canPrefetchOtherTabs else { return }
-            async let directory: Void = pageStores.feed.prepareXueqiuForOpening()
-            async let xTimeline: Void = pageStores.feed.prepareXForOpening()
-            await pageStores.feed.prepareVideoAndFlashPages()
-            _ = await (directory, xTimeline)
-        }
-        .task(id: canPrefetchOtherTabs, priority: .background) {
-            guard canPrefetchOtherTabs, selectedTab != .learning else { return }
-            async let overview: Void = pageStores.learning.loadOverview()
-            await pageStores.people.load()
-            await overview
-        }
-        .task(id: canPrefetchOtherTabs, priority: .utility) {
-            guard canPrefetchOtherTabs, selectedTab != .investment else { return }
-            let marketStore = pageStores.market
-            async let indexCharts: Void = marketStore.preloadListCharts(symbols: ResearchHomeContent.chartSymbols)
-            await marketStore.preloadDashboard()
-            await indexCharts
+            do { try await Task.sleep(for: .seconds(1)) }
+            catch { return }
+            await pageStores.prefetchOtherTabs(whileViewing: selectedTab)
         }
         .task(id: NotificationNavigationTaskID(
             requestID: personPushNavigation.request?.id,
@@ -968,6 +919,54 @@ private struct EditorialRootView: View {
                 .accessibilityHidden(!isSelected)
                 .zIndex(isSelected ? 1 : 0)
                 .transition(.identity)
+        }
+    }
+}
+
+private struct EditorialDeploymentOverlay: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var deploymentStore = DeploymentStatusStore()
+    @State private var dismissedDeploymentIdentity: String?
+
+    private var deploymentStatus: DeploymentStatusSnapshot? {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["AI_FEED_UI_FIXTURE"] != nil { return nil }
+        #endif
+        guard !EditorialPreview.opensResearchSheet else { return nil }
+        let value = EditorialPreview.deployment ?? deploymentStore.snapshot
+        guard value?.identity != dismissedDeploymentIdentity else { return nil }
+        return value
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            if let deploymentStatus {
+                DeploymentStatusTip(
+                    snapshot: deploymentStatus,
+                    initiallyExpanded: EditorialPreview.expandsDeployment,
+                    onDismiss: {
+                        dismissedDeploymentIdentity = deploymentStatus.identity
+                        deploymentStore.dismissFailure(deploymentStatus)
+                    }
+                )
+                .id(deploymentStatus.commit)
+                .padding(.leading, 12)
+                .padding(.top, 8)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: deploymentStatus != nil)
+        .sensoryFeedback(.success, trigger: deploymentStatus?.identity) { _, _ in
+            if case .succeeded = deploymentStatus?.phase { return true }
+            return false
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .active {
+                deploymentStore.start()
+            } else {
+                deploymentStore.stop()
+            }
         }
     }
 }

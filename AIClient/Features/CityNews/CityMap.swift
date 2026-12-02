@@ -145,8 +145,4 @@ struct CityMapProjection {
         guard coordinate.count >= 2 else { return .zero }
         return CGPoint(x: coordinate[0], y: coordinate[1]).applying(transform)
     }
-
-    func contains(_ point: CGPoint, in feature: CityMapFeature) -> Bool {
-        feature.geometry.outline.contains(point.applying(transform.inverted()), eoFill: true)
-    }
 }

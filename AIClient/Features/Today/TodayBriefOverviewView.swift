@@ -215,6 +215,7 @@ struct TodayBriefProjection: Sendable {
     let date: String
     let isPartial: Bool
     fileprivate let cards: [Card]
+    fileprivate let cardIDs: [String]
     let sectionShortcuts: [SectionShortcut]
     fileprivate let stockSymbols: [String]
     let sourceIDs: [Int]
@@ -309,6 +310,7 @@ struct TodayBriefProjection: Sendable {
             )
         }
         cards = highlights + companyCards + standaloneWatches
+        cardIDs = cards.map(\.id)
         var seenSections = Set<String>()
         sectionShortcuts = cards.enumerated().compactMap { index, card in
             guard seenSections.insert(card.section).inserted else { return nil }
@@ -652,7 +654,7 @@ private struct TodayBriefDeck: View {
             }
             _ = await closingQuotes
         }
-        .onChange(of: brief.cards.map(\.id)) { previous, current in
+        .onChange(of: brief.cardIDs) { previous, current in
             if let id = previous.indices.contains(selectedIndex) ? previous[selectedIndex] : nil,
                let index = current.firstIndex(of: id) {
                 selectedIndex = index
@@ -660,8 +662,9 @@ private struct TodayBriefDeck: View {
                 selectedIndex = min(selectedIndex, max(0, current.count - 1))
             }
             settlement = nil
-            summaryHeights = summaryHeights.filter { current.contains($0.key) }
-            if case let .card(id) = reading, !current.contains(id) { reading = nil }
+            let currentIDs = Set(current)
+            summaryHeights = summaryHeights.filter { currentIDs.contains($0.key) }
+            if case let .card(id) = reading, !currentIDs.contains(id) { reading = nil }
         }
         .onChange(of: brief.date) { _, _ in
             settlement = nil
@@ -748,8 +751,10 @@ private struct TodayBriefDeck: View {
                     shape: shape, width: width, shadowOpacity: 0.07 - 0.045 * depth, backingDepth: depth
                 ))
                 .accessibilityIdentifier("today-card-\(card.id)")
-                .accessibilityAction(named: Text("下一张")) { advance(1) }
-                .accessibilityAction(named: Text("上一张")) { advance(-1) }
+                .accessibilityActions {
+                    if index < brief.cards.count - 1 { Button("下一张") { advance(1) } }
+                    if index > 0 { Button("上一张") { advance(-1) } }
+                }
 
                 if contentOpacity > 0, !items.isEmpty || refreshFailed {
                     TodayActivityRows(items: items, refreshFailed: refreshFailed) { post in
@@ -770,6 +775,7 @@ private struct TodayBriefDeck: View {
         DragGesture(minimumDistance: 14)
             .updating($drag) { value, state, _ in
                 guard reading == nil, settlement == nil, brief.cards.count > 1 else { return }
+                if state?.axis == .vertical { return }
                 var current = state ?? Drag(selection: selectedIndex, axis: DragAxis(value.translation))
                 if current.axis == .horizontal, current.selection == selectedIndex {
                     current.shuffle = swipe(for: value.translation.width, cardWidth: cardWidth)
@@ -888,8 +894,8 @@ private struct TodayBriefDeckLayers<Layer: View>: View, Animatable {
         let front = stack(from: selection, size: stackSize)
         let candidate = stack(from: selection + direction, size: stackSize)
         let destination = candidate.isEmpty ? front : candidate
-        let visible = front + destination.filter { !front.contains($0) }
         let fraction = min(1, max(0, progress))
+        let visible = fraction == 0 ? front : front + destination.filter { !front.contains($0) }
         let promotion = smoothProgress(fraction)
         let reveal = smoothProgress(fraction / 0.38)
         let destinationHeight = destination.first.flatMap(cardHeight) ?? frontHeight

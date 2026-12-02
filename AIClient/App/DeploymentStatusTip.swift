@@ -256,6 +256,7 @@ final class DeploymentStatusStore: ObservableObject {
 struct DeploymentStatusTip: View {
     let snapshot: DeploymentStatusSnapshot
     let onDismiss: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isExpanded: Bool
     @GestureState private var dragTranslation: CGSize = .zero
 
@@ -270,7 +271,7 @@ struct DeploymentStatusTip: View {
     }
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
             if isExpanded {
                 expandedTip
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -284,7 +285,7 @@ struct DeploymentStatusTip: View {
                 failedCompactTip
             } else {
                 Button {
-                    withAnimation(.snappy(duration: 0.24)) { isExpanded.toggle() }
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) { isExpanded.toggle() }
                 } label: {
                     compactTip
                 }
@@ -292,7 +293,6 @@ struct DeploymentStatusTip: View {
                 .accessibilityLabel(isExpanded ? "收起自动更新状态" : "查看自动更新状态，\(snapshot.detail)")
             }
         }
-        .frame(width: 280, alignment: .leading)
         .contentShape(Rectangle())
         .offset(x: dragTranslation.width, y: min(0, dragTranslation.height))
         .opacity(dragOpacity)
@@ -322,7 +322,7 @@ struct DeploymentStatusTip: View {
     private var failedCompactTip: some View {
         HStack(spacing: 0) {
             Button {
-                withAnimation(.snappy(duration: 0.24)) { isExpanded.toggle() }
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) { isExpanded.toggle() }
             } label: {
                 compactContent
                     .padding(.leading, 11)
@@ -335,12 +335,13 @@ struct DeploymentStatusTip: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
-                    .frame(width: 34, height: 38)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("关闭更新失败提示")
         }
-        .frame(width: 194, height: 38)
+        .frame(width: 194, height: 44)
         .background(.regularMaterial, in: Capsule())
         .overlay {
             Capsule()
@@ -353,7 +354,7 @@ struct DeploymentStatusTip: View {
     private var compactTip: some View {
         compactContent
             .padding(.horizontal, 11)
-            .frame(width: 172, height: 38)
+            .frame(width: 172, height: 44)
             .background(.regularMaterial, in: Capsule())
             .overlay {
                 Capsule()
@@ -415,13 +416,14 @@ struct DeploymentStatusTip: View {
                     if case .failed = snapshot.phase {
                         onDismiss()
                     } else {
-                        withAnimation(.snappy(duration: 0.2)) { isExpanded = false }
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) { isExpanded = false }
                     }
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭")
@@ -441,7 +443,7 @@ struct DeploymentStatusTip: View {
                 .foregroundStyle(.tertiary)
         }
         .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(width: 280, alignment: .leading)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 16, style: .continuous)

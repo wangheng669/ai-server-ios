@@ -129,23 +129,15 @@ enum FeedEntitySelectorPositionPolicy {
     }
 }
 
-enum XFeedSelectorAvatarPolicy {
-    static func resolvedAvatarURL(
-        directoryAvatarURL: URL?,
-        screenName: String,
-        posts: [Post]
-    ) -> URL? {
-        let handle = normalizedHandle(screenName)
-        return posts.first(where: {
-            normalizedHandle($0.user?.userScreenName) == handle && $0.avatarURL != nil
-        })?.avatarURL ?? directoryAvatarURL
-    }
-
-    private static func normalizedHandle(_ value: String?) -> String? {
-        let normalized = value?
-            .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "@")))
-            .lowercased()
-        return normalized?.isEmpty == false ? normalized : nil
+private extension Array where Element == Post {
+    // The feed keeps page views mounted. Resolve rows on demand, keeping the
+    // first post's identity when YouTube lays out two cards in a row.
+    func indexedRows(columns: Int = 1) -> LazyMapCollection<Range<Int>, (index: Int, post: Post)> {
+        let rowCount = isEmpty ? 0 : (count - 1) / columns + 1
+        return (0..<rowCount).lazy.map { row in
+            let index = row * columns
+            return (index, self[index])
+        }
     }
 }
 
@@ -507,17 +499,26 @@ struct NewsFeedView: View {
     }
 
     private func xFeedEntityChoices(for users: ArraySlice<XFeedUser>) -> [FeedEntityChoice] {
-        let posts = model.posts(for: .x)
+        func normalizedHandle(_ handle: String) -> String {
+            handle.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "@"))).lowercased()
+        }
+        var missing = Set(users.map { normalizedHandle($0.screenName) })
+        var avatars: [String: URL] = [:]
+        for post in model.posts(for: .x) {
+            guard !missing.isEmpty else { break }
+            guard let rawHandle = post.user?.userScreenName else { continue }
+            let handle = normalizedHandle(rawHandle)
+            if missing.contains(handle), let avatar = post.avatarURL {
+                avatars[handle] = avatar
+                missing.remove(handle)
+            }
+        }
         return users.map { user in
             FeedEntityChoice(
                 id: "x:\(user.id)",
                 name: user.name,
                 subtitle: "@\(user.screenName.trimmingCharacters(in: CharacterSet(charactersIn: "@")))",
-                avatarURL: XFeedSelectorAvatarPolicy.resolvedAvatarURL(
-                    directoryAvatarURL: user.avatarURL,
-                    screenName: user.screenName,
-                    posts: posts
-                ),
+                avatarURL: avatars[normalizedHandle(user.screenName)] ?? user.avatarURL,
                 feedID: nil
             )
         }
@@ -529,37 +530,18 @@ struct NewsFeedView: View {
         }
         if model.source == .wechat {
             return weChatAccounts.map { account in
-                let feed = model.rssFeeds.first { $0.id == account.id }
-                return FeedEntityChoice(
+                FeedEntityChoice(
                     id: "rss:\(account.id)",
                     name: account.name,
                     subtitle: nil,
-                    avatarURL: feed?.preferredAvatarURL,
+                    avatarURL: model.rssAvatarURLs[account.id],
                     feedID: account.id
                 )
             }
         }
-        if model.source == .rss {
-            return model.rssFeeds.map { feed in
-                FeedEntityChoice(
-                    id: "rss:\(feed.id)",
-                    name: feed.name,
-                    subtitle: nil,
-                    avatarURL: feed.preferredAvatarURL,
-                    feedID: feed.id
-                )
-            }
-        }
-        if model.source == .xueqiu {
-            return model.xueqiuFeeds.map { feed in
-                FeedEntityChoice(
-                    id: "rss:\(feed.id)",
-                    name: feed.xueqiuAuthorName,
-                    subtitle: nil,
-                    avatarURL: feed.preferredAvatarURL,
-                    feedID: feed.id
-                )
-            }
+        if model.source == .rss || model.source == .xueqiu {
+            let feeds = model.source == .rss ? model.rssFeeds : model.xueqiuFeeds
+            return feeds.map(directoryChoice)
         }
 
         let posts: [Post]
@@ -645,6 +627,17 @@ struct NewsFeedView: View {
         .animation(reduceMotion ? nil : .smooth(duration: 0.22), value: isFeedEntitySelectorExpanded)
     }
 
+    private func directoryChoice(for feed: RSSFeedSource) -> FeedEntityChoice {
+        let isRSSDirectory = model.source == .rss
+        return FeedEntityChoice(
+            id: "rss:\(feed.id)",
+            name: isRSSDirectory ? feed.name : feed.xueqiuAuthorName,
+            subtitle: nil,
+            avatarURL: isRSSDirectory ? model.rssAvatarURLs[feed.id] : feed.preferredAvatarURL,
+            feedID: feed.id
+        )
+    }
+
     private func feedEntityPreviewChoices(selectedID: String?) -> [FeedEntityChoice] {
         if model.source == .x {
             let users = model.xFeedUsers
@@ -652,6 +645,14 @@ struct NewsFeedView: View {
                 return xFeedEntityChoices(for: users[index...index])
             }
             return xFeedEntityChoices(for: users.prefix(3))
+        }
+        if model.source == .rss || model.source == .xueqiu {
+            let feeds = model.source == .rss ? model.rssFeeds : model.xueqiuFeeds
+            let selection = model.source == .rss ? model.selectedRSSFeedID : model.selectedXueqiuFeedID
+            if let selection, let feed = feeds.first(where: { $0.id == selection }) {
+                return [directoryChoice(for: feed)]
+            }
+            return feeds.prefix(3).map(directoryChoice)
         }
         let choices = feedEntityChoices
         if let selectedID, let choice = choices.first(where: { $0.id == selectedID }) {
@@ -669,12 +670,17 @@ struct NewsFeedView: View {
             $0.name.localizedCaseInsensitiveContains(query)
                 || ($0.subtitle?.localizedCaseInsensitiveContains(query) ?? false)
         }
-        let directHandle = filteredChoices.isEmpty ? directXAuthorHandle : nil
+        let directHandle: String? = directXAuthorHandle.flatMap { handle in
+            let inDirectory = filteredChoices.contains {
+                $0.subtitle?.caseInsensitiveCompare("@\(handle)") == .orderedSame
+            }
+            return inDirectory ? nil : handle
+        }
         let scrollTargetID = FeedEntitySelectorPositionPolicy.targetID(
             selectedID: selectedFeedEntityID,
             visibleChoiceIDs: filteredChoices.map(\.id)
         )
-        let showsSearch = choices.count > 8
+        let showsSearch = source == .x || choices.count > 8
         let visibleRows = min(filteredChoices.count + 1 + (directHandle == nil ? 0 : 1), 5)
         let height = min(344, 32 + (showsSearch ? 42 : 0) + CGFloat(visibleRows * 52) + 8 + (directoryError == nil ? 0 : 48))
         return VStack(spacing: 0) {
@@ -865,6 +871,7 @@ struct NewsFeedView: View {
         withAnimation(.smooth(duration: 0.20)) {
             isFeedEntitySelectorExpanded = false
             feedEntitySearch = ""
+            guard choice?.id != selectedFeedEntityID else { return }
             if model.source == .wechat {
                 Task { await model.selectWeChatFeed(choice?.feedID) }
             } else if model.source == .rss {
@@ -1069,27 +1076,30 @@ struct NewsFeedView: View {
             let hasSelectedFeed = (source == .rss && model.selectedRSSFeedID != nil)
                 || (source == .wechat && model.selectedWeChatFeedID != nil)
             let showsFeedList = !posts.isEmpty || hasSelectedFeed
-            ZStack {
-                Group {
-                    if source == .x {
-                        xTimelineList(posts)
-                    } else if source == .truth {
-                        GeometryReader { geometry in
-                            virtualizedFeedList(
-                                source: source,
-                                posts: posts,
-                                truthWidth: min(640, max(1, geometry.size.width - 40))
-                            )
+            VStack(spacing: 0) {
+                if source == .flash { flashFeedHeader }
+                ZStack {
+                    Group {
+                        if source == .x {
+                            xTimelineList(posts)
+                        } else if source == .truth {
+                            GeometryReader { geometry in
+                                virtualizedFeedList(
+                                    source: source,
+                                    posts: posts,
+                                    truthWidth: min(640, max(1, geometry.size.width - 40))
+                                )
+                            }
+                        } else {
+                            feedList(for: source, posts: posts)
                         }
-                    } else {
-                        feedList(for: source, posts: posts)
                     }
-                }
-                .opacity(showsFeedList ? 1 : 0)
-                .allowsHitTesting(showsFeedList)
+                    .opacity(showsFeedList ? 1 : 0)
+                    .allowsHitTesting(showsFeedList)
 
-                if !showsFeedList {
-                    feedStatus(for: source)
+                    if !showsFeedList {
+                        feedStatus(for: source)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1225,7 +1235,7 @@ struct NewsFeedView: View {
             let cardWidth = max(1, geometry.size.width - NewsCardView.xHorizontalInset * 2)
             ScrollViewReader { proxy in
                 List {
-                    ForEach(Array(posts.enumerated()), id: \.element.id) { index, post in
+                    ForEach(posts.indexedRows(), id: \.post.id) { index, post in
                         let isPaginationRow = post.id == paginationPostID || index == posts.count - 1
                         let displayed = model.postForDisplay(post)
                         NewsCardView(post: displayed, onOpen: {
@@ -1334,7 +1344,7 @@ struct NewsFeedView: View {
                 if let truthWidth, let first = posts.first {
                     truthTimelineHeader(handle: first.authorHandle, width: truthWidth)
                 }
-                ForEach(Array(posts.enumerated()), id: \.element.id) { index, post in
+                ForEach(posts.indexedRows(), id: \.post.id) { index, post in
                     Group {
                         if let truthWidth {
                             truthTimelineCell(
@@ -1499,21 +1509,18 @@ struct NewsFeedView: View {
                                 ContentUnavailableView("该来源暂时没有新内容", systemImage: "tray")
                             }
                         }
-                        if source == .flash {
-                            flashFeedHeader
-                            if visiblePosts.isEmpty, !posts.isEmpty {
-                                ContentUnavailableView(
-                                    "暂无\(flashFilter.title)快讯",
-                                    systemImage: "line.3.horizontal.decrease.circle"
-                                )
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 36)
-                            }
+                        if source == .flash, visiblePosts.isEmpty, !posts.isEmpty {
+                            ContentUnavailableView(
+                                "暂无\(flashFilter.title)快讯",
+                                systemImage: "line.3.horizontal.decrease.circle"
+                            )
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 36)
                         }
                         Group {
                             if source == .youtube {
                                 // Keep one lazy layout: each pair has a stable row identity.
-                                ForEach(Array(visiblePosts.enumerated()).filter { $0.offset.isMultiple(of: 2) }, id: \.element.id) { index, post in
+                                ForEach(visiblePosts.indexedRows(columns: 2), id: \.post.id) { index, post in
                                     HStack(alignment: .top, spacing: 8) {
                                         feedPostCell(source: source, post: post, index: index, posts: posts)
                                         if index + 1 < visiblePosts.count {
@@ -1526,7 +1533,7 @@ struct NewsFeedView: View {
                                     .padding(.bottom, 8)
                                 }
                             } else {
-                                ForEach(Array(visiblePosts.enumerated()), id: \.element.id) { index, post in
+                                ForEach(visiblePosts.indexedRows(), id: \.post.id) { index, post in
                                     VStack(spacing: 0) {
                                         feedPostCell(source: source, post: post, index: index, posts: posts)
                                         if source == .flash, index == 2, visiblePosts.count > 3 {
@@ -1613,7 +1620,7 @@ struct NewsFeedView: View {
         let displayPost = model.postForDisplay(post)
         return NewsCardView(
             post: displayPost,
-            rssAvatarURL: rssDirectoryAvatarURL(for: displayPost, feeds: model.rssFeeds),
+            rssAvatarURL: feedID(from: displayPost.source).flatMap { model.rssAvatarURLs[$0] },
             usesWeChatStyle: source == .wechat,
             isFeaturedBilibili: source == .bilibili && post.id == posts.first?.id,
             isExpandedFlash: expandedFlashIDs.contains(post.id),
@@ -1637,17 +1644,17 @@ struct NewsFeedView: View {
                 openPost(displayPost)
             }
         })
-        .task(id: "\(rootTabIsActive)-youtube-prewarm-\(post.id)") {
-            guard rootTabIsActive,
-                  source == .youtube,
-                  source == model.source,
-                  index < 2,
-                  let url = displayPost.linkURL else { return }
-            await YouTubePlaybackSourceCache.shared.prewarm(
-                url: url,
-                title: displayPost.displayTitle,
-                baseURL: ServerConfiguration.currentURL
-            )
+        .background {
+            if source == .youtube, index < 2, rootTabIsActive, model.source == source,
+               let url = displayPost.linkURL {
+                Color.clear.task(id: url) {
+                    await YouTubePlaybackSourceCache.shared.prewarm(
+                        url: url,
+                        title: displayPost.displayTitle,
+                        baseURL: ServerConfiguration.currentURL
+                    )
+                }
+            }
         }
     }
 
@@ -1864,7 +1871,7 @@ struct FeedPostSheetContent: View {
                     post: post,
                     onClose: onClose,
                     preloadedNewYorkTimesPost: loadsStoredDetail ? model?.preloadedNewYorkTimesPost(for: post.id) : nil,
-                    rssAvatarURL: rssDirectoryAvatarURL(for: post, feeds: model?.rssFeeds ?? []),
+                    rssAvatarURL: feedID(from: post.source).flatMap { model?.rssAvatarURLs[$0] },
                     loadsStoredDetail: loadsStoredDetail,
                     autoplaysYouTube: autoplaysYouTube,
                     requiresStoredDetail: requiresStoredDetail,
@@ -1878,11 +1885,6 @@ struct FeedPostSheetContent: View {
 private func feedID(from source: String?) -> Int? {
     guard let source, source.lowercased().hasPrefix("rss:") else { return nil }
     return Int(source.dropFirst(4))
-}
-
-private func rssDirectoryAvatarURL(for post: Post, feeds: [RSSFeedSource]) -> URL? {
-    guard post.isRSS, let feedID = feedID(from: post.source) else { return nil }
-    return feeds.first { $0.id == feedID }?.preferredAvatarURL
 }
 
 struct EmbeddedWebPage: View {
@@ -3285,7 +3287,6 @@ private struct TruthTimelineRow: View {
 }
 
 struct NewsCardView: View, Equatable {
-    @ObservedObject private var verificationStore = XAuthorVerificationStore.shared
     private static let xTimelineCache: NSCache<NSString, NSString> = {
         let cache = NSCache<NSString, NSString>()
         cache.countLimit = 300
@@ -3388,12 +3389,9 @@ struct NewsCardView: View, Equatable {
                         .font(.system(size: 16, weight: .semibold))
                         .lineLimit(1)
 
-                    if verificationStore.isVerified(handle: post.authorHandle, reported: post.user?.verified) {
-                        Image(systemName: "checkmark.seal.fill")
-                            .font(.system(size: 12))
-                            .foregroundStyle(xVerificationColor)
-                            .accessibilityLabel("已认证")
-                    }
+                    XAuthorVerificationBadge(handle: post.authorHandle, reported: post.user?.verified)
+                        .font(.system(size: 12))
+                        .foregroundStyle(xVerificationColor)
                 }
                 if let handle = post.authorHandle {
                     Text(handle)

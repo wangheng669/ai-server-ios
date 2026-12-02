@@ -12,7 +12,6 @@ final class RealtimeFeedClient {
 
     private let baseURL: URL
     private let session: URLSession
-    private let decoder = JSONDecoder()
     private var socket: URLSessionWebSocketTask?
     private var connectionTask: Task<Void, Never>?
     var onEvent: ((Event) -> Void)?
@@ -30,6 +29,7 @@ final class RealtimeFeedClient {
     func start(scope: Scope = .feed) {
         guard connectionTask == nil, let url = Self.webSocketURL(from: baseURL) else { return }
         connectionTask = Task { [weak self, session] in
+            let decoder = JSONDecoder()
             var reconnectDelay = 0.5
             while !Task.isCancelled, self != nil {
                 let task = session.webSocketTask(with: url)
@@ -42,10 +42,10 @@ final class RealtimeFeedClient {
                         try await task.send(.string(#"{"type":"request-deployment-snapshot"}"#))
                     }
                     while !Task.isCancelled {
-                        let message = try await task.receive()
-                        guard !Task.isCancelled, let self else { break }
+                        let event = try await Self.receiveEvent(from: task, scope: scope, decoder: decoder)
+                        guard !Task.isCancelled, let self, self.socket === task else { break }
                         reconnectDelay = 0.5
-                        self.handle(message, scope: scope)
+                        if let event { self.onEvent?(event) }
                     }
                 } catch {
                     // A closed socket is expected while the app is backgrounded or the server restarts.
@@ -67,30 +67,19 @@ final class RealtimeFeedClient {
         socket = nil
     }
 
-    private func handle(_ message: URLSessionWebSocketTask.Message, scope: Scope) {
-        let data: Data?
-        switch message {
-        case .data(let value): data = value
-        case .string(let value): data = value.data(using: .utf8)
-        @unknown default: data = nil
+    private nonisolated static func receiveEvent(
+        from socket: URLSessionWebSocketTask, scope: Scope, decoder: JSONDecoder
+    ) async throws -> Event? {
+        let data: Data
+        switch try await socket.receive() {
+        case .data(let bytes): data = bytes
+        case .string(let value): data = Data(value.utf8)
+        @unknown default: return nil
         }
-        guard let data, let header = try? decoder.decode(MessageHeader.self, from: data) else { return }
-
-        switch (scope, header.type) {
-        case (.feed, "post"):
-            if let post = try? decoder.decode(Post.self, from: data) { onEvent?(.post(post)) }
-        case (.feed, "task"):
-            if header.state == "idle", let completedAt = header.completedAt, !completedAt.isEmpty,
-               let name = header.name {
-                onEvent?(.taskCompleted(name))
-            }
-        case (.deployment, "deployment-status"):
-            if let message = try? decoder.decode(DeploymentStatusMessage.self, from: data),
-               let snapshot = DeploymentStatusSnapshot(message: message) {
-                onEvent?(.deploymentStatus(snapshot))
-            }
-        default:
-            break
+        try Task.checkCancellation()
+        switch scope {
+        case .feed: return (try? decoder.decode(FeedMessage.self, from: data))?.event
+        case .deployment: return (try? decoder.decode(DeploymentMessage.self, from: data))?.event
         }
     }
 
@@ -105,9 +94,42 @@ final class RealtimeFeedClient {
     }
 }
 
-private struct MessageHeader: Decodable {
-    let type: String
-    let name: String?
-    let state: String?
-    let completedAt: String?
+private struct FeedMessage: Decodable {
+    let event: RealtimeFeedClient.Event?
+
+    enum CodingKeys: String, CodingKey { case type, state, completedAt, name }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        switch try fields.decode(String.self, forKey: .type) {
+        case "post":
+            event = .post(try Post(from: decoder))
+        case "task":
+            if try fields.decodeIfPresent(String.self, forKey: .state) == "idle",
+               let date = try fields.decodeIfPresent(String.self, forKey: .completedAt), !date.isEmpty,
+               let name = try fields.decodeIfPresent(String.self, forKey: .name) {
+                event = .taskCompleted(name)
+            } else {
+                event = nil
+            }
+        default:
+            event = nil
+        }
+    }
+}
+
+private struct DeploymentMessage: Decodable {
+    let event: RealtimeFeedClient.Event?
+
+    enum CodingKeys: String, CodingKey { case type }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        guard try fields.decode(String.self, forKey: .type) == "deployment-status",
+              let snapshot = DeploymentStatusSnapshot(message: try DeploymentStatusMessage(from: decoder)) else {
+            event = nil
+            return
+        }
+        event = .deploymentStatus(snapshot)
+    }
 }

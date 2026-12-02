@@ -4,15 +4,9 @@ import UIKit
 enum KnowledgeConceptImageLoading {
     static let targetSize = CGSize(width: 430, height: 250)
 
-    static func prefetch(_ concepts: [KnowledgeConceptCard]) async {
-        let urls = Set(concepts.compactMap(\.coverURL))
-        await withTaskGroup(of: Void.self) { group in
-            for url in urls {
-                group.addTask {
-                    _ = await ImageLoader.load(url, targetSize: targetSize)
-                }
-            }
-        }
+    static func prefetch(_ url: URL?) async {
+        guard let url, !Task.isCancelled else { return }
+        _ = await ImageLoader.load(url, targetSize: targetSize)
     }
 }
 
@@ -21,8 +15,7 @@ private struct KnowledgeConceptCachedImage<Success: View, Placeholder: View>: Vi
     let success: (Image) -> Success
     let placeholder: (Bool) -> Placeholder
 
-    @State private var image: UIImage?
-    @State private var isLoading = true
+    @Environment(\.displayScale) private var displayScale
 
     init(
         url: URL?,
@@ -35,28 +28,15 @@ private struct KnowledgeConceptCachedImage<Success: View, Placeholder: View>: Vi
     }
 
     var body: some View {
-        Group {
+        let request = url.map {
+            ImageLoader.request(for: $0, targetSize: KnowledgeConceptImageLoading.targetSize, scale: displayScale)
+        }
+        CachedImageContent(request: request) { image, finished in
             if let image {
                 success(Image(uiImage: image))
             } else {
-                placeholder(isLoading)
+                placeholder(request != nil && !finished)
             }
-        }
-        .task(id: url) {
-            image = nil
-            guard let url else {
-                isLoading = false
-                return
-            }
-
-            isLoading = true
-            let loadedImage = await ImageLoader.load(
-                url,
-                targetSize: KnowledgeConceptImageLoading.targetSize
-            )
-            guard !Task.isCancelled else { return }
-            image = loadedImage
-            isLoading = false
         }
     }
 }
@@ -72,6 +52,7 @@ struct KnowledgeConceptDeck: View {
         if let first = concepts.first {
             let index = concepts.firstIndex { $0.id == selectedID } ?? 0
             let concept = concepts[index]
+            let nextCoverURL = concepts.indices.contains(index + 1) ? concepts[index + 1].coverURL : nil
             VStack(alignment: .leading, spacing: 12) {
                 ScrollView(.horizontal) {
                     LazyHStack(spacing: 12) {
@@ -141,6 +122,9 @@ struct KnowledgeConceptDeck: View {
             }
             .onAppear {
                 if selectedID == nil { selectedID = first.id }
+            }
+            .task(id: nextCoverURL, priority: .utility) {
+                await KnowledgeConceptImageLoading.prefetch(nextCoverURL)
             }
         }
     }

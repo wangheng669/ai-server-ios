@@ -84,11 +84,6 @@ final class MarketStore {
         }
     }
 
-    func resumeUpdates() async {
-        realtime.reconnect()
-        await refresh(force: false)
-    }
-
     func refresh(force: Bool = true) async {
         await startDashboardRefresh(force: force)?.value
     }
@@ -157,9 +152,7 @@ final class MarketStore {
         do {
             var value = try await service.dashboard(refresh: force)
             guard !Task.isCancelled else { return }
-            for update in latestRealtimeUpdates.values {
-                value.merge(update)
-            }
+            value.merge(latestRealtimeUpdates)
             dashboardQuotesBySymbol = Self.quoteIndex(for: value)
             dashboard = value
             lastSnapshotRefreshAt = Date()
@@ -296,11 +289,7 @@ final class MarketStore {
         do {
             var value = try await service.indexConstituents(symbol: symbol, refresh: force)
             try Task.checkCancellation()
-            for constituent in value.items {
-                if let update = latestRealtimeUpdates[constituent.quote.symbol] {
-                    value.merge(update)
-                }
-            }
+            value.merge(latestRealtimeUpdates)
             indexConstituents[symbol] = value
             rebuildConstituentIndex()
             constituentErrors[symbol] = nil
@@ -420,7 +409,7 @@ final class MarketStore {
         let issues = dashboard.symbolHealth.filter { health in
             health.status == .missing ||
                 (health.status == .stale && health.lastSessionTrade == nil &&
-                 dashboard.quote(symbol: health.symbol)?.stale != false)
+                 dashboardQuotesBySymbol[health.symbol]?.stale != false)
         }
         let unavailableSymbols = Set(issues.compactMap { health in
             dashboard.unavailableMetric(symbol: health.symbol) == nil ? nil : health.symbol
@@ -477,12 +466,6 @@ final class MarketStore {
         }
     }
 
-    private func mergeConstituent(_ update: MarketQuoteUpdate) {
-        for key in indexConstituents.keys {
-            indexConstituents[key]?.merge(update)
-        }
-    }
-
     private func loadCacheIfNeeded() async {
         let task = cacheLoadTask ?? Task { await restoreCache() }
         cacheLoadTask = task
@@ -502,15 +485,12 @@ final class MarketStore {
 
     private func enqueueRealtimeUpdate(_ update: MarketQuoteUpdate) {
         lastRealtimeMessageAt = Date()
-        guard marketRealtimeUpdateIsCurrent(
-            update,
-            current: quote(symbol: update.symbol),
-            cached: latestRealtimeUpdates[update.symbol]
-        ) else { return }
+        guard marketRealtimeUpdateIsCurrent(update, current: nil, cached: latestRealtimeUpdates[update.symbol]) else { return }
+        let current = quote(symbol: update.symbol)
         let incomingSession = MarketTradingSession(rawValue: update.marketSession)
         if incomingSession != .unknown,
-           let currentSession = quote(symbol: update.symbol)?.tradingSession,
-           currentSession != incomingSession {
+           let currentSession = current?.tradingSession,
+           currentSession != incomingSession, marketRealtimeUpdateIsCurrent(update, current: current) {
             lastSnapshotRefreshAt = nil
         }
         latestRealtimeUpdates[update.symbol] = update
@@ -530,23 +510,28 @@ final class MarketStore {
             pendingRealtimeUpdates.removeAll()
             return
         }
-        let updates = pendingRealtimeUpdates.values
+        let updates = pendingRealtimeUpdates
         pendingRealtimeUpdates.removeAll(keepingCapacity: true)
         guard !isShowingCachedSnapshot else { return }
-        for update in updates {
-            dashboard.merge(update)
-            mergeConstituent(update)
-            if let current = dashboardQuotesBySymbol[update.symbol],
-               marketRealtimeUpdateIsCurrent(update, current: current) {
-                dashboardQuotesBySymbol[update.symbol] = update.merging(into: current)
+        if updates.keys.contains(where: { dashboardQuotesBySymbol[$0] != nil }), dashboard.merge(updates) {
+            for (symbol, update) in updates {
+                if let current = dashboardQuotesBySymbol[symbol], let quote = update.mergingIfCurrent(into: current) {
+                    dashboardQuotesBySymbol[symbol] = quote
+                }
             }
-            if var constituent = constituentsBySymbol[update.symbol],
-               marketRealtimeUpdateIsCurrent(update, current: constituent.quote) {
-                constituent.quote = update.merging(into: constituent.quote)
-                constituentsBySymbol[update.symbol] = constituent
+            self.dashboard = dashboard
+        }
+        guard updates.keys.contains(where: { constituentsBySymbol[$0] != nil }) else { return }
+        for (key, existing) in indexConstituents {
+            var group = existing
+            if group.merge(updates) { indexConstituents[key] = group }
+        }
+        for (symbol, update) in updates {
+            if var constituent = constituentsBySymbol[symbol], let quote = update.mergingIfCurrent(into: constituent.quote) {
+                constituent.quote = quote
+                constituentsBySymbol[symbol] = constituent
             }
         }
-        self.dashboard = dashboard
     }
 
     private static func quoteIndex(for dashboard: MarketDashboard) -> [String: MarketQuote] {

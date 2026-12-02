@@ -16,7 +16,6 @@ enum RSSDetailSummaryPolicy {
 }
 
 struct PostDetailView: View {
-    @ObservedObject private var verificationStore = XAuthorVerificationStore.shared
     private let onClose: () -> Void
     private let prefersFullOriginal: Bool
     private let loadsStoredDetail: Bool
@@ -2257,9 +2256,12 @@ struct PostDetailView: View {
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
                     Text(xDetailAuthorName).font(.system(size: 16, weight: .bold)).lineLimit(1)
-                    if xDetailAuthorIsVerified {
-                        Image(systemName: "checkmark.seal.fill").font(.caption).foregroundStyle(.blue)
-                    }
+                    XAuthorVerificationBadge(
+                        handle: xDetailAuthorHandle,
+                        reported: xLiveDetail?.author?.verified ?? post.user?.verified
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.blue)
                 }
                 if let handle = xDetailAuthorHandle {
                     Text(handle).font(.system(size: 14)).foregroundStyle(.secondary)
@@ -2286,10 +2288,6 @@ struct PostDetailView: View {
 
     private var xDetailAuthorAvatarURL: URL? {
         xLiveDetail?.author?.profileImageURL.flatMap(MediaURL.image) ?? post.avatarURL
-    }
-
-    private var xDetailAuthorIsVerified: Bool {
-        verificationStore.isVerified(handle: xDetailAuthorHandle, reported: xLiveDetail?.author?.verified ?? post.user?.verified)
     }
 
     private func xStyledParagraph(_ paragraph: String) -> AttributedString {
@@ -2600,7 +2598,7 @@ struct PostDetailView: View {
         }
         if post.sourceName == "X", let tweetID = post.xTweetID {
             if let liveDetail = try? await client.fetchXTweetDetail(tweetID: tweetID) {
-                verificationStore.recordLive(handle: liveDetail.author?.screenName, verified: liveDetail.author?.verified)
+                XAuthorVerificationStore.shared.recordLive(handle: liveDetail.author?.screenName, verified: liveDetail.author?.verified)
                 xLiveDetail = liveDetail
                 if prefersFullOriginal,
                    XPostTextFormatter.shouldPreferFullOriginal(

@@ -92,7 +92,7 @@ struct LearningView: View {
                let topic = store.catalog?.sections
                 .flatMap(\.topics)
                 .first(where: { $0.title.contains("市盈率") }) {
-                let milestones = LearningMilestone.plan(from: store.catalog?.stockTopics ?? [])
+                let milestones = store.milestones
                 if let index = milestones.firstIndex(where: { $0.topic.id == topic.id }) {
                     selectedRoute = route(for: milestones[index], at: index, total: milestones.count)
                 } else {
@@ -109,20 +109,13 @@ struct LearningView: View {
             guard rootTabIsActive else { return }
             await readingReminder.restore()
         }
-        .task(id: conceptImagePrefetchKey) {
-            guard rootTabIsActive,
-                  let concepts = store.conceptLibrary?.concepts else {
-                return
-            }
-            await KnowledgeConceptImageLoading.prefetch(Array(concepts.prefix(3)))
+        .task(id: firstConceptCoverURL, priority: .utility) {
+            await KnowledgeConceptImageLoading.prefetch(firstConceptCoverURL)
         }
     }
 
-    private var conceptImagePrefetchKey: String {
-        let imageURLs = store.conceptLibrary?.concepts.prefix(3).compactMap {
-            $0.coverURL?.absoluteString
-        } ?? []
-        return "\(rootTabIsActive)-\(imageURLs.joined(separator: "|"))"
+    private var firstConceptCoverURL: URL? {
+        rootTabIsActive ? store.conceptLibrary?.concepts.first?.coverURL : nil
     }
 
     private var knowledgeHome: some View {
@@ -159,7 +152,7 @@ struct LearningView: View {
     }
 
     private var investmentOverview: some View {
-        let milestones = LearningMilestone.plan(from: store.catalog?.stockTopics ?? [])
+        let milestones = store.milestones
         let completed = progressStore.completedCount(in: milestones.map(\.topic))
         let index = milestones.firstIndex { !progressStore.isCompleted($0.topic.id) }
             ?? milestones.indices.last
@@ -413,7 +406,7 @@ struct LearningView: View {
             .appSheet(isPresented: ideologyPersonIsPresented) {
                 PersonDetailSheet(
                     selectedPerson: $selectedIdeologyPerson,
-                    people: ideologyPeople,
+                    orderedPeople: peopleStore.directory.orderedByActivity.filter { $0.topic == .ideology },
                     onClose: { selectedIdeologyPerson = nil }
                 )
                 .appPresentationDetents([.large])
@@ -459,7 +452,7 @@ struct LearningView: View {
 
     @ViewBuilder
     private var investmentContent: some View {
-        let milestones = LearningMilestone.plan(from: store.catalog?.stockTopics ?? [])
+        let milestones = store.milestones
         if store.catalog != nil {
             if store.errorMessage != nil {
                 Label("学习路径更新失败", systemImage: "clock.arrow.circlepath")
