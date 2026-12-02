@@ -71,8 +71,6 @@ extension MarketQuote {
 struct StockSessionPriceCell: View {
     let column: StockSessionQuotes.Column
     let symbol: String
-    var muted: Color = .secondary
-    var showsTitle = false
 
     var body: some View {
         let quote = column.price
@@ -83,35 +81,37 @@ struct StockSessionPriceCell: View {
         } ?? column.emptyLabel
         let percent = quote?.percent
         let percentLabel = quote.map { $0.percent.map(marketFormattedChangePercent) ?? "涨跌暂缺" }
-        let tint: Color = percent.map { $0 > 0 ? InvestmentDesign.gain : $0 < 0 ? InvestmentDesign.loss : muted } ?? muted
-        return VStack(alignment: showsTitle ? .leading : .trailing, spacing: showsTitle ? 4 : 2) {
-            if showsTitle {
-                Text(column.title).font(.caption.weight(.medium)).foregroundStyle(muted)
+        let tint: Color = percent.map { $0 > 0 ? InvestmentDesign.gain : $0 < 0 ? InvestmentDesign.loss : .secondary } ?? .secondary
+        let isActive = column.highlighted && quote?.isDelayed != true
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                if isActive {
+                    Circle().fill(ResearchDesign.accent).frame(width: 5, height: 5)
+                }
+                Text(column.title)
+                    .font(.caption.weight(isActive ? .semibold : .medium))
+                    .foregroundStyle(isActive ? ResearchDesign.accent : .secondary)
             }
             Text(price)
-                .font(quote == nil ? .caption2 : (showsTitle ? .title3.weight(.semibold) : .subheadline.weight(.semibold)))
-                .foregroundStyle(quote == nil ? muted : .primary)
+                .font(quote == nil ? .caption : .title3.weight(.semibold))
+                .foregroundStyle(quote == nil ? .secondary : .primary)
             if let percentLabel {
                 Text(percentLabel)
                     .font(.caption2.weight(.medium)).foregroundStyle(tint)
             }
             if !detail.isEmpty {
-                Text(detail).font(showsTitle ? .caption2 : .system(size: 9)).foregroundStyle(muted)
+                Text(detail)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
             }
         }
         .monospacedDigit()
         .lineLimit(1)
-        .minimumScaleFactor(0.72)
-        .padding(.vertical, showsTitle ? 8 : 4)
-        .padding(.horizontal, showsTitle ? 9 : 4)
-        .frame(maxWidth: .infinity, alignment: showsTitle ? .leading : .trailing)
-        .background {
-            if column.highlighted && quote?.isDelayed != true {
-                RoundedRectangle(cornerRadius: 6).fill(InvestmentDesign.accent.opacity(0.08))
-            }
-        }
+        .minimumScaleFactor(0.8)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel([column.title, price, percentLabel,
+        .accessibilityLabel([column.title, isActive ? "当前时段" : nil, price, percentLabel,
                              quote?.isDelayed == true ? "延迟" : nil, time].compactMap { $0 }.joined(separator: "，"))
     }
 }
