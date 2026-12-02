@@ -297,15 +297,28 @@ struct ResearchHomeView: View {
     }
 
     private var industries: some View {
+        let market = store.dashboard?.ashareOverview
+        let industry = store.ashareIndustryQuotes
+        let showsCachedMarket = store.isShowingCachedSnapshot || store.errorMessage != nil
         VStack(spacing: 8) {
-            sectionHeading("A 股行业表现", trailing: "全部行业", status: "申万一级行业") {
+            ResearchBreadthTable(rows: [
+                ResearchBreadthRow(
+                    title: "全 A 股",
+                    breadth: market?.breadth,
+                    unit: "家",
+                    emptyLabel: isLoadingMarket || store.isRetrying ? "加载中" : "暂无数据",
+                    status: market?.stale == true ? "行情已过期" : showsCachedMarket ? "缓存行情" : nil
+                ),
+                ResearchBreadthRow(
+                    title: "申万行业",
+                    breadth: industry?.breadth,
+                    unit: "个",
+                    emptyLabel: industry == nil && !store.industryQuotesUnavailable ? "加载中" : "暂无数据"
+                ),
+            ])
+            sectionHeading("申万一级行业", trailing: "全部行业") {
                 presentedTopic = .industryQuotes
             }
-            ResearchAShareBreadth(
-                overview: store.dashboard?.ashareOverview,
-                isCached: store.isShowingCachedSnapshot || store.errorMessage != nil,
-                isLoading: isLoadingMarket || store.isRetrying
-            )
             ResearchIndustryPerformance(store: store)
         }
     }
@@ -663,184 +676,233 @@ private struct ResearchGlobalMarketSnapshot: View {
     }
 }
 
-private struct ResearchAShareBreadth: View {
-    let overview: MarketAShareOverview?
-    let isCached: Bool
-    let isLoading: Bool
+private struct ResearchBreadthRow: Identifiable {
+    let title: String
+    let breadth: MarketBreadth?
+    let unit: String
+    let emptyLabel: String
+    var status: String?
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("全 A 股涨跌")
-                .font(.subheadline.weight(.semibold))
-                .accessibilityAddTraits(.isHeader)
+    var id: String { title }
 
-            if let overview, overview.breadth.total > 0 {
-                let breadth = overview.breadth
-                let classified = breadth.up + breadth.flat + breadth.down
-
-                ViewThatFits(in: .horizontal) {
-                    HStack {
-                        count("上涨", breadth.up, color: InvestmentDesign.gain)
-                        Spacer(minLength: 8)
-                        count("平盘", breadth.flat, color: .secondary)
-                        Spacer(minLength: 8)
-                        count("下跌", breadth.down, color: InvestmentDesign.loss)
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        count("上涨", breadth.up, color: InvestmentDesign.gain)
-                        count("平盘", breadth.flat, color: .secondary)
-                        count("下跌", breadth.down, color: InvestmentDesign.loss)
-                    }
-                }
-                if classified > 0 {
-                    MarketBreadthComposition(up: breadth.up, down: breadth.down, flat: breadth.flat, total: classified)
-                }
-                if classified < breadth.total {
-                    caption("涨跌幅暂缺 \((breadth.total - classified).formatted()) 家")
-                }
-                if overview.stale == true || isCached {
-                    caption(overview.stale == true ? "行情已过期" : "缓存行情")
-                }
-            } else {
-                caption(isLoading ? "正在加载涨跌家数" : "暂无全 A 股涨跌数据")
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .researchPanel(fill: ResearchDesign.fill)
-        .accessibilityElement(children: .combine)
+    var classifiedCount: Int {
+        guard let breadth else { return 0 }
+        return breadth.up + breadth.flat + breadth.down
     }
 
-    private func count(_ title: String, _ value: Int, color: Color) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 4) {
-            Text(title).foregroundStyle(.secondary)
-            Text("\(value.formatted()) 家")
-                .fontWeight(.semibold)
-                .monospacedDigit()
-                .foregroundStyle(color)
+    var notes: [String] {
+        var notes = [status].compactMap { $0 }
+        if let breadth, breadth.total > classifiedCount {
+            notes.append("涨跌幅暂缺 \((breadth.total - classifiedCount).formatted()) \(unit)")
         }
-        .font(.footnote)
-        .fixedSize(horizontal: true, vertical: false)
+        return notes
+    }
+}
+
+private enum ResearchBreadthDirection: String, CaseIterable {
+    case up = "上涨"
+    case flat = "平盘"
+    case down = "下跌"
+
+    var tint: Color {
+        switch self {
+        case .up: InvestmentDesign.gain
+        case .flat: .secondary
+        case .down: InvestmentDesign.loss
+        }
+    }
+
+    func count(in breadth: MarketBreadth) -> Int {
+        switch self {
+        case .up: breadth.up
+        case .flat: breadth.flat
+        case .down: breadth.down
+        }
+    }
+}
+
+private struct ResearchBreadthTable: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let rows: [ResearchBreadthRow]
+
+    var body: some View {
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                stacked
+            } else {
+                table
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .researchPanel(fill: ResearchDesign.fill)
+    }
+
+    private var table: some View {
+        Grid(alignment: .trailing, horizontalSpacing: 8, verticalSpacing: 6) {
+            GridRow {
+                Text("范围")
+                    .gridColumnAlignment(.leading)
+                ForEach(ResearchBreadthDirection.allCases, id: \.self) { direction in
+                    Text(direction.rawValue)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(ResearchStyle.muted)
+            .accessibilityHidden(true)
+
+            ForEach(rows) { row in
+                GridRow {
+                    Text(row.title)
+                        .font(.footnote.weight(.semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    if let breadth = row.breadth, row.classifiedCount > 0 {
+                        ForEach(ResearchBreadthDirection.allCases, id: \.self) { direction in
+                            count(direction, breadth: breadth, unit: row.unit)
+                        }
+                    } else {
+                        caption(row.emptyLabel)
+                            .gridCellColumns(3)
+                            .gridCellAnchor(.trailing)
+                    }
+                }
+
+                details(row)
+                    .gridCellUnsizedAxes(.horizontal)
+
+                if row.id != rows.last?.id {
+                    ResearchDesign.line.frame(height: 1)
+                        .gridCellUnsizedAxes(.horizontal)
+                        .accessibilityHidden(true)
+                }
+            }
+        }
+    }
+
+    private var stacked: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(rows) { row in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(row.title)
+                        .font(.footnote.weight(.semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    if let breadth = row.breadth, row.classifiedCount > 0 {
+                        ForEach(ResearchBreadthDirection.allCases, id: \.self) { direction in
+                            LabeledContent {
+                                count(direction, breadth: breadth, unit: row.unit)
+                                    .accessibilityLabel("\(direction.count(in: breadth).formatted()) \(row.unit)")
+                            } label: {
+                                Text(direction.rawValue)
+                                    .font(.footnote)
+                            }
+                        }
+                    } else {
+                        caption(row.emptyLabel)
+                    }
+                    details(row)
+                }
+                if row.id != rows.last?.id {
+                    Divider()
+                }
+            }
+        }
+    }
+
+    private func details(_ row: ResearchBreadthRow) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let breadth = row.breadth, row.classifiedCount > 0 {
+                MarketBreadthComposition(up: breadth.up, down: breadth.down, flat: breadth.flat, total: row.classifiedCount)
+            }
+            if !row.notes.isEmpty {
+                caption(row.notes.joined(separator: " · "))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func count(_ direction: ResearchBreadthDirection, breadth: MarketBreadth, unit: String) -> some View {
+        let value = direction.count(in: breadth).formatted()
+        return Text(value)
+            .font(.subheadline.weight(.semibold).monospacedDigit())
+            .foregroundStyle(direction.tint)
+            .accessibilityLabel("\(direction.rawValue) \(value) \(unit)")
     }
 
     private func caption(_ text: String) -> some View {
         Text(text)
             .font(.caption)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(ResearchStyle.muted)
+    }
+}
+
+private extension MarketAShareIndustryQuotes {
+    var breadth: MarketBreadth {
+        let changes = quotes.compactMap(\.changePercent)
+        let up = changes.count(where: { $0 > 0 })
+        let down = changes.count(where: { $0 < 0 })
+        return MarketBreadth(up: up, down: down, flat: changes.count - up - down, total: quotes.count)
     }
 }
 
 private struct ResearchIndustryPerformance: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let store: MarketStore
 
     var body: some View {
         if let snapshot = store.ashareIndustryQuotes {
             let quotes = snapshot.rankedQuotes
-            let leaders = quotes.filter { ($0.changePercent ?? 0) > 0 }.prefix(2)
-            let laggards = quotes.reversed().filter { ($0.changePercent ?? 0) < 0 }.prefix(2)
-            let unchanged = quotes.filter { $0.changePercent == 0 }.prefix(4)
-            let scale = max(1, (Array(leaders) + laggards).compactMap(\.changePercent).map(abs).max() ?? 0)
-            let changes = quotes.compactMap(\.changePercent)
+            let leaders = quotes.prefix(while: { ($0.changePercent ?? 0) > 0 }).prefix(3)
+            let laggards = quotes.prefix(snapshot.availableCount).reversed()
+                .prefix(while: { ($0.changePercent ?? 0) < 0 }).prefix(3)
+            let unchanged = quotes.filter { $0.changePercent == 0 }.prefix(3)
+            let layout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+                : AnyLayout(HStackLayout(alignment: .top, spacing: 16))
 
-            VStack(alignment: .leading, spacing: 10) {
-                if !changes.isEmpty {
-                    IndustryMarketBreadth(changes: changes)
-                }
-                if !leaders.isEmpty {
-                    quoteGroup("领涨行业", quotes: leaders, scale: scale, tint: InvestmentDesign.gain)
-                }
-                if !laggards.isEmpty {
-                    quoteGroup("领跌行业", quotes: laggards, scale: scale, tint: InvestmentDesign.loss)
-                }
-                if leaders.isEmpty && laggards.isEmpty {
-                    if unchanged.isEmpty {
-                        Text("行业涨跌幅暂缺")
-                            .font(.footnote)
-                            .foregroundStyle(ResearchStyle.muted)
-                            .padding(14)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .researchPanel()
-                    } else {
-                        quoteGroup("平盘行业", quotes: unchanged, scale: scale, tint: ResearchStyle.muted)
+            VStack(alignment: .leading, spacing: 8) {
+                if snapshot.availableCount > 0 {
+                    layout {
+                        if leaders.isEmpty && laggards.isEmpty {
+                            quoteGroup("平盘", quotes: unchanged, tint: ResearchStyle.muted)
+                        } else {
+                            if !leaders.isEmpty {
+                                quoteGroup("领涨", quotes: leaders, tint: InvestmentDesign.gain)
+                            }
+                            if !laggards.isEmpty {
+                                quoteGroup("领跌", quotes: laggards, tint: InvestmentDesign.loss)
+                            }
+                        }
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .researchPanel()
                 }
                 ResearchIndustryQuoteCaption(snapshot: snapshot)
-                    .padding(.top, 2)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             ResearchIndustryQuoteStatus(store: store)
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 12)
                 .researchPanel()
         }
     }
 
     private func quoteGroup(
-        _ title: String, quotes: ArraySlice<MarketAShareIndustryQuote>, scale: Double, tint: Color
+        _ title: String, quotes: some RandomAccessCollection<MarketAShareIndustryQuote>, tint: Color
     ) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(title)
-                .font(.subheadline.weight(.semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(tint)
                 .accessibilityAddTraits(.isHeader)
-                .padding(.vertical, 9)
+                .padding(.bottom, 5)
             ForEach(quotes) { quote in
                 ResearchDesign.line.frame(height: 1)
-                ResearchIndustryQuoteRow(quote: quote, scale: scale)
-                    .frame(minHeight: 43)
+                ResearchIndustryQuoteRow(quote: quote)
             }
         }
-        .padding(.horizontal, 14)
-        .researchPanel()
-    }
-}
-
-private struct IndustryMarketBreadth: View {
-    let changes: [Double]
-
-    var body: some View {
-        let up = changes.filter { $0 > 0 }.count
-        let flat = changes.filter { $0 == 0 }.count
-        let down = changes.filter { $0 < 0 }.count
-
-        VStack(alignment: .leading, spacing: 9) {
-            Text("行业涨跌")
-                .font(.subheadline.weight(.semibold))
-                .accessibilityAddTraits(.isHeader)
-            ViewThatFits(in: .horizontal) {
-                HStack {
-                    count("上涨", up)
-                    Spacer(minLength: 12)
-                    count("平盘", flat)
-                    Spacer(minLength: 12)
-                    count("下跌", down)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    count("上涨", up)
-                    count("平盘", flat)
-                    count("下跌", down)
-                }
-            }
-            GeometryReader { geometry in
-                let unit = geometry.size.width / CGFloat(changes.count)
-                HStack(spacing: 0) {
-                    InvestmentDesign.gain.frame(width: unit * CGFloat(up))
-                    Color.secondary.opacity(0.35).frame(width: unit * CGFloat(flat))
-                    InvestmentDesign.loss.frame(width: unit * CGFloat(down))
-                }
-                .clipShape(Capsule())
-            }
-            .frame(height: 5)
-            .accessibilityHidden(true)
-        }
-        .padding(14)
-        .researchPanel(fill: ResearchDesign.fill)
-        .accessibilityElement(children: .combine)
-    }
-
-    private func count(_ title: String, _ value: Int) -> some View {
-        Text("\(title) \(value)")
-            .font(.footnote.weight(.semibold).monospacedDigit())
-            .fixedSize(horizontal: true, vertical: false)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -855,10 +917,11 @@ private struct ResearchIndustryRanking: View {
                 let rankedWithChange = ranked.prefix(snapshot.availableCount)
                 let quotes = gainFirst ? ranked : Array(rankedWithChange.reversed()) + ranked.dropFirst(snapshot.availableCount)
                 VStack(alignment: .leading, spacing: 10) {
-                    let changes = ranked.compactMap(\.changePercent)
-                    if !changes.isEmpty {
-                        IndustryMarketBreadth(changes: changes)
-                    }
+                    ResearchBreadthTable(rows: [
+                        ResearchBreadthRow(
+                            title: "申万行业", breadth: snapshot.breadth, unit: "个", emptyLabel: "暂无数据"
+                        ),
+                    ])
                     Picker("排序", selection: $gainFirst) {
                         Text("涨幅优先").tag(true)
                         Text("跌幅优先").tag(false)
@@ -897,10 +960,8 @@ private struct ResearchIndustryQuoteCaption: View {
                                       locale: Locale(identifier: "zh_CN"),
                                       timeZone: TimeZone(identifier: "Asia/Shanghai") ?? .gmt)
         VStack(alignment: .leading, spacing: 3) {
-            Text("\(snapshot.source) · 采集于 \(snapshot.collectionTime.formatted(format))（北京时间）")
-            if snapshot.availableCount < snapshot.quotes.count {
-                Text("涨跌幅暂缺 \(snapshot.quotes.count - snapshot.availableCount) 个行业")
-            }
+            Text("\(snapshot.source) · \(snapshot.collectionTime.formatted(format))（北京时间）")
+            Text("涨跌幅覆盖 \(snapshot.availableCount)/\(snapshot.quotes.count) 个行业")
         }
         .font(.caption)
         .foregroundStyle(ResearchStyle.muted)
@@ -934,29 +995,26 @@ private struct ResearchIndustryQuoteStatus: View {
 private struct ResearchIndustryQuoteRow: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let quote: MarketAShareIndustryQuote
-    var scale: Double? = nil
     var showsPrice = false
 
     var body: some View {
         let layout = dynamicTypeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
-            : AnyLayout(HStackLayout(spacing: 10))
+            : AnyLayout(HStackLayout(spacing: showsPrice ? 10 : 6))
         let change = quote.changePercent ?? 0
         let tint = change > 0 ? InvestmentDesign.gain : change < 0 ? InvestmentDesign.loss : ResearchStyle.muted
 
         layout {
             VStack(alignment: .leading, spacing: 3) {
-                Text(quote.name).font(.subheadline.weight(.semibold))
+                Text(quote.name)
+                    .font(showsPrice ? .subheadline.weight(.semibold) : .footnote)
+                    .fixedSize(horizontal: false, vertical: true)
                 if showsPrice {
                     Text(quote.code).font(.caption.monospaced()).foregroundStyle(ResearchStyle.muted)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if let scale, !dynamicTypeSize.isAccessibilitySize {
-                ResearchIndustryChangeBar(change: change, scale: scale, tint: tint)
-                    .frame(width: 62, height: 14)
-            }
             if showsPrice, let price = quote.price {
                 Text(price.formatted(.number.precision(.fractionLength(2))))
                     .font(.footnote.monospacedDigit())
@@ -966,40 +1024,14 @@ private struct ResearchIndustryQuoteRow: View {
             Text(quote.changePercent.map {
                 ($0 / 100).formatted(.percent.precision(.fractionLength(2)).sign(strategy: .always(includingZero: false)))
             } ?? "涨跌幅暂缺")
-                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .font((showsPrice ? Font.subheadline : .footnote).weight(.semibold).monospacedDigit())
                 .foregroundStyle(tint)
-                .frame(minWidth: dynamicTypeSize.isAccessibilitySize ? nil : 74, alignment: .trailing)
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(minWidth: showsPrice && !dynamicTypeSize.isAccessibilitySize ? 74 : nil, alignment: .trailing)
         }
-        .padding(.vertical, 7)
+        .padding(.vertical, showsPrice ? 7 : 6)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("research-sector-\(quote.code)")
-    }
-}
-
-private struct ResearchIndustryChangeBar: View {
-    let change: Double
-    let scale: Double
-    let tint: Color
-
-    var body: some View {
-        GeometryReader { geometry in
-            let halfWidth = geometry.size.width / 2
-            let width = halfWidth * CGFloat(abs(change) / scale)
-            ZStack {
-                Capsule()
-                    .fill(ResearchDesign.fill)
-                    .frame(height: 6)
-                Rectangle()
-                    .fill(ResearchStyle.muted.opacity(0.35))
-                    .frame(width: 1)
-                Capsule()
-                    .fill(tint)
-                    .frame(width: width, height: 6)
-                    .offset(x: change < 0 ? -width / 2 : width / 2)
-            }
-            .frame(width: geometry.size.width, height: geometry.size.height)
-        }
-        .accessibilityHidden(true)
     }
 }
 
