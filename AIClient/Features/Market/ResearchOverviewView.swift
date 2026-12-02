@@ -846,38 +846,12 @@ private extension MarketAShareIndustryQuotes {
 }
 
 private struct ResearchIndustryPerformance: View {
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let store: MarketStore
 
     var body: some View {
         if let snapshot = store.ashareIndustryQuotes {
-            let quotes = snapshot.rankedQuotes
-            let leaders = quotes.prefix(while: { ($0.changePercent ?? 0) > 0 }).prefix(3)
-            let laggards = quotes.prefix(snapshot.availableCount).reversed()
-                .prefix(while: { ($0.changePercent ?? 0) < 0 }).prefix(3)
-            let unchanged = quotes.filter { $0.changePercent == 0 }.prefix(3)
-            let layout = dynamicTypeSize.isAccessibilitySize
-                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
-                : AnyLayout(HStackLayout(alignment: .top, spacing: 16))
-
             VStack(alignment: .leading, spacing: 8) {
-                if snapshot.availableCount > 0 {
-                    layout {
-                        if leaders.isEmpty && laggards.isEmpty {
-                            quoteGroup("平盘", quotes: unchanged, tint: ResearchStyle.muted)
-                        } else {
-                            if !leaders.isEmpty {
-                                quoteGroup("领涨", quotes: leaders, tint: InvestmentDesign.gain)
-                            }
-                            if !laggards.isEmpty {
-                                quoteGroup("领跌", quotes: laggards, tint: InvestmentDesign.loss)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .researchPanel()
-                }
+                ResearchIndustryTreemap(snapshot: snapshot)
                 ResearchIndustryQuoteCaption(snapshot: snapshot)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -887,22 +861,154 @@ private struct ResearchIndustryPerformance: View {
                 .researchPanel()
         }
     }
+}
 
-    private func quoteGroup(
-        _ title: String, quotes: some RandomAccessCollection<MarketAShareIndustryQuote>, tint: Color
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(tint)
-                .accessibilityAddTraits(.isHeader)
-                .padding(.bottom, 5)
-            ForEach(quotes) { quote in
-                ResearchDesign.line.frame(height: 1)
-                ResearchIndustryQuoteRow(quote: quote)
+private struct ResearchIndustryTreemap: View {
+    let snapshot: MarketAShareIndustryQuotes
+    @State private var selectedID: String?
+
+    var body: some View {
+        let entries = snapshot.quotes.compactMap(ResearchIndustryTreemapEntry.init).sorted { first, second in
+            first.weight == second.weight ? first.id < second.id : first.weight > second.weight
+        }
+        let selected = entries.first(where: { $0.id == selectedID }) ?? entries.first
+
+        VStack(alignment: .leading, spacing: 8) {
+            if let selected {
+                Text("红涨 · 绿跌 · 面积按涨跌幅绝对值")
+                    .font(.caption)
+                    .foregroundStyle(ResearchStyle.muted)
+                GeometryReader { geometry in
+                    ZStack(alignment: .topLeading) {
+                        ForEach(ResearchIndustryTreemapLayout.tiles(for: entries, size: geometry.size)) { tile in
+                            tileButton(tile, isSelected: tile.id == selected.id)
+                        }
+                    }
+                }
+                .frame(height: 264)
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("申万行业热力图")
+                .accessibilityIdentifier("research-industry-treemap")
+
+                ResearchIndustryQuoteRow(quote: selected.quote)
+            } else {
+                Text(snapshot.availableCount == 0 ? "暂无行业涨跌幅" : "有报价的行业均为平盘")
+                    .font(.footnote)
+                    .foregroundStyle(ResearchStyle.muted)
             }
         }
+        .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .researchPanel()
+    }
+
+    private func tileButton(_ tile: ResearchIndustryTreemapLayout.Tile, isSelected: Bool) -> some View {
+        let quote = tile.entry.quote
+        let rect = tile.rect
+        let inset = min(1, min(rect.width, rect.height) / 8)
+        return Button {
+            selectedID = tile.id
+        } label: {
+            ViewThatFits {
+                VStack(spacing: 2) {
+                    Text(quote.name)
+                        .font(.caption.weight(.semibold))
+                        .fixedSize()
+                    Text(quote.industryChangeLabel)
+                        .font(.caption2.monospacedDigit())
+                        .fixedSize()
+                }
+                .padding(3)
+                Text(quote.name)
+                    .font(.caption2.weight(.semibold))
+                    .fixedSize()
+                    .padding(2)
+                Color.clear.frame(width: 0, height: 0)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .foregroundStyle(.primary)
+            .background(quote.industryChangeTint.opacity(isSelected ? 0.33 : 0.20))
+            .overlay {
+                if isSelected {
+                    Rectangle()
+                        .strokeBorder(quote.industryChangeTint, lineWidth: 2)
+                }
+            }
+            .clipped()
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .frame(width: rect.width - 2 * inset, height: rect.height - 2 * inset)
+        .position(x: rect.midX, y: rect.midY)
+        .accessibilityLabel("\(quote.name)，\(quote.industryChangeLabel)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+private struct ResearchIndustryTreemapEntry: Identifiable {
+    let quote: MarketAShareIndustryQuote
+    let weight: CGFloat
+
+    var id: String { quote.id }
+
+    init?(_ quote: MarketAShareIndustryQuote) {
+        guard let change = quote.changePercent, change.isFinite, change != 0 else { return nil }
+        self.quote = quote
+        weight = CGFloat(abs(change))
+    }
+}
+
+private enum ResearchIndustryTreemapLayout {
+    struct Tile: Identifiable {
+        let entry: ResearchIndustryTreemapEntry
+        let rect: CGRect
+
+        var id: String { entry.id }
+    }
+
+    static func tiles(for entries: [ResearchIndustryTreemapEntry], size: CGSize) -> [Tile] {
+        guard size.width > 0, size.height > 0 else { return [] }
+        var tiles: [Tile] = []
+        place(entries[...], in: CGRect(origin: .zero, size: size), into: &tiles)
+        return tiles
+    }
+
+    private static func place(
+        _ entries: ArraySlice<ResearchIndustryTreemapEntry>, in rect: CGRect, into tiles: inout [Tile]
+    ) {
+        guard let first = entries.first else { return }
+        guard entries.count > 1 else {
+            tiles.append(Tile(entry: first, rect: rect))
+            return
+        }
+
+        let total = entries.reduce(CGFloat.zero) { $0 + $1.weight }
+        let half = total / 2
+        var split = entries.startIndex + 1
+        var leadingWeight = first.weight
+        // Choose the split closest to half the weight, then divide the longer side.
+        while split < entries.endIndex - 1 {
+            let candidate = leadingWeight + entries[split].weight
+            guard abs(candidate - half) < abs(leadingWeight - half) else { break }
+            leadingWeight = candidate
+            split += 1
+        }
+
+        let share = leadingWeight / total
+        let leading: CGRect
+        let trailing: CGRect
+        if rect.width >= rect.height {
+            let width = rect.width * share
+            leading = CGRect(x: rect.minX, y: rect.minY, width: width, height: rect.height)
+            trailing = CGRect(x: rect.minX + width, y: rect.minY, width: rect.width - width, height: rect.height)
+        } else {
+            let height = rect.height * share
+            leading = CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: height)
+            trailing = CGRect(x: rect.minX, y: rect.minY + height, width: rect.width, height: rect.height - height)
+        }
+
+        place(entries[..<split], in: leading, into: &tiles)
+        place(entries[split...], in: trailing, into: &tiles)
     }
 }
 
@@ -933,7 +1039,7 @@ private struct ResearchIndustryRanking: View {
                             if quote.id != quotes.first?.id {
                                 ResearchDesign.line.frame(height: 1)
                             }
-                            ResearchIndustryQuoteRow(quote: quote, showsPrice: true)
+                            ResearchIndustryQuoteRow(quote: quote)
                                 .frame(minHeight: 47)
                         }
                     }
@@ -992,44 +1098,51 @@ private struct ResearchIndustryQuoteStatus: View {
     }
 }
 
+private extension MarketAShareIndustryQuote {
+    var industryChangeLabel: String {
+        changePercent.map {
+            ($0 / 100).formatted(.percent.precision(.fractionLength(2)).sign(strategy: .always(includingZero: false)))
+        } ?? "涨跌幅暂缺"
+    }
+
+    var industryChangeTint: Color {
+        guard let changePercent, changePercent != 0 else { return ResearchStyle.muted }
+        return changePercent > 0 ? InvestmentDesign.gain : InvestmentDesign.loss
+    }
+}
+
 private struct ResearchIndustryQuoteRow: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let quote: MarketAShareIndustryQuote
-    var showsPrice = false
 
     var body: some View {
         let layout = dynamicTypeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
-            : AnyLayout(HStackLayout(spacing: showsPrice ? 10 : 6))
-        let change = quote.changePercent ?? 0
-        let tint = change > 0 ? InvestmentDesign.gain : change < 0 ? InvestmentDesign.loss : ResearchStyle.muted
+            : AnyLayout(HStackLayout(spacing: 10))
 
         layout {
             VStack(alignment: .leading, spacing: 3) {
                 Text(quote.name)
-                    .font(showsPrice ? .subheadline.weight(.semibold) : .footnote)
+                    .font(.subheadline.weight(.semibold))
                     .fixedSize(horizontal: false, vertical: true)
-                if showsPrice {
-                    Text(quote.code).font(.caption.monospaced()).foregroundStyle(ResearchStyle.muted)
-                }
+                Text(quote.code).font(.caption.monospaced()).foregroundStyle(ResearchStyle.muted)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if showsPrice, let price = quote.price {
-                Text(price.formatted(.number.precision(.fractionLength(2))))
+            if let price = quote.price {
+                let value = price.formatted(.number.precision(.fractionLength(2)))
+                Text(value)
                     .font(.footnote.monospacedDigit())
                     .accessibilityLabel("指数点位")
-                    .accessibilityValue(price.formatted(.number.precision(.fractionLength(2))))
+                    .accessibilityValue(value)
             }
-            Text(quote.changePercent.map {
-                ($0 / 100).formatted(.percent.precision(.fractionLength(2)).sign(strategy: .always(includingZero: false)))
-            } ?? "涨跌幅暂缺")
-                .font((showsPrice ? Font.subheadline : .footnote).weight(.semibold).monospacedDigit())
-                .foregroundStyle(tint)
+            Text(quote.industryChangeLabel)
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .foregroundStyle(quote.industryChangeTint)
                 .fixedSize(horizontal: true, vertical: false)
-                .frame(minWidth: showsPrice && !dynamicTypeSize.isAccessibilitySize ? 74 : nil, alignment: .trailing)
+                .frame(minWidth: dynamicTypeSize.isAccessibilitySize ? nil : 74, alignment: .trailing)
         }
-        .padding(.vertical, showsPrice ? 7 : 6)
+        .padding(.vertical, 7)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("research-sector-\(quote.code)")
     }
