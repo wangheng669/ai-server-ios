@@ -587,12 +587,10 @@ enum PeopleRelationshipPlanner {
     static func clusters(
         around center: SpecialPerson,
         allPeople: [SpecialPerson],
-        maximumClusters: Int = 5
+        peopleByID: [String: SpecialPerson],
+        maximumClusters: Int
     ) -> [PeopleRelationshipCluster] {
         guard maximumClusters > 0 else { return [] }
-        let peopleByID = allPeople.reduce(into: [String: SpecialPerson]()) { result, person in
-            result[person.id] = person
-        }
         var membersByID: [String: PeopleRelationshipMember] = [:]
 
         for related in center.relatedPeople {

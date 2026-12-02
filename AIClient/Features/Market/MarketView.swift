@@ -171,8 +171,8 @@ struct MarketView: View {
                 .appPresentationScrollsWithoutExpanding()
         }
         .marketInstrumentDetailSheet(item: $selectedDetail, store: store)
-        .task(id: rootTabIsActive) {
-            guard rootTabIsActive else { return }
+        .task(id: rootTabIsActive && scenePhase == .active) {
+            guard rootTabIsActive, scenePhase == .active else { return }
             await store.runUpdates()
         }
         .task(id: rootTabIsActive && scenePhase == .active) {
@@ -189,10 +189,6 @@ struct MarketView: View {
                 do { try await Task.sleep(for: .seconds(60)) }
                 catch { return }
             }
-        }
-        .onChange(of: scenePhase) { _, phase in
-            guard rootTabIsActive, phase == .active else { return }
-            Task { await store.resumeUpdates() }
         }
     }
 }
@@ -3216,11 +3212,11 @@ private struct MarketCachedLogoImage: View {
     let url: URL
     let padding: CGFloat
     let fallback: AnyView
-    @State private var loadedImage: UIImage?
+    @State private var loadedImage: (url: URL, image: UIImage)?
 
     var body: some View {
         Group {
-            if let image = loadedImage ?? MarketLogoImageCache.shared.cachedImage(for: url) {
+            if let image = loadedImage?.url == url ? loadedImage?.image : MarketLogoImageCache.shared.cachedImage(for: url) {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFit()
@@ -3230,7 +3226,8 @@ private struct MarketCachedLogoImage: View {
             }
         }
         .task(id: url) {
-            loadedImage = await MarketLogoImageCache.shared.image(for: url)
+            guard let image = await MarketLogoImageCache.shared.image(for: url), !Task.isCancelled else { return }
+            loadedImage = (url, image)
         }
     }
 }

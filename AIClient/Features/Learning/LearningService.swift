@@ -145,7 +145,10 @@ final class LearningContentRepository {
 final class LearningStore {
     private enum OverviewSection { case catalog, bookshelf, concepts, videos }
     private var restoredSections: Set<OverviewSection> = []
-    private(set) var catalog: LearningCatalog?
+    private(set) var catalog: LearningCatalog? {
+        didSet { milestones = LearningMilestone.plan(from: catalog?.stockTopics ?? []) }
+    }
+    private(set) var milestones: [LearningMilestone] = []
     private(set) var bookshelf: LearningBookshelf? {
         didSet {
             let covers = bookshelf?.books.prefix(3).compactMap(\.coverURL) ?? []

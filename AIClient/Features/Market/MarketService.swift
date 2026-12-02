@@ -458,6 +458,7 @@ final class MarketRealtimeClient {
             self.socket = socket
             socket.resume()
             self.startHeartbeat(for: socket)
+            let decoder = JSONDecoder()
             do {
                 while active, !Task.isCancelled {
                     let message = try await socket.receive()
@@ -469,9 +470,8 @@ final class MarketRealtimeClient {
                     @unknown default: data = nil
                     }
                     guard let data,
-                          let header = try? JSONDecoder().decode(MarketSocketHeader.self, from: data),
-                          header.type == "market",
-                          let quote = try? JSONDecoder().decode(MarketQuoteUpdate.self, from: data) else { continue }
+                          let message = try? decoder.decode(MarketSocketMessage.self, from: data),
+                          let quote = message.quote else { continue }
                     self.onStatus?(.connected)
                     onQuote?(quote)
                 }
@@ -520,4 +520,14 @@ final class MarketRealtimeClient {
     }
 }
 
-private struct MarketSocketHeader: Decodable { let type: String }
+private struct MarketSocketMessage: Decodable {
+    let quote: MarketQuoteUpdate?
+
+    private enum CodingKeys: CodingKey { case type }
+
+    init(from decoder: Decoder) throws {
+        let header = try decoder.container(keyedBy: CodingKeys.self)
+        let type = try header.decode(String.self, forKey: .type)
+        quote = type == "market" ? try MarketQuoteUpdate(from: decoder) : nil
+    }
+}

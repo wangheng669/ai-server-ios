@@ -107,42 +107,41 @@ struct MarketDashboard: Codable {
         sentiment = try values.decodeIfPresent(MarketSentiment.self, forKey: .sentiment)
     }
 
-    mutating func replace(_ quote: MarketQuote) {
-        replace(quote, in: &coreIndices)
-        replace(quote, in: &referenceIndices)
-        if let index = metricEntries.firstIndex(where: { $0.id == quote.symbol }) {
-            metricEntries[index] = .quote(quote)
+    @discardableResult
+    mutating func merge(_ updates: [String: MarketQuoteUpdate]) -> Bool {
+        guard !updates.isEmpty else { return false }
+        var changed = false
+        func updated(_ quote: MarketQuote) -> MarketQuote? {
+            guard let next = updates[quote.symbol]?.mergingIfCurrent(into: quote) else { return nil }
+            changed = true
+            return next
         }
-        for region in Array(regionalStockEntries.keys) {
-            if let index = regionalStockEntries[region]?.firstIndex(where: { $0.id == quote.symbol }) {
-                regionalStockEntries[region]?[index] = .quote(quote)
+        func mergeQuotes(_ quotes: inout [MarketQuote]) {
+            for index in quotes.indices {
+                if let quote = updated(quotes[index]) { quotes[index] = quote }
             }
         }
-        replace(quote, in: &crypto)
-        if let index = commodityEntries.firstIndex(where: { $0.id == quote.symbol }) {
-            commodityEntries[index] = .quote(quote)
+        func mergeEntries(_ entries: inout [MarketDashboardQuoteEntry]) {
+            for index in entries.indices {
+                guard let current = entries[index].quote, let quote = updated(current) else { continue }
+                entries[index] = .quote(quote)
+            }
         }
-        for key in indexSessions.map({ Array($0.keys) }) ?? [] where indexSessions?[key]?.symbol == quote.symbol {
-            var quotes = [indexSessions?[key]].compactMap { $0 }
-            replace(quote, in: &quotes)
-            indexSessions?[key] = quotes.first
+
+        mergeQuotes(&coreIndices)
+        mergeQuotes(&referenceIndices)
+        mergeEntries(&metricEntries)
+        for region in regionalStockEntries.keys {
+            mergeEntries(&regionalStockEntries[region, default: []])
         }
-    }
-
-    mutating func merge(_ update: MarketQuoteUpdate) {
-        guard let current = quote(symbol: update.symbol),
-              marketRealtimeUpdateIsCurrent(update, current: current) else { return }
-        replace(update.merging(into: current))
-    }
-
-    func quote(symbol: String) -> MarketQuote? {
-        if let quote = coreIndices.first(where: { $0.symbol == symbol }) { return quote }
-        if let quote = referenceIndices.first(where: { $0.symbol == symbol }) { return quote }
-        if let quote = metrics.first(where: { $0.symbol == symbol }) { return quote }
-        if let quote = regionalStockEntries.values.lazy.flatMap({ $0 }).first(where: { $0.id == symbol })?.quote { return quote }
-        if let quote = crypto.first(where: { $0.symbol == symbol }) { return quote }
-        if let quote = commodities.first(where: { $0.symbol == symbol }) { return quote }
-        return indexSessions?.values.first(where: { $0.symbol == symbol })
+        mergeQuotes(&crypto)
+        mergeEntries(&commodityEntries)
+        if let sessions = indexSessions {
+            for (key, current) in sessions {
+                if let quote = updated(current) { indexSessions?[key] = quote }
+            }
+        }
+        return changed
     }
 
     var allRegionalComponents: [MarketQuote] {
@@ -168,11 +167,6 @@ struct MarketDashboard: Codable {
             ?? regionalStockEntries.values.lazy.flatMap { $0 }.first(where: { $0.id == symbol })
         guard case let .unavailable(quote)? = entry else { return nil }
         return quote
-    }
-
-    private func replace(_ quote: MarketQuote, in quotes: inout [MarketQuote]) {
-        guard let index = quotes.firstIndex(where: { $0.symbol == quote.symbol }) else { return }
-        quotes[index] = quote
     }
 }
 
@@ -318,10 +312,16 @@ struct MarketIndexConstituents: Decodable {
         Array(Set(missingSymbols + (staleSymbols ?? []))).sorted()
     }
 
-    mutating func merge(_ update: MarketQuoteUpdate) {
-        guard let index = items.firstIndex(where: { $0.quote.symbol == update.symbol }),
-              marketRealtimeUpdateIsCurrent(update, current: items[index].quote) else { return }
-        items[index].quote = update.merging(into: items[index].quote)
+    @discardableResult
+    mutating func merge(_ updates: [String: MarketQuoteUpdate]) -> Bool {
+        var changed = false
+        for index in items.indices {
+            let quote = items[index].quote
+            guard let updated = updates[quote.symbol]?.mergingIfCurrent(into: quote) else { continue }
+            items[index].quote = updated
+            changed = true
+        }
+        return changed
     }
 }
 
@@ -712,14 +712,15 @@ struct MarketQuoteUpdate: Decodable {
     let receivedAt: Int64?
     let quality: MarketQuoteQuality?
 
-    func merging(into current: MarketQuote?) -> MarketQuote {
-        let tradingSession = MarketTradingSession(rawValue: marketSession ?? current?.marketSession)
-        let sessionChanged = current.map { $0.tradingSession != tradingSession } ?? false
-        let snapshotTrend = sessionChanged && tradingSession.isActivelyTrading ? [] : current?.trend ?? []
+    func mergingIfCurrent(into current: MarketQuote) -> MarketQuote? {
+        guard marketRealtimeUpdateIsCurrent(self, current: current) else { return nil }
+        let tradingSession = MarketTradingSession(rawValue: marketSession ?? current.marketSession)
+        let sessionChanged = current.tradingSession != tradingSession
+        let snapshotTrend = sessionChanged && tradingSession.isActivelyTrading ? [] : current.trend
         let liveTrendValue: Double?
         switch tradingSession {
         case .premarket, .postmarket, .overnight:
-            liveTrendValue = sessionPrice ?? (sessionChanged ? nil : current?.liveTrendValue)
+            liveTrendValue = sessionPrice ?? (sessionChanged ? nil : current.liveTrendValue)
         case .regular, .alwaysOpen:
             liveTrendValue = price
         case .closed, .unknown:
@@ -727,67 +728,67 @@ struct MarketQuoteUpdate: Decodable {
         }
         let extendedTrend: [Double]
         if tradingSession.isExtended, let sessionPrice {
-            extendedTrend = marketAppendingLiveValue(sessionPrice, to: sessionChanged ? [] : current?.nightTrend ?? [])
+            extendedTrend = marketAppendingLiveValue(sessionPrice, to: sessionChanged ? [] : current.nightTrend)
         } else if tradingSession.isExtended {
-            extendedTrend = sessionChanged ? [] : current?.nightTrend ?? []
+            extendedTrend = sessionChanged ? [] : current.nightTrend
         } else {
             extendedTrend = []
         }
         let mergedSessionPrice = tradingSession.isExtended
-            ? sessionPrice ?? (sessionChanged ? nil : current?.sessionPrice)
+            ? sessionPrice ?? (sessionChanged ? nil : current.sessionPrice)
             : nil
         let mergedSessionChangePercent = tradingSession.isExtended
-            ? sessionChangePercent ?? (sessionChanged ? nil : current?.sessionChangePercent)
+            ? sessionChangePercent ?? (sessionChanged ? nil : current.sessionChangePercent)
             : nil
         let mergedSessionDataSource = tradingSession.isExtended
-            ? sessionDataSource ?? (sessionChanged ? nil : current?.sessionDataSource)
+            ? sessionDataSource ?? (sessionChanged ? nil : current.sessionDataSource)
             : nil
-        let mergedDelaySeconds = sessionChanged ? delaySeconds : delaySeconds ?? current?.delaySeconds
+        let mergedDelaySeconds = sessionChanged ? delaySeconds : delaySeconds ?? current.delaySeconds
         var merged = MarketQuote(
             symbol: symbol,
-            name: name,
-            displayName: current?.displayName,
-            instrumentType: current?.instrumentType,
-            proxyFor: current?.proxyFor,
-            referenceSymbol: current?.referenceSymbol,
-            historicalSymbol: current?.historicalSymbol,
-            displayMode: current?.displayMode,
-            priceUnit: current?.priceUnit,
+            name: current.name,
+            displayName: current.displayName,
+            instrumentType: current.instrumentType,
+            proxyFor: current.proxyFor,
+            referenceSymbol: current.referenceSymbol,
+            historicalSymbol: current.historicalSymbol,
+            displayMode: current.displayMode,
+            priceUnit: current.priceUnit,
             price: price,
-            openPrice: openPrice ?? current?.openPrice,
-            previousClose: previousClose ?? current?.previousClose,
-            high: high ?? current?.high,
-            low: low ?? current?.low,
-            pe: current?.pe,
-            marketCap: current?.marketCap,
-            listingCountryCode: current?.listingCountryCode,
-            dailyStreak: current?.dailyStreak,
-            volume: volume ?? current?.volume,
-            turnover: turnover ?? current?.turnover,
-            dataSource: dataSource ?? current?.dataSource,
+            openPrice: openPrice ?? current.openPrice,
+            previousClose: previousClose ?? current.previousClose,
+            high: high ?? current.high,
+            low: low ?? current.low,
+            pe: current.pe,
+            marketCap: current.marketCap,
+            listingCountryCode: current.listingCountryCode,
+            dailyStreak: current.dailyStreak,
+            volume: volume ?? current.volume,
+            turnover: turnover ?? current.turnover,
+            dataSource: dataSource ?? current.dataSource,
             delaySeconds: mergedDelaySeconds,
-            marketSession: marketSession ?? current?.marketSession,
+            marketSession: marketSession ?? current.marketSession,
             sessionPrice: mergedSessionPrice,
             sessionChangePercent: mergedSessionChangePercent,
             sessionDataSource: mergedSessionDataSource,
-            changePercent: changePercent ?? current?.changePercent,
-            timestamp: timestamp ?? current?.timestamp,
-            receivedAt: receivedAt ?? current?.receivedAt,
+            changePercent: changePercent ?? current.changePercent,
+            timestamp: timestamp ?? current.timestamp,
+            receivedAt: receivedAt ?? current.receivedAt,
             trend: snapshotTrend,
             nightTrend: extendedTrend,
             liveTrendValue: liveTrendValue,
             stale: quality?.status == "stale" || quality?.status == "unavailable",
             quality: quality
         )
-        merged.peStatic = current?.peStatic
-        merged.peType = current?.peType
-        merged.netIncomeTTM = current?.netIncomeTTM
-        merged.week52Low = current?.week52Low
-        merged.currency = current?.currency
-        merged.fundamentalsCurrency = current?.fundamentalsCurrency
-        merged.fiscalYear = current?.fiscalYear
-        merged.fundamentalsSource = current?.fundamentalsSource
-        merged.fundamentalsAsOf = current?.fundamentalsAsOf
+        merged.peStatic = current.peStatic
+        merged.peType = current.peType
+        merged.netIncomeTTM = current.netIncomeTTM
+        merged.week52Low = current.week52Low
+        merged.currency = current.currency
+        merged.fundamentalsCurrency = current.fundamentalsCurrency
+        merged.fiscalYear = current.fiscalYear
+        merged.fundamentalsSource = current.fundamentalsSource
+        merged.fundamentalsAsOf = current.fundamentalsAsOf
         return merged
     }
 }

@@ -87,13 +87,15 @@ struct ResearchHomeView: View {
     }()
 
     private var isLoadingMarket: Bool { store.dashboard == nil && store.errorMessage == nil }
-    private var shouldRefreshCharts: Bool { rootTabIsActive && scenePhase == .active && presentedTopic == nil }
+    private var isPageVisible: Bool { rootTabIsActive && scenePhase == .active && presentedTopic == nil }
+    private var shouldRefreshIndexCharts: Bool { isPageVisible && selectedPage == .globalMarkets && store.dashboard != nil }
     private var shouldRefreshAShareSentiment: Bool {
         rootTabIsActive && scenePhase == .active && selectedPage == .globalMarkets
             && (presentedTopic == nil || presentedTopic == .aShareSentiment)
     }
     private var shouldRefreshIndustryQuotes: Bool {
-        rootTabIsActive && scenePhase == .active && (presentedTopic == nil || presentedTopic == .industryQuotes)
+        rootTabIsActive && scenePhase == .active && selectedPage == .industries
+            && (presentedTopic == nil || presentedTopic == .industryQuotes)
     }
 
     var body: some View {
@@ -173,8 +175,8 @@ struct ResearchHomeView: View {
                 catch { return }
             }
         }
-        .task(id: shouldRefreshCharts && store.dashboard != nil) {
-            guard shouldRefreshCharts, store.dashboard != nil else { return }
+        .task(id: shouldRefreshIndexCharts) {
+            guard shouldRefreshIndexCharts else { return }
             while !Task.isCancelled {
                 await store.preloadListCharts(symbols: ResearchHomeContent.chartSymbols)
                 do { try await Task.sleep(for: .seconds(30)) }
@@ -380,7 +382,7 @@ struct ResearchHomeView: View {
                     entries: entries,
                     region: stockRegion,
                     store: store,
-                    isActive: shouldRefreshCharts && selectedPage == .coreStocks,
+                    isActive: isPageVisible && selectedPage == .coreStocks,
                     onOpen: onOpenMarketDetail
                 )
             }

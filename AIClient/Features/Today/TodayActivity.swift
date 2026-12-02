@@ -6,7 +6,19 @@ struct TodayActivitySnapshot: Decodable, Equatable {
     let available: Bool
     let revision: String?
     let sourcesByPostID: [Int: String]
-    let postsBySource: [String: [Post]]
+    private let postsBySource: [String: SourcePosts]
+
+    private struct SourcePosts: Decodable, Equatable {
+        let items: [TodayActivityItem]
+
+        init(from decoder: Decoder) throws {
+            let posts = try [Post](from: decoder)
+            items = posts.compactMap { post in
+                guard let date = post.articlePostAt.flatMap(TodayBriefDate.parseTimestamp) else { return nil }
+                return TodayActivityItem(post: post, timeLabel: TodayBriefDate.activityTime(date))
+            }
+        }
+    }
 
     enum CodingKeys: String, CodingKey {
         case date, available, revision
@@ -16,13 +28,11 @@ struct TodayActivitySnapshot: Decodable, Equatable {
     }
 
     func items(for postIDs: Set<Int>) -> [TodayActivityItem] {
-        guard date == TodayBriefDate.dayID(), let firstID = postIDs.first,
+        guard let firstID = postIDs.first,
               let source = sourcesByPostID[firstID],
-              postIDs.allSatisfy({ sourcesByPostID[$0] == source }) else { return [] }
-        return (postsBySource[source] ?? []).compactMap { post in
-            guard let publishedAt = post.articlePostAt.flatMap(TodayBriefDate.parseTimestamp) else { return nil }
-            return TodayActivityItem(post: post, publishedAt: publishedAt)
-        }
+              postIDs.allSatisfy({ sourcesByPostID[$0] == source }),
+              date == TodayBriefDate.dayID() else { return [] }
+        return postsBySource[source]?.items ?? []
     }
 
     func shouldRefresh(for event: RealtimeFeedClient.Event) -> Bool {
@@ -46,7 +56,7 @@ struct TodayActivitySnapshot: Decodable, Equatable {
 
 struct TodayActivityItem: Identifiable, Equatable {
     let post: Post
-    let publishedAt: Date
+    let timeLabel: String
 
     var id: Int { post.id }
     var sourceLabel: String { post.isRSS ? post.rssCardSourceName : "X · \(post.authorName)" }
@@ -114,7 +124,6 @@ struct TodayActivityRows: View {
     }
 
     private func rowContent(_ item: TodayActivityItem) -> some View {
-        let time = TodayBriefDate.activityTime(item.publishedAt)
         let summary = TodayActivitySummary(item: item)
             .font(.body)
             .foregroundStyle(TodayBriefStyle.ink)
@@ -122,7 +131,7 @@ struct TodayActivityRows: View {
             .lineLimit(3)
         return VStack(alignment: .leading, spacing: 5) {
             if let originalAuthor = item.post.xRepostedAuthorHandle {
-                Label("\(time) · \(item.post.authorName) 转发", systemImage: "arrow.2.squarepath")
+                Label("\(item.timeLabel) · \(item.post.authorName) 转发", systemImage: "arrow.2.squarepath")
                     .font(.subheadline.weight(.medium))
                     .monospacedDigit()
                     .foregroundStyle(TodayBriefStyle.accent)
@@ -140,7 +149,7 @@ struct TodayActivityRows: View {
                         .accessibilityHidden(true)
                 }
             } else {
-                Text("\(time) · \(item.sourceLabel)")
+                Text("\(item.timeLabel) · \(item.sourceLabel)")
                     .font(.subheadline.weight(.medium))
                     .monospacedDigit()
                     .foregroundStyle(TodayBriefStyle.accent)

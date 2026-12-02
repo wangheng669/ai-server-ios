@@ -184,7 +184,7 @@ private struct AppModalPresenter<Sheet: View>: UIViewControllerRepresentable {
                 .environment(\.openURL, presentation.openURL)
                 .environment(\.scenePhase, presentation.scenePhase)
                 .environment(\.knowledgeReading, presentation.knowledgeReading)
-                .environment(\.rootTabIsActive, true)
+                .environment(\.rootTabIsActive, presentation.scenePhase == .active)
                 .environment(\.rootBottomChromeHeight, 0)
         }
     }

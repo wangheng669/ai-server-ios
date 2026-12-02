@@ -24,16 +24,16 @@ struct PeopleView: View {
                     } actions: {
                         Button("重试") { Task { await store.load(force: true) } }
                     }
-                } else if store.people.isEmpty {
+                } else if let center = store.directory.defaultCenter {
+                    PeopleSwimlaneExplorer(directory: store.directory, defaultCenter: center, store: store) {
+                        selectedPerson = $0
+                    }
+                } else {
                     ContentUnavailableView(
                         "暂无人物",
                         systemImage: "person.2",
                         description: Text("人物资料正在整理中")
                     )
-                } else {
-                    PeopleSwimlaneExplorer(people: store.people, store: store) {
-                        selectedPerson = $0
-                    }
                 }
             }
             .background(KnowledgePagePalette.canvas.ignoresSafeArea())
@@ -59,7 +59,7 @@ struct PeopleView: View {
         .appSheet(isPresented: detailIsPresented) {
             PersonDetailSheet(
                 selectedPerson: $selectedPerson,
-                people: store.people,
+                orderedPeople: store.directory.orderedByActivity,
                 onClose: { selectedPerson = nil }
             )
             .appPresentationDetents([.large])
@@ -71,9 +71,11 @@ struct PeopleView: View {
             await store.load()
             openRequestedPersonIfNeeded()
         }
-        .onChange(of: store.people.map(\.id)) { _, _ in
+        #if DEBUG
+        .onChange(of: ObjectIdentifier(store.directory)) { _, _ in
             openRequestedPersonIfNeeded()
         }
+        #endif
     }
 
     private func openRequestedPersonIfNeeded() {
@@ -148,7 +150,8 @@ struct PeopleSearchRequest: Hashable {
 }
 
 private struct PeopleSwimlaneExplorer: View {
-    let people: [SpecialPerson]
+    let directory: PeopleDirectory
+    let defaultCenter: SpecialPerson
     let store: PeopleStore
     let onOpenPerson: (SpecialPerson) -> Void
 
@@ -163,43 +166,17 @@ private struct PeopleSwimlaneExplorer: View {
     @State private var isRefreshing = false
 
     private var focusedPerson: SpecialPerson {
-        if let focusedPersonID,
-           let person = people.first(where: { $0.id == focusedPersonID }) {
-            return person
-        }
-        return defaultCenter
-    }
-
-    private var defaultCenter: SpecialPerson {
-        people.max {
-            let lhs = ($0.relatedPeople.count, $0.todayCount, $0.totalCount)
-            let rhs = ($1.relatedPeople.count, $1.todayCount, $1.totalCount)
-            if lhs.0 != rhs.0 { return lhs.0 < rhs.0 }
-            if lhs.1 != rhs.1 { return lhs.1 < rhs.1 }
-            return lhs.2 < rhs.2
-        } ?? people[0]
-    }
-
-    private var orderedPeople: [SpecialPerson] {
-        people.sorted(by: SpecialPerson.activityOrder)
-    }
-
-    private var lanes: [PeopleRelationshipCluster] {
-        PeopleRelationshipPlanner.clusters(
-            around: focusedPerson,
-            allPeople: people,
-            maximumClusters: 4
-        )
+        focusedPersonID.flatMap { directory.peopleByID[$0] } ?? defaultCenter
     }
 
     private var searchResults: [SpecialPerson] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let source = query.isEmpty ? orderedPeople : people.filter {
+        if query.isEmpty { return Array(directory.orderedByActivity.prefix(7)) }
+        return Array(directory.people.lazy.filter {
             $0.name.localizedCaseInsensitiveContains(query) ||
                 ($0.organizationName?.localizedCaseInsensitiveContains(query) ?? false) ||
                 $0.focusTags.contains { $0.localizedCaseInsensitiveContains(query) }
-        }
-        return Array(source.prefix(query.isEmpty ? 7 : 5))
+        }.prefix(5))
     }
 
     private var searchRequest: PeopleSearchRequest {
@@ -212,7 +189,7 @@ private struct PeopleSwimlaneExplorer: View {
     }
 
     var body: some View {
-        let lanes = lanes
+        let lanes = directory.relationships(around: focusedPerson)
         VStack(spacing: 0) {
             utilityBar
 
@@ -320,7 +297,7 @@ private struct PeopleSwimlaneExplorer: View {
     }
 
     private func focusedPersonHero(lanes: [PeopleRelationshipCluster]) -> some View {
-        let relationshipCount = Set(lanes.flatMap(\.members).map(\.id)).count
+        let relationshipCount = lanes.reduce(0) { $0 + $1.memberCount }
 
         return VStack(alignment: .leading, spacing: 0) {
             Button {
@@ -374,7 +351,7 @@ private struct PeopleSwimlaneExplorer: View {
                     }
                 }
                 Spacer(minLength: 0)
-                if orderedPeople.count > 1 {
+                if directory.people.count > 1 {
                     personArrow(-1, symbol: "chevron.left", label: "上一个人物")
                     personArrow(1, symbol: "chevron.right", label: "下一个人物")
                 }
@@ -635,11 +612,12 @@ private struct PeopleSwimlaneExplorer: View {
     }
 
     private var directorySearchContent: some View {
-        Group {
-            if searchResults.isEmpty {
+        let results = searchResults
+        return Group {
+            if results.isEmpty {
                 searchNotice("人物库没有找到相关人物")
             } else {
-                ForEach(searchResults) { person in
+                ForEach(results) { person in
                     searchResult(
                         name: person.name,
                         subtitle: person.organizationName ?? person.topic.rawValue,
@@ -649,7 +627,7 @@ private struct PeopleSwimlaneExplorer: View {
                         focus(on: person)
                         dismissSearch()
                     }
-                    if person.id != searchResults.last?.id { Divider().padding(.leading, 62) }
+                    if person.id != results.last?.id { Divider().padding(.leading, 62) }
                 }
             }
         }
@@ -795,7 +773,7 @@ private struct PeopleSwimlaneExplorer: View {
     }
 
     private func moveFocus(by offset: Int) {
-        let orderedPeople = orderedPeople
+        let orderedPeople = directory.orderedByActivity
         guard let currentIndex = orderedPeople.firstIndex(where: { $0.id == focusedPerson.id }) else {
             return
         }

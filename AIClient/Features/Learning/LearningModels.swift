@@ -110,6 +110,18 @@ struct LearningDetail: Decodable, Hashable {
     let companyExamples: [LearningCompanyExample]?
     let videoReferences: [LearningVideoReference]?
 
+    // A loaded lesson is immutable. Its source order also distinguishes repeated paragraphs.
+    var numberedBlocks: [(index: Int, block: LearningBlock, heading: Int?)] {
+        var heading = 0
+        return blocks.enumerated().map { index, block in
+            if block.type == "heading" {
+                heading += 1
+                return (index, block, heading)
+            }
+            return (index, block, nil)
+        }
+    }
+
     /// Only identical cases are duplicates; distinct explanations for a company remain visible.
     var uniqueCompanyExamples: [LearningCompanyExample] {
         var seen = Set<LearningCompanyExample>()
@@ -196,7 +208,7 @@ struct LearningCompanyExample: Decodable, Hashable, Identifiable {
     var id: Self { self }
 }
 
-struct LearningBlock: Decodable, Hashable, Identifiable {
+struct LearningBlock: Decodable, Hashable {
     let type: String
     let text: String?
     let level: Int?
@@ -207,11 +219,6 @@ struct LearningBlock: Decodable, Hashable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case type, text, level, items, alt
         case imageURLValue = "image_url"
-    }
-
-    var id: String {
-        [type, text ?? "", imageURLValue ?? "", items?.joined(separator: "|") ?? ""]
-            .joined(separator: ":")
     }
 }
 

@@ -15,7 +15,7 @@ struct GlobalAssetsRankingView: View {
                             Button("更新失败，点击重试") { Task { await store.loadGlobalAssets(force: true) } }
                                 .font(.caption)
                                 .padding(.horizontal, InvestmentDesign.pageInset)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         }
                         rankingSection(ranking)
                         sourceFooter(ranking)
@@ -116,9 +116,9 @@ struct GlobalAssetsRankingView: View {
 
             Divider().overlay(InvestmentDesign.divider)
 
-            ForEach(Array(ranking.assets.enumerated()), id: \.element.id) { index, asset in
+            ForEach(ranking.assets) { asset in
                 assetRow(asset)
-                if index < ranking.assets.count - 1 {
+                if asset.id != ranking.assets.last?.id {
                     Divider()
                         .overlay(InvestmentDesign.divider)
                         .padding(.leading, 56)

@@ -64,6 +64,19 @@ final class XAuthorVerificationStore: ObservableObject {
     }
 }
 
+struct XAuthorVerificationBadge: View {
+    @ObservedObject private var store = XAuthorVerificationStore.shared
+    let handle: String?
+    let reported: Bool?
+
+    var body: some View {
+        if store.isVerified(handle: handle, reported: reported) {
+            Image(systemName: "checkmark.seal.fill")
+                .accessibilityLabel("已认证")
+        }
+    }
+}
+
 struct DetailSheetCloseButton: View {
     let action: () -> Void
     var accessibilityLabel = "关闭详情"

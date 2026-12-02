@@ -182,7 +182,14 @@ final class TodayWorldStore: ObservableObject {
         prepareSources(baseURL: baseURL, retry: retrySources)
     }
 
+    private func discardExpiredActivity() {
+        guard let previous = activity, previous.date != TodayBriefDate.dayID() else { return }
+        activity = nil
+        if !activityNeedsRetry { activityNeedsRetry = true }
+    }
+
     func observeActivity(editionDate: String) async {
+        discardExpiredActivity()
         let baseURL = ServerConfiguration.currentURL
         let (updates, trigger) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let realtime = RealtimeFeedClient(baseURL: baseURL)
@@ -198,6 +205,7 @@ final class TodayWorldStore: ObservableObject {
                 let interval = midnight.map { min(30, $0.timeIntervalSince(now)) } ?? 30
                 do { try await Task.sleep(for: .seconds(interval)) }
                 catch { return }
+                discardExpiredActivity()
                 trigger.yield()
             }
         }
@@ -241,7 +249,11 @@ final class TodayWorldStore: ObservableObject {
         lastActivityCheck = (baseURL, editionDate, startedAt)
         let isAvailable = snapshot?.available == true && snapshot?.editionDate == editionDate
             && snapshot?.date == TodayBriefDate.dayID()
-        if isAvailable, snapshot != activity { activity = snapshot }
+        if isAvailable {
+            if snapshot != activity { activity = snapshot }
+        } else if let previous = activity, previous.editionDate != editionDate || previous.date != TodayBriefDate.dayID() {
+            activity = nil
+        }
         let needsRetry = !isAvailable
         if activityNeedsRetry != needsRetry { activityNeedsRetry = needsRetry }
     }

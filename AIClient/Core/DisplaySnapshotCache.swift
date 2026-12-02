@@ -16,6 +16,7 @@ actor DisplaySnapshotCache {
 
     private let directory: URL
     private let capacity: Int
+    private var hasCheckedCapacity = false
     private let maximumEntrySize = 2 * 1_024 * 1_024
 
     private init(name: String, capacity: Int) {
@@ -56,20 +57,26 @@ actor DisplaySnapshotCache {
                 remove(key: key)
                 return
             }
+            // Overwriting a snapshot does not increase the number of entries.
+            let needsCapacityCheck = !hasCheckedCapacity || !fileManager.fileExists(atPath: destination.path)
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
             try data.write(to: destination, options: .atomic)
+            guard needsCapacityCheck else { return }
             let files = try fileManager.contentsOfDirectory(
                 at: directory, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]
             )
+            hasCheckedCapacity = true
+            guard files.count > capacity else { return }
             let ordered = files.compactMap { url -> (URL, Date)? in
                 guard let date = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
                 else { return nil }
                 return (url, date)
             }.sorted { $0.1 > $1.1 }
             for (url, _) in ordered.dropFirst(capacity) {
-                try? fileManager.removeItem(at: url)
+                try fileManager.removeItem(at: url)
             }
         } catch {
+            hasCheckedCapacity = false
             // Display snapshots are disposable. Network data is authoritative.
         }
     }

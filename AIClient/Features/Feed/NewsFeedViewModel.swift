@@ -168,6 +168,7 @@ final class NewsFeedViewModel: ObservableObject {
     @Published private var xPresentations: [Int: XPresentation] = [:]
     private(set) var isXTimelineScrolling = false
     @Published private(set) var rssFeeds: [RSSFeedSource] = []
+    private(set) var rssAvatarURLs: [Int: URL] = [:]
     @Published private(set) var selectedRSSFeedID: Int?
     @Published private(set) var selectedRSSPosts: [Post] = []
     @Published private(set) var isLoadingRSSSelection = false
@@ -419,9 +420,15 @@ final class NewsFeedViewModel: ObservableObject {
         let task = Task {
             defer { rssDirectoryTask = nil }
             do {
-                rssFeeds = try await fetchRSSFeeds()
-                directoryErrors[.rss] = nil
-                directoryErrors[.wechat] = nil
+                let feeds = try await fetchRSSFeeds()
+                if feeds != rssFeeds {
+                    var avatars: [Int: URL] = [:]
+                    for feed in feeds { avatars[feed.id] = feed.preferredAvatarURL }
+                    rssAvatarURLs = avatars
+                    rssFeeds = feeds
+                }
+                if directoryErrors[.rss] != nil { directoryErrors[.rss] = nil }
+                if directoryErrors[.wechat] != nil { directoryErrors[.wechat] = nil }
             } catch {
                 let message = NetworkErrorPresentation.message(for: error)
                 directoryErrors[.rss] = message
