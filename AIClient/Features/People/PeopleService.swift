@@ -146,7 +146,10 @@ struct PeopleService {
             throw PeopleServiceError.invalidResponse
         }
         let payload = try JSONDecoder().decode(PeopleArticlesResponse.self, from: data)
-        guard payload.success else { throw PeopleServiceError.invalidResponse }
+        guard payload.success, payload.personID == personID,
+              payload.articles.allSatisfy({ $0.personID == personID }) else {
+            throw PeopleServiceError.invalidResponse
+        }
         if let query, !query.isEmpty, payload.queryApplied != true {
             throw PeopleServiceError.invalidResponse
         }

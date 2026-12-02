@@ -2,19 +2,47 @@ import Foundation
 import Observation
 
 @MainActor
+final class PersonDetailHistory {
+    private var visits: [PersonDetailStore] = []
+
+    func store(for person: SpecialPerson, baseURL: URL) -> PersonDetailStore {
+        // Keep the visible page stable while reading. Check its age on the next visit.
+        if let current = visits.first, current.person == person, current.baseURL == baseURL {
+            return current
+        }
+        let store: PersonDetailStore
+        if let previous = visits.first(where: {
+            $0.person == person && $0.baseURL == baseURL && Date.now.timeIntervalSince($0.createdAt) < 300
+        }) {
+            store = previous
+        } else {
+            store = PersonDetailStore(person: person, baseURL: baseURL)
+        }
+        visits.removeAll { $0.person.id == person.id }
+        visits.insert(store, at: 0)
+        if visits.count > 3 { visits.removeLast() }
+        return store
+    }
+}
+
+@MainActor
 @Observable
 final class PersonDetailStore {
+    enum SectionState: Equatable {
+        case pending, loaded, failed(String)
+    }
+
+    let person: SpecialPerson
+    fileprivate let createdAt = Date.now
+    var selectedSection: PersonDetailSection
+    var articleSearchText = ""
     private(set) var ownPosts: [Post] = []
     private(set) var discussions: [Post] = []
     private(set) var articles: [PersonArticle] = []
-    private(set) var isLoadingOwnPosts = false
-    private(set) var isLoadingMoreOwnPosts = false
-    private(set) var isLoadingDiscussions = false
-    private(set) var isLoadingArticles = false
-    private(set) var ownPostsError: String?
     private(set) var ownPostsLoadMoreError: String?
-    private(set) var discussionsError: String?
-    private(set) var articlesError: String?
+    private var sectionStates: [PersonDetailSection: SectionState] = [:]
+    private var nextPageRequestID: UUID?
+    var isLoadingMoreOwnPosts: Bool { nextPageRequestID != nil }
     private(set) var articleSearchResults: [PersonArticle]?
     private(set) var articleSearchQuery = ""
     private(set) var isSearchingArticles = false
@@ -25,40 +53,65 @@ final class PersonDetailStore {
     private var loadingXTranslationIDs: Set<Int> = []
     private var ownPostsPage = 1
     private let pageSize = 12
-    private let baseURL: URL
+    fileprivate let baseURL: URL
     private let service: PeopleService
+    @ObservationIgnored private var sectionRequests: [PersonDetailSection: UUID] = [:]
     @ObservationIgnored private var articleSearchRequestID: UUID?
 
-    init(baseURL: URL = ServerConfiguration.currentURL) {
+    #if DEBUG
+    static let previewsArticle = ProcessInfo.processInfo.arguments.contains("--article-detail-preview")
+    #endif
+
+    init(person: SpecialPerson, baseURL: URL) {
+        self.person = person
         self.baseURL = baseURL
         service = PeopleService(baseURL: baseURL)
+        selectedSection = person.topic == .history ? .profile : .posts
+        #if DEBUG
+        if Self.previewsArticle { selectedSection = .articles }
+        #endif
     }
 
-    func load(person: SpecialPerson) async {
-        async let ownPostsLoad: Void = loadOwnPosts(for: person)
-        async let discussionsLoad: Void = loadDiscussions(for: person)
-        async let articlesLoad: Void = loadArticles(for: person)
-        _ = await (ownPostsLoad, discussionsLoad, articlesLoad)
+    func state(for section: PersonDetailSection) -> SectionState {
+        sectionStates[section] ?? .pending
     }
 
-    func loadArticles(for person: SpecialPerson) async {
-        guard !Task.isCancelled, !isLoadingArticles else { return }
-        isLoadingArticles = true
-        articlesError = nil
-        defer { isLoadingArticles = false }
+    func load(_ section: PersonDetailSection) async {
+        guard !Task.isCancelled, section != .profile, state(for: section) != .loaded else { return }
+        let requestID = UUID()
+        sectionRequests[section] = requestID
+        sectionStates[section] = .pending
+        defer {
+            if sectionRequests[section] == requestID { sectionRequests[section] = nil }
+        }
         do {
-            let loaded = try await service.articles(personID: person.id)
-            guard !Task.isCancelled else { return }
-            articles = loaded
-        } catch is CancellationError {
-            return
+            switch section {
+            case .posts:
+                let posts = person.hasOwnPostSource
+                    ? try await service.posts(userID: person.userID, page: 1, limit: pageSize) : []
+                guard !Task.isCancelled, sectionRequests[section] == requestID else { return }
+                var seen = Set<Int>()
+                ownPosts = posts.filter { seen.insert($0.id).inserted }
+                canLoadMoreOwnPosts = posts.count == pageSize
+            case .discussions:
+                let posts = try await service.relatedDiscussions(for: person)
+                guard !Task.isCancelled, sectionRequests[section] == requestID else { return }
+                discussions = posts
+            case .articles:
+                let loaded = try await service.articles(personID: person.id)
+                guard !Task.isCancelled, sectionRequests[section] == requestID else { return }
+                articles = loaded
+            case .profile:
+                return
+            }
+            sectionStates[section] = .loaded
         } catch {
-            guard !Task.isCancelled else { return }
-            articlesError = NetworkErrorPresentation.message(for: error)
+            guard !Task.isCancelled, sectionRequests[section] == requestID else { return }
+            sectionStates[section] = .failed(NetworkErrorPresentation.message(for: error))
         }
     }
 
-    func searchArticles(personID: String, query: String) async {
+    func searchArticles(query: String) async {
         guard !Task.isCancelled else { return }
         let normalized = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if normalized == articleSearchQuery, articleSearchError == nil,
@@ -79,52 +132,32 @@ final class PersonDetailStore {
         }
         do {
             try await Task.sleep(for: .milliseconds(250))
-            let results = try await service.articles(personID: personID, query: normalized)
+            let results = try await service.articles(personID: person.id, query: normalized)
             guard !Task.isCancelled, articleSearchRequestID == requestID else { return }
             articleSearchResults = results
         } catch is CancellationError {
             return
         } catch {
             guard !Task.isCancelled, articleSearchRequestID == requestID else { return }
-            articleSearchResults = []
             articleSearchError = NetworkErrorPresentation.message(for: error)
         }
     }
 
-    func loadOwnPosts(for person: SpecialPerson) async {
-        guard !Task.isCancelled, !isLoadingOwnPosts, !isLoadingMoreOwnPosts else { return }
-        isLoadingOwnPosts = true
-        ownPostsError = nil
-        ownPostsLoadMoreError = nil
-        defer { isLoadingOwnPosts = false }
-        do {
-            let posts = person.hasOwnPostSource ? try await service.posts(userID: person.userID, page: 1, limit: pageSize) : []
-            guard !Task.isCancelled else { return }
-            var seen = Set<Int>()
-            ownPosts = posts.filter { seen.insert($0.id).inserted }
-            ownPostsPage = 1
-            canLoadMoreOwnPosts = posts.count == pageSize
-        } catch is CancellationError {
-            return
-        } catch {
-            guard !Task.isCancelled else { return }
-            ownPostsError = NetworkErrorPresentation.message(for: error)
-        }
-    }
-
-    func loadMoreOwnPostsIfNeeded(current post: Post, person: SpecialPerson) async {
+    func loadMoreOwnPosts(after postID: Int) async {
         guard !Task.isCancelled, person.hasOwnPostSource,
-              post.id == ownPosts.last?.id,
+              postID == ownPosts.last?.id,
               canLoadMoreOwnPosts,
-              !isLoadingOwnPosts,
-              !isLoadingMoreOwnPosts else { return }
-        isLoadingMoreOwnPosts = true
+              state(for: .posts) == .loaded else { return }
+        let requestID = UUID()
+        nextPageRequestID = requestID
         ownPostsLoadMoreError = nil
-        defer { isLoadingMoreOwnPosts = false }
+        defer {
+            if nextPageRequestID == requestID { nextPageRequestID = nil }
+        }
         do {
             let nextPage = ownPostsPage + 1
             let posts = try await service.posts(userID: person.userID, page: nextPage, limit: pageSize)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, nextPageRequestID == requestID else { return }
             var existingIDs = Set(ownPosts.map(\.id))
             let newPosts = posts.filter { existingIDs.insert($0.id).inserted }
             ownPosts += newPosts
@@ -133,7 +166,7 @@ final class PersonDetailStore {
         } catch is CancellationError {
             return
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, nextPageRequestID == requestID else { return }
             ownPostsLoadMoreError = NetworkErrorPresentation.message(for: error)
         }
     }
@@ -242,23 +275,5 @@ final class PersonDetailStore {
     nonisolated private static func xTranslationCacheKey(tweetID: String) -> String {
         "people.x-translation.v1.\(tweetID)"
     }
-
-    func loadDiscussions(for person: SpecialPerson) async {
-        guard !Task.isCancelled, !isLoadingDiscussions else { return }
-        isLoadingDiscussions = true
-        discussionsError = nil
-        defer { isLoadingDiscussions = false }
-        do {
-            let loaded = try await service.relatedDiscussions(for: person)
-            guard !Task.isCancelled else { return }
-            discussions = loaded
-        } catch is CancellationError {
-            return
-        } catch {
-            guard !Task.isCancelled else { return }
-            discussionsError = NetworkErrorPresentation.message(for: error)
-        }
-    }
-
 
 }
