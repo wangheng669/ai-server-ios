@@ -298,7 +298,7 @@ final class TodayActivityStore {
             }
             items.append(contentsOf: dated.filter {
                 $0.publishedAt >= day.start && $0.publishedAt < day.end && $0.publishedAt <= .now
-                    && TodayActivitySource(post: $0.post) == query.source && !$0.post.isXRetweetWrapper
+                    && TodayActivitySource(post: $0.post) == query.source && !$0.post.isXRepost
                     && !query.reportReferences.contains($0.post)
             })
             if posts.count < pageSize || newPosts.isEmpty || dated.contains(where: { $0.publishedAt < day.start }) { break }
