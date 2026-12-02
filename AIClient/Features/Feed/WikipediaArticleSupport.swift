@@ -37,12 +37,14 @@ enum WikipediaEntityCandidateExtractor {
         // Reserve space for high-signal entities across the whole article before
         // early paragraphs can consume the candidate budget.
         for paragraph in paragraphs {
+            guard !Task.isCancelled else { return [] }
             for entity in commonChineseEntities where paragraph.contains(entity) {
                 append(entity, to: &results, seen: &seen, limit: limit)
             }
         }
 
         for paragraph in paragraphs {
+            guard !Task.isCancelled else { return [] }
             let tagger = NLTagger(tagSchemes: [.nameType])
             tagger.string = paragraph
             let fullRange = paragraph.startIndex..<paragraph.endIndex
@@ -52,6 +54,7 @@ enum WikipediaEntityCandidateExtractor {
                 scheme: .nameType,
                 options: [.joinNames, .omitWhitespace, .omitPunctuation]
             ) { tag, range in
+                guard !Task.isCancelled else { return false }
                 guard [.personalName, .placeName, .organizationName].contains(tag) else { return true }
                 append(String(paragraph[range]), to: &results, seen: &seen, limit: limit)
                 return results.count < limit
@@ -134,10 +137,12 @@ actor WikipediaEntityResolver {
         }
 
         var result: [Int: [WikipediaEntity]] = [:]
+        let found = candidates.compactMap { resolved[$0] }
+        guard !found.isEmpty else { return [:] }
         for (index, paragraph) in paragraphs.enumerated() {
-            let entities = candidates.compactMap { candidate -> WikipediaEntity? in
-                guard paragraph.range(of: candidate, options: [.caseInsensitive, .diacriticInsensitive]) != nil else { return nil }
-                return resolved[candidate]
+            guard !Task.isCancelled else { return [:] }
+            let entities = found.filter { entity in
+                paragraph.range(of: entity.term, options: [.caseInsensitive, .diacriticInsensitive]) != nil
             }
             if !entities.isEmpty { result[index] = entities }
         }
@@ -284,11 +289,20 @@ struct WikipediaChapter: Equatable, Identifiable {
 
 struct WikipediaReaderView: View {
     let entity: WikipediaEntity
+
+    var body: some View {
+        WikipediaReaderPage(entity: entity).id(entity.url)
+    }
+}
+
+private struct WikipediaReaderPage: View {
+    let entity: WikipediaEntity
     @Environment(\.dismissAppModal) private var dismissModal
     @Environment(\.openURL) private var openURL
     @StateObject private var browser = WikipediaBrowserModel()
     @State private var presentedLink: WikipediaEntity?
-    @State private var article: WikipediaRelayArticle?
+    @State private var document: WikipediaRelayedHTML?
+    @State private var loadAttempt = 0
     @State private var loadError: String?
     @State private var showsChapters = false
 
@@ -296,20 +310,15 @@ struct WikipediaReaderView: View {
         VStack(spacing: 0) {
             readerHeader
             Group {
-                if let article {
-                    WikipediaWebView(
-                        url: article.articleURL,
-                        html: WikipediaRelayedHTML.document(article.html, title: article.title, baseURL: article.articleURL),
-                        model: browser
-                    ) { presentedLink = $0 }
-                    .id(article.pageID)
+                if let document {
+                    WikipediaWebView(url: document.url, html: document.html, model: browser) { presentedLink = $0 }
                 } else if let loadError {
                     ContentUnavailableView {
                         Label("百科内容载入失败", systemImage: "wifi.exclamationmark")
                     } description: {
                         Text(loadError)
                     } actions: {
-                        Button("重试") { Task { await loadArticle() } }
+                        Button("重试") { loadAttempt += 1 }
                     }
                 } else {
                     ContentLoadingPlaceholder(title: "正在载入百科", layout: .article, rowCount: 4)
@@ -322,7 +331,7 @@ struct WikipediaReaderView: View {
         .background(KnowledgePagePalette.surface)
         .accessibilityAction(.escape) { dismissModal?() }
         .knowledgeWebLinks()
-        .task(id: entity.url) { await loadArticle() }
+        .task(id: loadAttempt) { await loadArticle() }
         .appSheet(isPresented: $showsChapters) {
             chapterSheet
                 .readingSheetPresentation()
@@ -341,14 +350,14 @@ struct WikipediaReaderView: View {
     }
 
     private func loadArticle() async {
+        guard document == nil else { return }
         loadError = nil
         do {
-            let language = entity.url.host?.lowercased().hasPrefix("en.") == true ? "en" : "zh"
-            article = try await APIClient(baseURL: ServerConfiguration.currentURL)
-                .fetchWikipediaArticle(title: entity.title, language: language)
+            let prepared = try await WikipediaRelayedHTML.load(entity: entity)
+            try Task.checkCancellation()
+            document = prepared
         } catch {
             guard !Task.isCancelled else { return }
-            article = nil
             loadError = NetworkErrorPresentation.message(for: error)
         }
     }
@@ -362,12 +371,12 @@ struct WikipediaReaderView: View {
                 Spacer()
                 if browser.isReaderReady {
                     Text(browser.isOriginalMode
-                         ? "\(Int(browser.scrollProgress * 100))%"
+                         ? "\(browser.scrollPercent)%"
                          : "\(browser.pageIndex + 1) / \(browser.pageCount)")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .accessibilityLabel(browser.isOriginalMode
-                            ? "阅读进度 \(Int(browser.scrollProgress * 100))%"
+                            ? "阅读进度 \(browser.scrollPercent)%"
                             : "第 \(browser.pageIndex + 1) 页，共 \(browser.pageCount) 页")
                 }
             }
@@ -479,7 +488,7 @@ struct WikipediaReaderView: View {
 
     private var displayedProgress: Double {
         if browser.isLoading { return browser.progress }
-        if browser.isOriginalMode { return browser.scrollProgress }
+        if browser.isOriginalMode { return Double(browser.scrollPercent) / 100 }
         return Double(browser.pageIndex + 1) / Double(browser.pageCount)
     }
 }
@@ -488,9 +497,8 @@ struct WikipediaReaderView: View {
 final class WikipediaBrowserModel: ObservableObject {
     @Published var isLoading = true
     @Published var progress = 0.05
-    @Published var scrollProgress = 0.0
+    @Published private(set) var scrollPercent = 0
     @Published var canGoBack = false
-    @Published var currentTitle: String?
     @Published var currentURL: URL?
     @Published var pageIndex = 0
     @Published var pageCount = 1
@@ -507,10 +515,11 @@ final class WikipediaBrowserModel: ObservableObject {
     }
 
     func update(from webView: WKWebView) {
-        isLoading = webView.isLoading
-        progress = max(webView.estimatedProgress, 0.05)
-        canGoBack = webView.canGoBack
-        currentURL = webView.url
+        if isLoading != webView.isLoading { isLoading = webView.isLoading }
+        let estimated = max(webView.estimatedProgress, 0.05)
+        if progress != estimated { progress = estimated }
+        if canGoBack != webView.canGoBack { canGoBack = webView.canGoBack }
+        if currentURL != webView.url { currentURL = webView.url }
         updateScrollProgress(from: webView.scrollView)
     }
 
@@ -547,20 +556,19 @@ final class WikipediaBrowserModel: ObservableObject {
     }
 
     func updateDeckState(pageIndex: Int, pageCount: Int, isOriginalMode: Bool) {
-        isReaderReady = true
-        self.pageIndex = min(max(0, pageIndex), max(0, pageCount - 1))
-        self.pageCount = max(1, pageCount)
-        self.isOriginalMode = isOriginalMode
+        let count = max(1, pageCount)
+        let index = min(max(0, pageIndex), count - 1)
+        if !isReaderReady { isReaderReady = true }
+        if self.pageIndex != index { self.pageIndex = index }
+        if self.pageCount != count { self.pageCount = count }
+        if self.isOriginalMode != isOriginalMode { self.isOriginalMode = isOriginalMode }
     }
 
     func updateScrollProgress(from scrollView: UIScrollView) {
         let scrollableHeight = max(1, scrollView.contentSize.height - scrollView.bounds.height)
-        scrollProgress = min(1, max(0, scrollView.contentOffset.y / scrollableHeight))
-    }
-
-    func updateTitle(_ title: String?) {
-        let cleaned = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        currentTitle = cleaned.isEmpty ? nil : cleaned
+        let value = min(1, max(0, scrollView.contentOffset.y / scrollableHeight))
+        let percent = Int(value * 100)
+        if scrollPercent != percent { scrollPercent = percent }
     }
 }
 
@@ -1350,7 +1358,7 @@ enum WikipediaLinkPresentation {
 private struct WikipediaWebView: UIViewRepresentable {
     let url: URL
     let html: String
-    @ObservedObject var model: WikipediaBrowserModel
+    let model: WikipediaBrowserModel
     let openLink: (WikipediaEntity) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -1502,21 +1510,24 @@ private struct WikipediaWebView: UIViewRepresentable {
         }
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { model.update(from: webView) }
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { model.update(from: webView) }
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            model.update(from: webView)
-            webView.evaluateJavaScript(
-                "document.getElementById('firstHeading')?.textContent || document.title"
-            ) { [weak self] value, _ in
-                guard let self else { return }
-                Task { @MainActor in self.model.updateTitle(value as? String) }
-            }
-        }
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { model.update(from: webView) }
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { model.update(from: webView) }
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { model.update(from: webView) }
     }
 }
 
-enum WikipediaRelayedHTML {
+private struct WikipediaRelayedHTML {
+    let url: URL
+    let html: String
+
+    static func load(entity: WikipediaEntity) async throws -> Self {
+        let language = entity.url.host?.lowercased().hasPrefix("en.") == true ? "en" : "zh"
+        let article = try await APIClient(baseURL: ServerConfiguration.currentURL)
+            .fetchWikipediaArticle(title: entity.title, language: language)
+        try Task.checkCancellation()
+        return Self(url: article.articleURL, html: document(article.html, title: article.title, baseURL: article.articleURL))
+    }
+
     private static let imageAttributeRegex = try! NSRegularExpression(
         pattern: #"(?i)\b(src|data-src)\s*=\s*([\"'])([^\"']+)\2"#
     )

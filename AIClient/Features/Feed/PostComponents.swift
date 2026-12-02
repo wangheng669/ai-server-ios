@@ -580,9 +580,6 @@ enum NewYorkTimesLocalePolicy {
 struct ServerArticleReaderView: View {
     let url: URL
     var titleChanged: ((String) -> Void)?
-    @State private var payload: ArticlePreviewResponse.Payload?
-    @State private var loadError: String?
-    @Environment(\.knowledgeReading) private var knowledgeReading
 
     init(url: URL, titleChanged: ((String) -> Void)? = nil) {
         self.url = url
@@ -590,14 +587,27 @@ struct ServerArticleReaderView: View {
     }
 
     var body: some View {
+        ServerArticlePage(url: url, titleChanged: titleChanged).id(url)
+    }
+}
+
+private struct ServerArticlePage: View {
+    let url: URL
+    let titleChanged: ((String) -> Void)?
+    @Environment(\.knowledgeReading) private var knowledgeReading
+    @State private var article: ServerArticleText?
+    @State private var loadError: String?
+    @State private var loadAttempt = 0
+
+    var body: some View {
         Group {
-            if let payload {
+            if let article {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
+                    LazyVStack(alignment: .leading, spacing: 16) {
                         if knowledgeReading {
                             VStack(alignment: .leading, spacing: 8) {
-                                sourceLine(payload)
-                                Text(displayTitle(payload))
+                                Text(article.sourceLine).font(.footnote).foregroundStyle(.secondary)
+                                Text(article.title)
                                     .font(.largeTitle.weight(.bold))
                                     .accessibilityAddTraits(.isHeader)
                                     .lineSpacing(3)
@@ -606,18 +616,18 @@ struct ServerArticleReaderView: View {
                             .padding(14)
                             .background(KnowledgePagePalette.accent.opacity(0.07), in: .rect(cornerRadius: 14))
                         } else {
-                            Text(displayTitle(payload))
+                            Text(article.title)
                                 .font(.system(size: 25, weight: .bold, design: .serif))
                                 .lineSpacing(4)
-                            sourceLine(payload)
+                            Text(article.sourceLine).font(.footnote).foregroundStyle(.secondary)
                         }
 
-                        ForEach(imageURLs(payload), id: \.self) { imageURL in
+                        ForEach(article.imageURLs, id: \.self) { imageURL in
                             RemoteImage(url: imageURL, height: 220, cornerRadius: 12, contentMode: .fit)
                                 .frame(maxWidth: .infinity)
                         }
 
-                        Text(displayText(payload))
+                        Text(article.text)
                             .font(knowledgeReading ? .body : .system(size: 17, design: .serif))
                             .lineSpacing(knowledgeReading ? 8 : 7)
                             .textSelection(.enabled)
@@ -639,66 +649,76 @@ struct ServerArticleReaderView: View {
                 } description: {
                     Text(loadError)
                 } actions: {
-                    Button("重试") { Task { await load() } }
+                    Button("重试") { loadAttempt += 1 }
                 }
             } else {
                 ContentLoadingPlaceholder(title: "正在载入正文", layout: .article, rowCount: 4)
             }
         }
         .background(knowledgeReading ? KnowledgePagePalette.surface : Color(uiColor: .systemBackground))
-        .task(id: url) { await load() }
-    }
-
-    private func sourceLine(_ payload: ArticlePreviewResponse.Payload) -> some View {
-        let siteName = payload.siteName.isEmpty ? (url.host ?? "网页") : payload.siteName
-        return Text([siteName, payload.byline].filter { !$0.isEmpty }.joined(separator: " · "))
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-    }
-
-    private func load() async {
-        loadError = nil
-        do {
-            let next = try await ServerArticlePreviewCache.shared.payload(for: url)
-            payload = next
-            titleChanged?(displayTitle(next))
-        } catch {
-            payload = nil
-            loadError = NetworkErrorPresentation.message(for: error)
+        .task(id: loadAttempt) {
+            guard article == nil else { return }
+            loadError = nil
+            do {
+                let next = try await ServerArticleText.load(url: url)
+                try Task.checkCancellation()
+                article = next
+                titleChanged?(next.title)
+            } catch {
+                guard !Task.isCancelled else { return }
+                loadError = NetworkErrorPresentation.message(for: error)
+            }
         }
     }
+}
 
-    private func displayTitle(_ payload: ArticlePreviewResponse.Payload) -> String {
-        let value = payload.titleZH.trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty ? payload.title : value
-    }
+private struct ServerArticleText {
+    let title: String
+    let text: String
+    let sourceLine: String
+    let imageURLs: [URL]
 
-    private func displayText(_ payload: ArticlePreviewResponse.Payload) -> String {
-        let translated = payload.textContentZH.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !translated.isEmpty { return translated }
-        let original = payload.textContent.trimmingCharacters(in: .whitespacesAndNewlines)
-        return original.isEmpty ? payload.excerpt : original
-    }
+    private static let imageAttributes = try! NSRegularExpression(
+        pattern: #"(?i)\b(?:src|data-src)\s*=\s*["']([^"']+)["']"#
+    )
 
-    private func imageURLs(_ payload: ArticlePreviewResponse.Payload) -> [URL] {
-        guard let regex = try? NSRegularExpression(
-            pattern: #"(?i)\b(?:src|data-src)\s*=\s*[\"']([^\"']+)[\"']"#
-        ) else { return [] }
+    static func load(url: URL) async throws -> Self {
+        let payload = try await ServerArticlePreviewCache.shared.payload(for: url)
+        try Task.checkCancellation()
+        let translatedTitle = payload.titleZH.trimmingCharacters(in: .whitespacesAndNewlines)
+        let translatedText = payload.textContentZH.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text: String
+        if translatedText.isEmpty {
+            let original = payload.textContent.trimmingCharacters(in: .whitespacesAndNewlines)
+            text = original.isEmpty ? payload.excerpt : original
+        } else {
+            text = translatedText
+        }
+        let site = payload.siteName.isEmpty ? (url.host ?? "网页") : payload.siteName
         let html = payload.contentZH.isEmpty ? payload.content : payload.contentZH
+        return Self(
+            title: translatedTitle.isEmpty ? payload.title : translatedTitle,
+            text: text,
+            sourceLine: [site, payload.byline].filter { !$0.isEmpty }.joined(separator: " · "),
+            imageURLs: imageURLs(in: html, relativeTo: url)
+        )
+    }
+
+    private static func imageURLs(in html: String, relativeTo url: URL) -> [URL] {
         let source = html as NSString
+        var urls: [URL] = []
         var seen = Set<URL>()
-        return regex.matches(in: html, range: NSRange(location: 0, length: source.length))
-            .compactMap { match -> URL? in
-                guard match.numberOfRanges > 1 else { return nil }
-                let raw = source.substring(with: match.range(at: 1))
-                let normalized = raw.hasPrefix("//") ? "https:\(raw)" : raw
-                guard let absolute = URL(string: normalized, relativeTo: url)?.absoluteURL,
-                      let relayed = MediaURL.image(absolute.absoluteString),
-                      seen.insert(relayed).inserted else { return nil }
-                return relayed
-            }
-            .prefix(8)
-            .map { $0 }
+        imageAttributes.enumerateMatches(in: html, range: NSRange(location: 0, length: source.length)) { match, _, stop in
+            guard let match else { return }
+            let raw = source.substring(with: match.range(at: 1))
+            let normalized = raw.hasPrefix("//") ? "https:\(raw)" : raw
+            guard let absolute = URL(string: normalized, relativeTo: url)?.absoluteURL,
+                  let relayed = MediaURL.image(absolute.absoluteString),
+                  seen.insert(relayed).inserted else { return }
+            urls.append(relayed)
+            if urls.count == 8 { stop.pointee = true }
+        }
+        return urls
     }
 }
 
@@ -1469,9 +1489,6 @@ struct InlineEmojiImage: View {
     let url: URL
     let accessibilityText: String
     var size: CGFloat = 28
-    @State private var image: UIImage?
-    @State private var finished = false
-
     init(emoji: WeiboInlineEmoji, size: CGFloat = 28) {
         url = emoji.url
         accessibilityText = emoji.token
@@ -1485,7 +1502,10 @@ struct InlineEmojiImage: View {
     }
 
     var body: some View {
-        Group {
+        let request = ImageLoader.request(
+            for: url, targetSize: CGSize(width: size, height: size), scale: UIScreen.main.scale
+        )
+        CachedImageContent(request: request) { image, finished in
             if let image {
                 Image(uiImage: image)
                     .resizable()
@@ -1499,14 +1519,6 @@ struct InlineEmojiImage: View {
         }
         .frame(width: size, height: size, alignment: .leading)
         .accessibilityLabel(accessibilityText)
-        .task(id: url) {
-            finished = false
-            image = await ImageLoader.load(
-                url,
-                targetSize: CGSize(width: size, height: size)
-            )
-            finished = true
-        }
     }
 }
 
@@ -1544,6 +1556,7 @@ struct InlineEmojiText: View {
                     if let image { loaded[url] = image }
                 }
             }
+            guard !Task.isCancelled else { return }
             images = loaded
         }
     }
@@ -1661,6 +1674,42 @@ private extension NSString {
     }
 }
 
+// A recycled cell can leave while another cell or the gallery still needs the same work.
+private actor SharedImageWork<Key: Hashable & Sendable, Value: Sendable> {
+    private struct Entry {
+        let task: Task<Value?, Never>
+        var consumers: Set<UUID>
+    }
+
+    private var entries: [Key: Entry] = [:]
+
+    func value(for key: Key, operation: @escaping @Sendable () async -> Value?) async -> Value? {
+        guard !Task.isCancelled else { return nil }
+        let consumer = UUID()
+        let task: Task<Value?, Never>
+        if let existing = entries[key]?.task {
+            entries[key]?.consumers.insert(consumer)
+            task = existing
+        } else {
+            task = Task { await operation() }
+            entries[key] = Entry(task: task, consumers: [consumer])
+        }
+        let value = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            Task { await self.release(consumer, for: key) }
+        }
+        release(consumer, for: key)
+        return Task.isCancelled ? nil : value
+    }
+
+    private func release(_ consumer: UUID, for key: Key) {
+        guard entries[key]?.consumers.remove(consumer) != nil,
+              entries[key]?.consumers.isEmpty == true else { return }
+        entries.removeValue(forKey: key)?.task.cancel()
+    }
+}
+
 actor ImageLoader {
     static let shared = ImageLoader()
 
@@ -1669,22 +1718,26 @@ actor ImageLoader {
         let pixelLimit: CGFloat?
         let scale: CGFloat
         let isAvatar: Bool
+        fileprivate let galleryBounds: CGSize?
 
-        init(url: URL, pixelLimit: CGFloat?, scale: CGFloat, isAvatar: Bool = false) {
+        init(url: URL, pixelLimit: CGFloat?, scale: CGFloat, isAvatar: Bool = false, galleryBounds: CGSize? = nil) {
             self.url = url
             self.pixelLimit = pixelLimit
             self.scale = scale
             self.isAvatar = isAvatar
+            self.galleryBounds = galleryBounds
         }
 
         fileprivate var cacheKey: String {
-            "\(url.absoluteString)|\(Int(pixelLimit ?? 0))|\(scale)|\(isAvatar)"
+            let base = "\(url.absoluteString)|\(Int(pixelLimit ?? 0))|\(scale)|\(isAvatar)"
+            guard let galleryBounds else { return base }
+            return "\(base)|gallery-\(Int(galleryBounds.width))x\(Int(galleryBounds.height))"
         }
     }
 
-    private struct Download {
-        let id: UUID
-        let task: Task<Data?, Never>
+    private struct LoadKey<Target: Hashable & Sendable>: Hashable, Sendable {
+        let target: Target
+        let reloadFromNetwork: Bool
     }
 
     private struct PrefetchRequest: Hashable {
@@ -1700,13 +1753,13 @@ actor ImageLoader {
     nonisolated(unsafe) private let avatarCache = NSCache<NSString, UIImage>()
     private let dataCache = NSCache<NSURL, NSData>()
     private let avatarDataCache = NSCache<NSURL, NSData>()
-    private var downloads: [URL: Download] = [:]
-    private var imageTasks: [String: Task<UIImage?, Never>] = [:]
+    private let downloads = SharedImageWork<LoadKey<URL>, Data>()
+    private let imageTasks = SharedImageWork<LoadKey<Request>, UIImage>()
 
-    private let imageDataLoader: @Sendable (URL) async -> Data?
+    private let imageDataLoader: (@Sendable (URL) async -> Data?)?
 
     init(imageDataLoader: (@Sendable (URL) async -> Data?)? = nil) {
-        self.imageDataLoader = imageDataLoader ?? { await Self.download($0) }
+        self.imageDataLoader = imageDataLoader
         cache.totalCostLimit = 48 * 1024 * 1024
         cache.countLimit = 120
         avatarCache.totalCostLimit = 24 * 1024 * 1024
@@ -1742,6 +1795,17 @@ actor ImageLoader {
         let limit = MediaURL.feedPhotoSize(for: source)?.maxPixels
             ?? (isTimelinePreview ? MediaURL.XPhotoSize.single.maxPixels : cachePixelLimit(targetSize: targetSize, scale: scale))
         return Request(url: relay, pixelLimit: limit, scale: scale)
+    }
+
+    static func galleryRequest(for url: URL, viewport: CGSize, zoom: CGFloat, scale: CGFloat) -> Request {
+        let bounds = CGSize(
+            width: ceil(viewport.width * zoom * scale / 128) * 128,
+            height: ceil(viewport.height * zoom * scale / 128) * 128
+        )
+        let source = highResolutionAvatarURL(sourceImageURL(from: url))
+        let relay = MediaURL.image(source.absoluteString) ?? source
+        // Use both axes to fit panoramas and tall images without decoding unused pixels.
+        return Request(url: relay, pixelLimit: max(bounds.width, bounds.height), scale: scale, galleryBounds: bounds)
     }
 
     @MainActor
@@ -1915,16 +1979,14 @@ actor ImageLoader {
         return decodedCache.object(forKey: request.cacheKey as NSString)
     }
 
-    func image(for request: Request) async -> UIImage? {
-        if let cached = cachedImage(for: request) { return cached }
-        let key = request.cacheKey
-        if let existing = imageTasks[key] { return await existing.value }
-
-        let task = Task { await self.loadImage(for: request) }
-        imageTasks[key] = task
-        let image = await task.value
-        imageTasks[key] = nil
-        return image
+    func image(for request: Request, reloadFromNetwork: Bool = false) async -> UIImage? {
+        guard !Task.isCancelled else { return nil }
+        if !reloadFromNetwork, let cached = cachedImage(for: request) { return cached }
+        let key = LoadKey(target: request, reloadFromNetwork: reloadFromNetwork)
+        return await imageTasks.value(for: key) {
+            if !reloadFromNetwork, let cached = self.cachedImage(for: request) { return cached }
+            return await self.loadImage(for: request, reloadFromNetwork: reloadFromNetwork)
+        }
     }
 
     // Small layout differences should reuse the same decoded thumbnail.
@@ -1935,49 +1997,46 @@ actor ImageLoader {
         return ceil(pixels / 128) * 128
     }
 
-    private func loadImage(for request: Request) async -> UIImage? {
+    private func loadImage(for request: Request, reloadFromNetwork: Bool) async -> UIImage? {
         let url = request.url
         let rawCache = request.isAvatar ? avatarDataCache : dataCache
         let diskCache = request.isAvatar ? ImageDiskCache.avatars : ImageDiskCache.shared
         let decodedCache = request.isAvatar ? avatarCache : cache
         let data: Data?
         var downloadedData = false
-        var loadedFromDisk = false
-        if let cachedData = rawCache.object(forKey: url as NSURL) {
+        if !reloadFromNetwork, let cachedData = rawCache.object(forKey: url as NSURL) {
             data = cachedData as Data
-        } else if let cachedData = await diskCache.data(for: url) {
+        } else if !reloadFromNetwork, let cachedData = await diskCache.data(for: url) {
             data = cachedData
-            loadedFromDisk = true
             rawCache.setObject(cachedData as NSData, forKey: url as NSURL, cost: cachedData.count)
         } else {
-            let download: Download
-            if let existing = downloads[url] {
-                download = existing
-            } else {
-                let created = Download(id: UUID(), task: Task { await imageDataLoader(url) })
-                downloads[url] = created
-                download = created
+            guard !Task.isCancelled else { return nil }
+            let downloadKey = LoadKey(target: url, reloadFromNetwork: reloadFromNetwork)
+            data = await downloads.value(for: downloadKey) { [imageDataLoader] in
+                if let imageDataLoader { return await imageDataLoader(url) }
+                return await Self.download(url, reloadFromNetwork: reloadFromNetwork)
             }
-
-            data = await download.task.value
-            if downloads[url]?.id == download.id { downloads[url] = nil }
             if let data {
                 downloadedData = true
                 rawCache.setObject(data as NSData, forKey: url as NSURL, cost: data.count)
             }
         }
 
-        guard let data else { return nil }
+        guard !Task.isCancelled, let data else { return nil }
 
         // Visible cells await this work; do not seed ImageIO's worker queues at Utility QoS.
-        let decodedImage = await Task.detached(priority: .userInitiated) {
-            Self.decode(data, pixelLimit: request.pixelLimit, scale: request.scale)
-        }.value
+        let decodeTask = Task.detached(priority: .userInitiated) {
+            Task.isCancelled ? nil : Self.decode(data, request: request)
+        }
+        let decodedImage = await withTaskCancellationHandler {
+            await decodeTask.value
+        } onCancel: { decodeTask.cancel() }
+        guard !Task.isCancelled else { return nil }
         guard let decodedImage else {
             rawCache.removeObject(forKey: url as NSURL)
-            if loadedFromDisk {
+            if !reloadFromNetwork && !downloadedData {
                 await diskCache.removeData(for: url)
-                return await loadImage(for: request)
+                return await loadImage(for: request, reloadFromNetwork: true)
             }
             return nil
         }
@@ -2028,8 +2087,9 @@ actor ImageLoader {
         _ = await shared.image(for: imageRequest)
     }
 
-    private static func download(_ url: URL) async -> Data? {
-        var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 15)
+    private static func download(_ url: URL, reloadFromNetwork: Bool) async -> Data? {
+        let policy: URLRequest.CachePolicy = reloadFromNetwork ? .reloadIgnoringLocalCacheData : .returnCacheDataElseLoad
+        var request = URLRequest(url: url, cachePolicy: policy, timeoutInterval: 15)
         request.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse,
@@ -2039,8 +2099,37 @@ actor ImageLoader {
         return data
     }
 
-    private static func decode(_ data: Data, pixelLimit: CGFloat?, scale: CGFloat) -> UIImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+    private static func galleryPixelLimit(for source: CGImageSource, bounds: CGSize, displayScale: CGFloat) -> CGFloat? {
+        // Twelve megapixels is about 48 MiB for an 8-bit RGBA bitmap. An elongated
+        // image can retain a longer edge than a square image under the same budget.
+        let maximumPixels: CGFloat = 12 * 1024 * 1024
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let rawWidth = properties[kCGImagePropertyPixelWidth] as? NSNumber,
+              let rawHeight = properties[kCGImagePropertyPixelHeight] as? NSNumber else {
+            return min(max(bounds.width, bounds.height), sqrt(maximumPixels))
+        }
+        let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        let swapsAxes = (5...8).contains(orientation)
+        let width = CGFloat(truncating: swapsAxes ? rawHeight : rawWidth)
+        let height = CGFloat(truncating: swapsAxes ? rawWidth : rawHeight)
+        // Reject tracking pixels using the original dimensions. A genuine tall
+        // image can have a narrow screen thumbnail and still be readable when zoomed.
+        guard width > displayScale, height > displayScale else { return nil }
+        let fit = min(bounds.width / width, bounds.height / height)
+        let scale = min(1, fit, sqrt(maximumPixels / (width * height)))
+        return max(1, floor(max(width, height) * scale))
+    }
+
+    private static func decode(_ data: Data, request: Request) -> UIImage? {
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else { return nil }
+        let pixelLimit: CGFloat?
+        if let bounds = request.galleryBounds {
+            guard let limit = galleryPixelLimit(for: source, bounds: bounds, displayScale: request.scale) else { return nil }
+            pixelLimit = limit
+        } else {
+            pixelLimit = request.pixelLimit
+        }
         let options: [CFString: Any]
         if let pixelLimit, pixelLimit > 0 {
             options = [
@@ -2057,7 +2146,8 @@ actor ImageLoader {
             ]
         }
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
-        let image = UIImage(cgImage: cgImage, scale: scale, orientation: .up)
+        let image = UIImage(cgImage: cgImage, scale: request.scale, orientation: .up)
+        if request.galleryBounds != nil { return image }
         return image.size.width > 1 && image.size.height > 1 ? image : nil
     }
 }
@@ -3775,6 +3865,8 @@ struct ImageGalleryView: View {
 }
 
 private struct GalleryImagePage: View {
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let url: URL
     let preview: UIImage?
     let isActive: Bool
@@ -3784,18 +3876,18 @@ private struct GalleryImagePage: View {
     @State private var image: UIImage?
     @State private var didFail = false
     @State private var retryAttempt = 0
+    @State private var completedRetryAttempt = 0
     @State private var scale: CGFloat = 1
     @State private var settledScale: CGFloat = 1
     @State private var offset: CGSize = .zero
     @State private var settledOffset: CGSize = .zero
 
-    private var originalRequest: ImageLoader.Request {
-        ImageLoader.request(for: url, targetSize: nil, scale: UIScreen.main.scale)
+    private struct LoadID: Equatable {
+        let request: ImageLoader.Request
+        let retry: Int
     }
 
-    private var displayedImage: UIImage? {
-        image ?? ImageLoader.shared.cachedImage(for: originalRequest) ?? preview
-    }
+    private var displayedImage: UIImage? { image ?? preview }
 
     private func retry() {
         didFail = false
@@ -3804,12 +3896,25 @@ private struct GalleryImagePage: View {
 
     var body: some View {
         GeometryReader { proxy in
+            let size = proxy.size
+            let hasViewport = size.width.isFinite && size.height.isFinite && size.width > 0 && size.height > 0
+            let baseRequest = hasViewport ? ImageLoader.galleryRequest(
+                for: url, viewport: size, zoom: 1, scale: displayScale
+            ) : nil
+            let zoom = image == nil ? 1 : settledScale.rounded(.up)
+            let request = isActive && hasViewport && zoom > 1 ? ImageLoader.galleryRequest(
+                for: url, viewport: size, zoom: zoom, scale: displayScale
+            ) : baseRequest
+            let loadID = isActive ? request.map { LoadID(request: $0, retry: retryAttempt) } : nil
+            // During an interactive swipe an adjacent page can show its cached
+            // screen-sized image without starting a download or retaining a zoom bitmap.
+            let visibleImage = image ?? baseRequest.flatMap { ImageLoader.shared.cachedImage(for: $0) } ?? preview
             ZStack {
                 Color.clear
                     .contentShape(Rectangle())
                     .onTapGesture(perform: onBackgroundTap)
 
-                if let image = displayedImage {
+                if let image = visibleImage {
                     let imageSize = fittedImageSize(image, in: proxy.size)
                     Image(uiImage: image)
                         .resizable()
@@ -3846,7 +3951,7 @@ private struct GalleryImagePage: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
             .overlay(alignment: .topTrailing) {
-                if isActive, didFail, preview != nil, displayedImage != nil {
+                if isActive, didFail, visibleImage != nil {
                     Button(action: retry) {
                         Label("重试高清图", systemImage: "arrow.clockwise")
                             .font(.subheadline)
@@ -3861,11 +3966,15 @@ private struct GalleryImagePage: View {
                     .padding(.top, 48)
                 }
             }
-            .task(id: isActive ? retryAttempt : nil) {
-                guard isActive, image == nil, !didFail, !Task.isCancelled else { return }
-                let loaded = await ImageLoader.shared.image(for: originalRequest)
+            .task(id: loadID) {
+                guard let loadID, !Task.isCancelled else { return }
+                didFail = false
+                let loaded = await ImageLoader.shared.image(
+                    for: loadID.request, reloadFromNetwork: loadID.retry != completedRetryAttempt
+                )
                 guard !Task.isCancelled else { return }
-                image = loaded
+                completedRetryAttempt = loadID.retry
+                if let loaded { image = loaded }
                 didFail = loaded == nil
                 offset = clamped(offset, in: proxy.size, at: scale)
                 settledOffset = clamped(settledOffset, in: proxy.size, at: settledScale)
@@ -3943,7 +4052,7 @@ private struct GalleryImagePage: View {
     }
 
     private func toggleZoom(in size: CGSize) {
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.84)) {
             if scale > 1 {
                 resetZoom()
             } else {

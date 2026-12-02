@@ -859,7 +859,8 @@ private struct EditorialRootView: View {
             if selectedTab == .signal, showsSignalFilters {
                 GoogleSignalFilterOverlay(
                     sentiment: $signalSentiment,
-                    isPresented: $showsSignalFilters
+                    isPresented: $showsSignalFilters,
+                    bottomBarHeight: rootBottomChromeHeight
                 )
             }
         }

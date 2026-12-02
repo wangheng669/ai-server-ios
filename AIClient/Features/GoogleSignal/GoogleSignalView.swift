@@ -100,8 +100,23 @@ struct CompanyNewsItem: Codable, Sendable, Identifiable, Equatable {
 
 }
 
-struct CompanyNewsDisplayList: Sendable {
-    private(set) var items: [CompanyNewsItem] = []
+private struct CompanyNewsRow: Identifiable, Sendable {
+    let item: CompanyNewsItem
+    let publishedAt: Date?
+    let usesXBodyForTitle: Bool
+    let xTranslationKey: String?
+    var id: Int64 { item.id }
+
+    init(_ item: CompanyNewsItem) {
+        self.item = item
+        publishedAt = GoogleSignalDateParser.date(from: item.publishedAt)
+        usesXBodyForTitle = item.usesXBodyForTitle
+        xTranslationKey = item.xTweetID.map { FeedTranslationCache.xKey(tweetID: $0, original: item.originalContent) }
+    }
+}
+
+private struct CompanyNewsDisplayList: Sendable {
+    private(set) var items: [CompanyNewsRow] = []
     private var ids = Set<Int64>()
     private var urls = Set<String>()
     private var contents = Set<String>()
@@ -114,7 +129,7 @@ struct CompanyNewsDisplayList: Sendable {
             ids.insert(item.id)
             if !item.sourceURL.isEmpty { urls.insert(item.sourceURL) }
             if let content { contents.insert(content) }
-            items.append(item)
+            items.append(CompanyNewsRow(item))
         }
     }
     func appending(_ candidates: [CompanyNewsItem]) async -> Self {
@@ -227,6 +242,12 @@ struct GoogleSignalView: View {
         let retry: Int
     }
 
+    private struct TitleBatch {
+        let id = UUID()
+        let filter: Filter
+        let titles: [String]
+    }
+
     private struct ListSnapshot {
         let list: CompanyNewsDisplayList
         let loadedAt: Date
@@ -241,7 +262,8 @@ struct GoogleSignalView: View {
     @State private var catalogError: String?
     @State private var company = ""
     @State private var displayList = CompanyNewsDisplayList()
-    @State private var selected: CompanyNewsItem?
+    @State private var selected: CompanyNewsRow?
+    @State private var titleBatch: TitleBatch?
     @State private var loadingFilter: Filter?
     @State private var loadingMore = false
     @State private var hasMore = false
@@ -259,7 +281,7 @@ struct GoogleSignalView: View {
     private var filter: Filter { Filter(company: company, sentiment: sentiment) }
     private var isActive: Bool { rootTabIsActive && scenePhase == .active }
     private var requestKey: RequestKey { RequestKey(isActive: isActive, filter: filter, retry: retry) }
-    private var items: [CompanyNewsItem] {
+    private var items: [CompanyNewsRow] {
         loadedFilter == filter ? displayList.items : snapshots[filter]?.list.items ?? []
     }
     private var paginationTaskCursor: String? {
@@ -271,30 +293,36 @@ struct GoogleSignalView: View {
     var body: some View {
         VStack(spacing: 0) {
             if !companies.isEmpty {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 8) {
-                        ForEach(companies) { entry in
-                            Button {
-                                guard company != entry.id else { return }
-                                error = nil
-                                UserDefaults.standard.set(entry.id, forKey: companyPreference)
-                                company = entry.id
-                            } label: {
-                                Text(entry.name)
-                                    .font(.system(size: 14, weight: company == entry.id ? .semibold : .medium))
-                                    .padding(.horizontal, 16)
-                                    .frame(minHeight: 44)
-                                    .foregroundStyle(company == entry.id ? Color.white : Color.primary)
-                                    .background(company == entry.id ? InvestmentDesign.accent : Color.primary.opacity(0.04), in: Capsule())
+                ScrollViewReader { reader in
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 8) {
+                            ForEach(companies) { entry in
+                                Button {
+                                    guard company != entry.id else { return }
+                                    error = nil
+                                    UserDefaults.standard.set(entry.id, forKey: companyPreference)
+                                    company = entry.id
+                                } label: {
+                                    Text(entry.name)
+                                        .font(.system(size: 14, weight: company == entry.id ? .semibold : .medium))
+                                        .padding(.horizontal, 16)
+                                        .frame(minHeight: 44)
+                                        .foregroundStyle(company == entry.id ? Color.white : Color.primary)
+                                        .background(company == entry.id ? InvestmentDesign.accent : Color.primary.opacity(0.04), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .id(entry.id)
+                                .accessibilityIdentifier("signal-company-\(entry.id)")
+                                .accessibilityValue(company == entry.id ? "\(items.count) 条资讯" : "")
+                                .accessibilityAddTraits(company == entry.id ? .isSelected : [])
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("signal-company-\(entry.id)")
-                            .accessibilityValue(company == entry.id ? "\(items.count) 条资讯" : "")
-                            .accessibilityAddTraits(company == entry.id ? .isSelected : [])
-                        }
-                    }.padding(.horizontal, 18)
+                        }.padding(.horizontal, 18)
+                    }
+                    .scrollIndicators(.hidden)
+                    .onChange(of: company, initial: true) { _, selectedID in
+                        if !selectedID.isEmpty { reader.scrollTo(selectedID, anchor: .center) }
+                    }
                 }
-                .scrollIndicators(.hidden)
                 .padding(.vertical, 8)
             }
             if error == nil && catalogError == nil && (!catalogLoaded || (!company.isEmpty && loadedFilter != filter && items.isEmpty)
@@ -335,21 +363,21 @@ struct GoogleSignalView: View {
                         if items.isEmpty && error == nil && catalogLoaded && catalogError == nil {
                             ContentUnavailableView("暂无相关资讯", systemImage: "newspaper", description: Text("新内容完成分析后会出现在这里"))
                         }
-                        ForEach(items) { item in
-                            Button { selected = item } label: {
+                        ForEach(items) { row in
+                            Button { selected = row } label: {
                                 VStack(alignment: .leading, spacing: 8) {
                                     HStack(alignment: .top) {
-                                        CompanyNewsTitle(item: item, isActive: isActive)
+                                        CompanyNewsTitle(row: row, isActive: isActive)
                                             .font(.body.weight(.medium))
                                             .multilineTextAlignment(.leading)
                                         Spacer(minLength: 8)
-                                        Text(item.sentimentTitle).font(.caption).foregroundStyle(.secondary)
+                                        Text(row.item.sentimentTitle).font(.caption).foregroundStyle(.secondary)
                                     }
-                                    Text([item.displayAuthor, GoogleSignalDatePresentation.detail(GoogleSignalDateParser.date(from: item.publishedAt))].joined(separator: " · "))
+                                    Text([row.item.displayAuthor, GoogleSignalDatePresentation.detail(row.publishedAt)].joined(separator: " · "))
                                         .font(.caption).foregroundStyle(.secondary)
                                 }.padding(.horizontal, 18).padding(.vertical, 14).contentShape(Rectangle())
                             }.buttonStyle(.plain)
-                            .accessibilityIdentifier("signal-news-\(item.id)")
+                            .accessibilityIdentifier("signal-news-\(row.id)")
                             Divider().padding(.leading, 18)
                         }
                         if !items.isEmpty || hasMore {
@@ -380,7 +408,7 @@ struct GoogleSignalView: View {
                 .refreshable { await load(reset: true, force: true) }
             }
         }
-        .appSheet(item: $selected) { item in CompanyNewsDetail(item: item, companies: companies) }
+        .appSheet(item: $selected) { row in CompanyNewsDetail(row: row, companies: companies) }
         .onChange(of: sentiment) { _, _ in error = nil }
         .task(id: "\(isActive)-\(catalogRetry)") {
             guard isActive else { return }
@@ -402,6 +430,10 @@ struct GoogleSignalView: View {
                     catalogError = "公司目录读取失败。\(NetworkErrorPresentation.message(for: error))"
                 }
             }
+        }
+        .task(id: isActive && titleBatch?.filter == filter ? titleBatch?.id : nil, priority: .utility) {
+            guard #available(iOS 26.0, *), isActive, let titleBatch, titleBatch.filter == filter else { return }
+            await FeedTranslationCache.shared.pretranslate(titleBatch.titles)
         }
         .task(id: requestKey) {
             guard isActive, !company.isEmpty else { return }
@@ -475,12 +507,14 @@ struct GoogleSignalView: View {
             }
             let page = try await network
             guard !Task.isCancelled, isActive, current == generation, requestedFilter == filter else { return }
+            let previousListCount = reset ? 0 : displayList.items.count
             let prepared = await (reset ? CompanyNewsDisplayList() : displayList).appending(page.items)
             guard !Task.isCancelled, isActive, current == generation, requestedFilter == filter else { return }
             displayList = prepared
             if #available(iOS 26.0, *) {
-                let titles = page.items.prefix(12).filter { !$0.usesXBodyForTitle }.map(\.displayTitle)
-                Task { await FeedTranslationCache.shared.pretranslate(titles) }
+                let titles = prepared.items.dropFirst(previousListCount).prefix(12)
+                    .filter { !$0.usesXBodyForTitle }.map(\.item.displayTitle)
+                titleBatch = titles.isEmpty ? nil : TitleBatch(filter: requestedFilter, titles: titles)
             }
             loadedFilter = requestedFilter
             if reset { loadedAt = Date() }
@@ -505,32 +539,31 @@ struct GoogleSignalView: View {
 }
 
 private struct CompanyNewsTitle: View {
-    let item: CompanyNewsItem
+    let row: CompanyNewsRow
     var isActive = true
     var detail = false
 
     var body: some View {
-        if item.usesXBodyForTitle, item.xTweetID != nil {
-            CompanyNewsXText(item: item, isActive: isActive, asTitle: true, detail: detail)
+        if row.usesXBodyForTitle, row.xTranslationKey != nil {
+            CompanyNewsXText(row: row, isActive: isActive, asTitle: true, detail: detail)
         } else {
-            LocalTranslatedText(original: item.displayTitle, detail: detail)
+            LocalTranslatedText(original: row.item.displayTitle, detail: detail, enabled: isActive)
         }
     }
 }
 
 private struct CompanyNewsXText: View {
-    let item: CompanyNewsItem
+    let row: CompanyNewsRow
     var isActive = true
     var asTitle = false
     let detail: Bool
 
     var body: some View {
-        if let tweetID = item.xTweetID {
-            let key = FeedTranslationCache.xKey(tweetID: tweetID, original: item.originalContent)
-            Content(item: item, tweetID: tweetID, isActive: isActive, asTitle: asTitle, detail: detail, key: key)
+        if let tweetID = row.item.xTweetID, let key = row.xTranslationKey {
+            Content(item: row.item, tweetID: tweetID, isActive: isActive, asTitle: asTitle, detail: detail, key: key)
                 .id(key)
         } else {
-            LocalTranslatedText(original: item.originalContent, serverChinese: item.contentZH, detail: detail)
+            LocalTranslatedText(original: row.item.originalContent, serverChinese: row.item.contentZH, detail: detail, enabled: isActive)
         }
     }
 
@@ -584,7 +617,8 @@ private struct CompanyNewsXText: View {
 }
 
 private struct CompanyNewsDetail: View {
-    let item: CompanyNewsItem
+    let row: CompanyNewsRow
+    private var item: CompanyNewsItem { row.item }
     let companies: [CompanyNewsCompany]
     @State private var originalArticle: String?
     @State private var browser: InAppBrowserDestination?
@@ -593,7 +627,7 @@ private struct CompanyNewsDetail: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    CompanyNewsTitle(item: item, detail: true).font(.title2.bold())
+                    CompanyNewsTitle(row: row, detail: true).font(.title2.bold())
                     Text(item.displayAuthor).foregroundStyle(.secondary)
                     HStack {
                         ForEach(companies) { company in
@@ -608,7 +642,7 @@ private struct CompanyNewsDetail: View {
                         if !item.quoteContent.isEmpty { LocalTranslatedText(original: item.quoteContent, detail: true) }
                         if !item.replyContent.isEmpty { LocalTranslatedText(original: item.replyContent, detail: true) }
                     } else {
-                        CompanyNewsXText(item: item, detail: true).textSelection(.enabled)
+                        CompanyNewsXText(row: row, detail: true).textSelection(.enabled)
                         if !item.quoteContent.isEmpty {
                             Text("引用").font(.headline)
                             LocalTranslatedText(original: item.quoteContent, detail: true).textSelection(.enabled)
@@ -649,25 +683,48 @@ struct GoogleSignalFilterButton: View {
 struct GoogleSignalFilterOverlay: View {
     @Binding var sentiment: GoogleSignalSentimentFilter
     @Binding var isPresented: Bool
+    let bottomBarHeight: CGFloat
+
     var body: some View {
         ZStack(alignment: .bottom) {
             Color.black.opacity(0.12).ignoresSafeArea().onTapGesture { isPresented = false }
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("公司资讯筛选").font(.headline)
-                    Spacer()
-                    DetailSheetCloseButton(action: { isPresented = false }, accessibilityLabel: "关闭筛选")
-                }
-                ForEach(GoogleSignalSentimentFilter.allCases) { value in
-                    Button { sentiment = value; isPresented = false } label: {
-                        HStack { Text(value.title); Spacer(); if sentiment == value { Image(systemName: "checkmark") } }.padding(.vertical, 6)
-                    }
-                }
-            }.padding(18).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18)).padding(.horizontal, 18).padding(.bottom, 130)
+            ViewThatFits(in: .vertical) {
+                options.fixedSize(horizontal: false, vertical: true)
+                ScrollView { options }
+            }
+            .padding(18)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+            .padding(.horizontal, 18)
+            .padding(.bottom, bottomBarHeight + 8)
         }
         .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape) { isPresented = false }
+    }
+
+    private var options: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("公司资讯筛选").font(.headline)
+                Spacer()
+                DetailSheetCloseButton(action: { isPresented = false }, accessibilityLabel: "关闭筛选")
+            }
+            ForEach(GoogleSignalSentimentFilter.allCases) { value in
+                Button {
+                    sentiment = value
+                    isPresented = false
+                } label: {
+                    HStack {
+                        Text(value.title)
+                        Spacer()
+                        if sentiment == value { Image(systemName: "checkmark").accessibilityHidden(true) }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityAddTraits(value == sentiment ? .isSelected : [])
+            }
+        }
     }
 }
 enum GoogleSignalDateParser {

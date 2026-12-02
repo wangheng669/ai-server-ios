@@ -1523,7 +1523,8 @@ private func marketChartDisplayArtifacts(
     let movingAverages = [5, 10, 20, 60].filter { $0 <= points.count }.map { period in
         MarketMovingAverageSeries(period: period, values: marketMovingAverageValues(points, period: period))
     }
-    let drawnPointCount = Set(presentation.lineSegments.flatMap(\.indices)).count
+    // Every adjacent pair belongs to a segment, including explicit gaps. Segment boundaries share endpoints.
+    let drawnPointCount = points.count
     try Task.checkCancellation()
     return MarketChartDisplayArtifacts(
         chart: chart, presentation: presentation,
@@ -1601,6 +1602,9 @@ private func marketChartLineSegments(points: [MarketChartPoint], chart: MarketCh
     }
     let intervalMilliseconds = marketChartIntervalMinutes(chart.interval).map { Int64($0) * 60 * 1_000 }
     let canInferMissing = chart.quality.status == .repairing || chart.quality.status == .partial
+    let gaps = chart.quality.missing.sorted { $0.startTimestamp < $1.startTimestamp }
+    var nextGap = 0
+    var furthestGapEnd: Int64?
     var segments: [MarketChartLineSegment] = []
     var indices: [Int] = []
     var isRegular = false
@@ -1609,9 +1613,13 @@ private func marketChartLineSegments(points: [MarketChartPoint], chart: MarketCh
         let previous = points[index - 1]
         let current = points[index]
         let edgeIsRegular = marketChartLineSession(current) == "regular"
-        let explicitMissing = chart.quality.missing.contains { gap in
-            gap.startTimestamp <= current.timestamp && gap.endTimestamp >= previous.timestamp
+        // Both the edges and gap starts advance in time. Keep overlapping gaps active through their last end.
+        while nextGap < gaps.count, gaps[nextGap].startTimestamp <= current.timestamp {
+            let end = gaps[nextGap].endTimestamp
+            furthestGapEnd = max(furthestGapEnd ?? end, end)
+            nextGap += 1
         }
+        let explicitMissing = furthestGapEnd.map { $0 >= previous.timestamp } ?? false
         let inferredMissing = canInferMissing && intervalMilliseconds.map { interval in
             current.timestamp - previous.timestamp > interval * 3 / 2
                 && marketChartPointsShareOpenSession(previous, current, analysis: chart.analysis)
@@ -1668,8 +1676,8 @@ private func marketChartIntervalMinutes(_ interval: String?) -> Int? {
 }
 
 struct MarketChartSessionBreak: Equatable, Sendable {
-    let previousTimestamp: Int64
-    let currentTimestamp: Int64
+    let previousIndex: Int
+    let currentIndex: Int
     let label: String
 }
 
@@ -1677,7 +1685,9 @@ func marketChartSessionBreak(points: [MarketChartPoint], chart: MarketChart) -> 
     guard let minutes = marketChartIntervalMinutes(chart.interval), points.count > 1 else { return nil }
     let duration = Int64(minutes) * 60_000
     let convention = chart.analysis.candleTimestamp
-    for (previous, current) in zip(points, points.dropFirst()) {
+    for index in 1..<points.count {
+        let previous = points[index - 1]
+        let current = points[index]
         guard let first = chart.analysis.sessionWindows.first(where: { $0.contains(previous.timestamp, convention: convention) }),
               let last = chart.analysis.sessionWindows.first(where: { $0.contains(current.timestamp, convention: convention) }),
               first.tradingDate == last.tradingDate, first.endTimestamp < last.startTimestamp,
@@ -1686,7 +1696,7 @@ func marketChartSessionBreak(points: [MarketChartPoint], chart: MarketChart) -> 
         let currentStart = convention == .intervalEnd ? current.timestamp - 60_000 : current.timestamp
         guard previousEnd == first.endTimestamp, currentStart == last.startTimestamp else { continue }
         return MarketChartSessionBreak(
-            previousTimestamp: previous.timestamp, currentTimestamp: current.timestamp,
+            previousIndex: index - 1, currentIndex: index,
             label: ["CN", "HK", "JP"].contains(chart.market) ? "午间休市" : "日间休市"
         )
     }

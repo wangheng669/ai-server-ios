@@ -175,6 +175,10 @@ struct ResearchHomeView: View {
                 catch { return }
             }
         }
+        .modifier(MarketChartRetryInterest(
+            store: store,
+            keys: shouldRefreshIndexCharts ? Set(ResearchHomeContent.chartSymbols.map { ChartKey(symbol: $0, range: .day) }) : []
+        ))
         .task(id: shouldRefreshIndexCharts) {
             guard shouldRefreshIndexCharts else { return }
             while !Task.isCancelled {
@@ -1412,6 +1416,9 @@ private struct ResearchStockQuotes: View {
                 .accessibilityIdentifier("research-stock-\(entry.id)")
             }
         }
+        .modifier(MarketChartRetryInterest(
+            store: store, keys: Set(extendedPriceSymbols.map { ChartKey(symbol: $0, range: .day) })
+        ))
         .task(id: extendedPriceSymbols) {
             let symbols = extendedPriceSymbols
             guard !symbols.isEmpty else { return }
