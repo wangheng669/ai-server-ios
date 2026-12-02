@@ -622,19 +622,17 @@ private struct XiaohongshuNotePhotos: View {
     }
 
     private func photo(_ image: XiaohongshuNoteImage, at index: Int) -> some View {
-        Button {
-            selection = ImageGallerySelection(urls: images.map(\.url), initialIndex: index)
-        } label: {
-            RemoteImage(
-                url: image.url,
-                targetWidth: images.count == 1 ? nil : imageWidth(image),
-                height: images.count == 1 ? 254 : 184,
-                cornerRadius: 12,
-                contentMode: .fit
-            )
-            .background(InvestmentDesign.secondarySurface, in: RoundedRectangle(cornerRadius: 12))
-        }
-        .buttonStyle(.plain)
+        RemoteImage(
+            url: image.url,
+            targetWidth: images.count == 1 ? nil : imageWidth(image),
+            height: images.count == 1 ? 254 : 184,
+            cornerRadius: 12,
+            contentMode: .fit,
+            onTap: { preview in
+                selection = ImageGallerySelection(urls: images.map(\.url), initialIndex: index, preview: preview)
+            }
+        )
+        .background(InvestmentDesign.secondarySurface, in: RoundedRectangle(cornerRadius: 12))
         .accessibilityLabel("查看笔记图片 \(index + 1)")
     }
 

@@ -310,10 +310,18 @@ struct YouTubeVideoDetailView: View {
     }
 
     private func videoPoster(instanceID: String) -> some View {
-        ZStack {
+        let screen = UIScreen.main
+        let request = video.coverURL.map {
+            ImageLoader.request(
+                for: $0,
+                targetSize: ImageLoader.youtubeCardCoverSize(screenWidth: screen.bounds.width),
+                scale: screen.scale
+            )
+        }
+        return ZStack {
             Color.black.overlay {
-                AsyncImage(url: video.coverURL) { phase in
-                    if let image = phase.image { image.resizable().scaledToFill() }
+                CachedImageContent(request: request) { image, _ in
+                    if let image { Image(uiImage: image).resizable().scaledToFill() }
                 }
             }
             LinearGradient(colors: [.black.opacity(0.08), .black.opacity(0.42)], startPoint: .top, endPoint: .bottom)

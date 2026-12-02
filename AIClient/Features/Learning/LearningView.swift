@@ -1329,15 +1329,23 @@ private struct WeeklyStudyCard: View {
     }
 }
 
+private extension LearningVideoLesson {
+    var posterRequest: ImageLoader.Request? {
+        coverURL.map {
+            ImageLoader.request(for: $0, targetSize: CGSize(width: 320, height: 180), scale: UIScreen.main.scale)
+        }
+    }
+}
+
 private struct LearningVideoLessonCard: View {
     let lesson: LearningVideoLesson
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ZStack(alignment: .bottomLeading) {
-                AsyncImage(url: lesson.coverURL) { phase in
-                    if case let .success(image) = phase {
-                        image.resizable().scaledToFill()
+                CachedImageContent(request: lesson.posterRequest) { image, _ in
+                    if let image {
+                        Image(uiImage: image).resizable().scaledToFill()
                     } else {
                         LinearGradient(
                             colors: [
@@ -1413,17 +1421,22 @@ private struct LearningVideoLessonDetailView: View {
     @State private var playbackDuration = 0.0
     @State private var timeObserver: Any?
     @State private var showsFullscreenPlayer = false
-    @State private var posterImage: UIImage?
 
     init(seed: LearningVideoLesson) {
         _lesson = State(initialValue: seed)
     }
 
     var body: some View {
+        CachedImageContent(request: lesson.posterRequest) { image, _ in
+            detail(posterImage: image)
+        }
+    }
+
+    private func detail(posterImage: UIImage?) -> some View {
         ZStack {
             KnowledgePagePalette.canvas.ignoresSafeArea()
             VStack(spacing: 0) {
-                videoSurface
+                videoSurface(posterImage: posterImage)
                     .clipShape(.rect(cornerRadius: 16))
                     .padding(.horizontal, 16)
                     .padding(.top, 10)
@@ -1464,7 +1477,6 @@ private struct LearningVideoLessonDetailView: View {
                 if let player {
                     LearningInlineVideoPlayer(
                         player: player,
-                        posterURL: lesson.coverURL,
                         posterImage: posterImage,
                         isPlaying: $isPlaying,
                         currentTime: $currentPlaybackTime,
@@ -1510,16 +1522,6 @@ private struct LearningVideoLessonDetailView: View {
                 if !Task.isCancelled { detailState = .failed }
             }
         }
-        .task(id: lesson.coverURL) {
-            posterImage = nil
-            guard let url = lesson.coverURL else { return }
-            let image = await ImageLoader.load(
-                url,
-                targetSize: CGSize(width: 1_200, height: 675)
-            )
-            guard !Task.isCancelled, lesson.coverURL == url else { return }
-            posterImage = image
-        }
         .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime)) { notification in
             guard let failedItem = notification.object as? AVPlayerItem,
                   failedItem === player?.currentItem else { return }
@@ -1541,14 +1543,13 @@ private struct LearningVideoLessonDetailView: View {
         currentPlaybackTime.isFinite ? Int(max(0, currentPlaybackTime)) : 0
     }
 
-    private var videoSurface: some View {
+    private func videoSurface(posterImage: UIImage?) -> some View {
         ZStack {
             Color.black
 
             if let player {
                 LearningInlineVideoPlayer(
                     player: player,
-                    posterURL: lesson.coverURL,
                     posterImage: posterImage,
                     isPlaying: $isPlaying,
                     currentTime: $currentPlaybackTime,
@@ -1557,9 +1558,9 @@ private struct LearningVideoLessonDetailView: View {
                     presentFullscreenPlayer()
                 }
             } else {
-                AsyncImage(url: lesson.coverURL) { phase in
-                    if case let .success(image) = phase {
-                        image.resizable().scaledToFill()
+                Group {
+                    if let posterImage {
+                        Image(uiImage: posterImage).resizable().scaledToFill()
                     } else {
                         LinearGradient(
                             colors: [.black, KnowledgePagePalette.accent.opacity(0.7)],
@@ -1903,7 +1904,6 @@ private struct LearningVideoLoadingIndicator: View {
 
 private struct LearningInlineVideoPlayer: View {
     let player: AVPlayer
-    let posterURL: URL?
     let posterImage: UIImage?
     @Binding var isPlaying: Bool
     @Binding var currentTime: Double
@@ -1940,26 +1940,12 @@ private struct LearningInlineVideoPlayer: View {
                     }
                 }
 
-            if !isVideoReady {
-                Group {
-                    if let posterImage {
-                        Image(uiImage: posterImage)
-                            .resizable()
-                            .scaledToFill()
-                    } else {
-                        AsyncImage(url: posterURL) { phase in
-                            if case let .success(image) = phase {
-                                image
-                                    .resizable()
-                                    .scaledToFill()
-                            } else {
-                                Color.clear
-                            }
-                        }
-                    }
-                }
-                .allowsHitTesting(false)
-                .transition(.opacity)
+            if !isVideoReady, let posterImage {
+                Image(uiImage: posterImage)
+                    .resizable()
+                    .scaledToFill()
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
             }
 
             if showsControls {

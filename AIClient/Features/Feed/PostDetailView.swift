@@ -74,7 +74,8 @@ struct PostDetailView: View {
     @State private var isLoadingWeiboComments = false
     @State private var weiboCommentsError: String?
     @State private var selectedXAuthor: XAuthorDestination?
-    @State private var selectedXContextPost: Post?
+    @State private var selectedXContextPost: XContextDestination?
+    private let xImagePreviews: [String: URL]
     @State private var xLiveDetail: XTweetDetailItem?
     @State private var xLiveTranslation: (input: XTranslationInput, text: String)?
     @State private var xLiveReplyContext: XReplyContext?
@@ -88,14 +89,23 @@ struct PostDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.knowledgeReading) private var knowledgeReading
 
+    private struct XContextDestination: Identifiable {
+        let post: Post
+        var photoPreviews: [String: URL] = [:]
+
+        var id: Int { post.id }
+    }
+
     init(
         post: Post,
         preloadedNewYorkTimesPost: Post? = nil,
         rssAvatarURL: URL? = nil,
         loadsStoredDetail: Bool = true,
         prefersFullOriginal: Bool = false,
-        autoplaysYouTube: Bool = true
+        autoplaysYouTube: Bool = true,
+        xImagePreviews: [String: URL] = [:]
     ) {
+        self.xImagePreviews = xImagePreviews
         self.prefersFullOriginal = prefersFullOriginal
         self.loadsStoredDetail = loadsStoredDetail
         self.autoplaysYouTube = autoplaysYouTube
@@ -156,9 +166,12 @@ struct PostDetailView: View {
         .navigationDestination(item: $selectedXAuthor) { author in
             XAuthorPostsView(author: author)
         }
-        .appSheet(item: $selectedXContextPost) { contextPost in
+        .appSheet(item: $selectedXContextPost) { destination in
             NavigationStack {
-                PostDetailView(post: contextPost, loadsStoredDetail: false, prefersFullOriginal: true)
+                PostDetailView(
+                    post: destination.post, loadsStoredDetail: false, prefersFullOriginal: true,
+                    xImagePreviews: destination.photoPreviews
+                )
             }
             .readingSheetPresentation()
         }
@@ -362,8 +375,8 @@ struct PostDetailView: View {
         }
     }
 
-    private func openNewYorkTimesPhoto(_ url: URL) {
-        imageGallerySelection = ImageGallerySelection(urls: [url], initialIndex: 0)
+    private func openNewYorkTimesPhoto(_ url: URL, preview: UIImage?) {
+        imageGallerySelection = ImageGallerySelection(urls: [url], initialIndex: 0, preview: preview)
     }
 
     private func newYorkTimesCover(
@@ -623,13 +636,11 @@ struct PostDetailView: View {
     }
 
     private func rssReaderImage(_ url: URL, dimensions: PostImageDimensions?, isWeChat: Bool = false) -> some View {
-        Button {
-            imageGallerySelection = ImageGallerySelection(urls: [MediaURL.articleImage(url)], initialIndex: 0)
-        } label: {
-            RSSArticleImage(url: url, dimensions: dimensions, isWeChat: isWeChat)
+        RSSArticleImage(url: url, dimensions: dimensions, isWeChat: isWeChat) { preview in
+            imageGallerySelection = ImageGallerySelection(
+                urls: [MediaURL.articleImage(url)], initialIndex: 0, preview: preview
+            )
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("查看文章配图")
     }
 
     private func rssReaderParagraphText(_ text: String) -> String {
@@ -708,10 +719,11 @@ struct PostDetailView: View {
                                 index: 0,
                                 count: 1,
                                 initialAspectRatio: post.weiboImageAspectRatio(for: url)
-                            ) {
+                            ) { preview in
                                 imageGallerySelection = ImageGallerySelection(
                                     urls: post.weiboDetailImageURLs,
-                                    initialIndex: 0
+                                    initialIndex: 0,
+                                    preview: preview
                                 )
                             }
                         } else if !post.weiboDetailImageURLs.isEmpty {
@@ -724,10 +736,11 @@ struct PostDetailView: View {
                                         isCompact: true,
                                         compactHeight: weiboGridImageHeight,
                                         initialAspectRatio: post.weiboImageAspectRatio(for: url)
-                                    ) {
+                                    ) { preview in
                                         imageGallerySelection = ImageGallerySelection(
                                             urls: post.weiboDetailImageURLs,
-                                            initialIndex: index
+                                            initialIndex: index,
+                                            preview: preview
                                         )
                                     }
                                 }
@@ -2028,7 +2041,7 @@ struct PostDetailView: View {
                                         text: reply.text, textZH: reply.textZH,
                                         authorName: reply.authorName, screenName: reply.screenName,
                                         avatarURL: reply.avatarURL, media: []
-                                    )
+                                    ).map { XContextDestination(post: $0) }
                                 }
                                 .accessibilityAddTraits(.isButton)
                                 .accessibilityHint("打开被回复的原帖")
@@ -2058,11 +2071,7 @@ struct PostDetailView: View {
                                 .padding(.top, 16)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
-                                    selectedXContextPost = Post.xContextPost(
-                                        tweetID: quote.id, text: quote.text, textZH: quote.textZH,
-                                        authorName: quote.author?.name, screenName: quote.author?.screenName,
-                                        avatarURL: quote.author?.profileImageURL, media: quote.media ?? []
-                                    )
+                                    openXQuote(quote, displayedMedia: media.quotedMedia)
                                 }
                                 .accessibilityElement(children: .combine)
                                 .accessibilityAddTraits(.isButton)
@@ -2354,9 +2363,12 @@ struct PostDetailView: View {
     @ViewBuilder
     private func xDetailMediaView(_ media: XPostMediaPresentation) -> some View {
         if let videoURL = media.videoURL {
+            let storedPoster = post.videoURLs.first == videoURL ? post.xFeedVideoPoster : nil
             XVideoPlayerView(
                 url: videoURL,
-                thumbnailURL: post.videoPoster.flatMap(MediaURL.image) ?? xLiveDetail?.videoPreviewURL ?? post.previewURL,
+                thumbnailURL: storedPoster ?? xLiveDetail?.videoPreviewURL ?? post.previewURL,
+                fallbackThumbnailURL: post.videoPoster.flatMap(MediaURL.image),
+                usesTimelinePoster: true,
                 generatesThumbnailWhenMissing: false,
                 reportsPlaybackEvents: true,
                 observationSurface: "x-detail"
@@ -2371,7 +2383,8 @@ struct PostDetailView: View {
                 singleImageHeight: detailImageHeight,
                 availableWidth: UIScreen.main.bounds.width - 20,
                 cornerRadius: 14,
-                displaysVideoPlayer: false
+                displaysVideoPlayer: false,
+                xImagePreviews: xImagePreviews
             )
         }
     }
@@ -2401,6 +2414,24 @@ struct PostDetailView: View {
                 cornerRadius: 14
             )
         }
+    }
+
+    private func openXQuote(_ quote: XQuotedPost, displayedMedia: [XQuotedMedia]) {
+        guard let contextPost = Post.xContextPost(
+            tweetID: quote.id, text: quote.text, textZH: quote.textZH,
+            authorName: quote.author?.name, screenName: quote.author?.screenName,
+            avatarURL: quote.author?.profileImageURL, media: quote.media ?? []
+        ) else { return }
+
+        let previews = displayedMedia.compactMap { media -> (String, URL)? in
+            guard let originalURL = media.postImage.flatMap({ MediaURL.image($0.url) }),
+                  let previewURL = media.feedDisplayURL else { return nil }
+            return (MediaURL.xMediaIdentity(originalURL), previewURL)
+        }
+        selectedXContextPost = XContextDestination(
+            post: contextPost,
+            photoPreviews: Dictionary(previews, uniquingKeysWith: { first, _ in first })
+        )
     }
 
     private var xDetailQuote: XQuotedPost? {
@@ -3709,6 +3740,7 @@ private struct RSSArticleImage: View {
     let url: URL
     let dimensions: PostImageDimensions?
     let isWeChat: Bool
+    let onOpen: (UIImage?) -> Void
 
     static func decodingSize(isWeChat: Bool) -> CGSize {
         CGSize(width: max(UIScreen.main.bounds.width - (isWeChat ? 36 : 40), 240), height: isWeChat ? 760 : 520)
@@ -3730,8 +3762,10 @@ private struct RSSArticleImage: View {
                         url: MediaURL.articleImage(url),
                         height: geometry.size.height,
                         contentMode: .fit,
-                        decodingSize: Self.decodingSize(isWeChat: isWeChat)
+                        decodingSize: Self.decodingSize(isWeChat: isWeChat),
+                        onTap: onOpen
                     )
+                    .accessibilityLabel("查看文章配图")
                 }
             }
             .background(isWeChat ? .clear : Color(uiColor: .secondarySystemBackground))
@@ -3748,7 +3782,7 @@ private struct WeiboDetailImage: View {
     var isCompact = false
     var compactHeight: CGFloat = 172
     var initialAspectRatio: CGFloat?
-    let onOpen: () -> Void
+    let onOpen: (UIImage?) -> Void
 
     private var availableWidth: CGFloat {
         max(UIScreen.main.bounds.width - 32, 240)
@@ -3775,8 +3809,11 @@ private struct WeiboDetailImage: View {
                 url: url,
                 height: imageHeight,
                 cornerRadius: 8,
-                contentMode: (isLongImage || isCompact) ? .fill : .fit
+                contentMode: (isLongImage || isCompact) ? .fill : .fit,
+                onTap: onOpen
             )
+            .accessibilityLabel("微博配图，第 \(index + 1) 张，共 \(count) 张")
+            .accessibilityHint(count > 1 ? "双击全屏查看并左右滑动切换" : "双击全屏查看")
 
             if isLongImage {
                 HStack(spacing: 5) {
@@ -3788,6 +3825,8 @@ private struct WeiboDetailImage: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 10)
                 .background(.black.opacity(0.58))
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
         }
         .frame(maxWidth: .infinity)
@@ -3796,11 +3835,8 @@ private struct WeiboDetailImage: View {
         .overlay {
             RoundedRectangle(cornerRadius: 8)
                 .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
+                .allowsHitTesting(false)
         }
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onOpen)
-        .accessibilityLabel("微博配图，第 \(index + 1) 张，共 \(count) 张")
-        .accessibilityHint(count > 1 ? "双击全屏查看并左右滑动切换" : "双击全屏查看")
     }
 }
 
@@ -3808,7 +3844,7 @@ private struct NewYorkTimesArticleImage: View {
     let photo: NewYorkTimesArticlePhoto
     let height: CGFloat
     var coverDisplayURL: URL? = nil
-    let onOpen: (URL) -> Void
+    let onOpen: (URL, UIImage?) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -3818,14 +3854,10 @@ private struct NewYorkTimesArticleImage: View {
                 contentMode: .fit,
                 decodingSize: coverDisplayURL.map { _ in
                     ImageLoader.newYorkTimesCoverSize(screenWidth: UIScreen.main.bounds.width)
-                }
+                },
+                onTap: { onOpen(photo.url, $0) }
             )
-            .contentShape(Rectangle())
-            .onTapGesture { onOpen(photo.url) }
-            .accessibilityElement(children: .ignore)
             .accessibilityLabel("查看文章配图")
-            .accessibilityAddTraits(.isButton)
-            .accessibilityAction { onOpen(photo.url) }
 
             if let caption = photo.caption, !caption.isEmpty {
                 Text(caption)
