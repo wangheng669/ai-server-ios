@@ -302,7 +302,7 @@ struct LearningView: View {
 
             Divider().padding(.leading, 64)
 
-            directoryEntry(.ideology, subtitle: directoryStatus(for: ideologyPeople.count)) {
+            directoryEntry(.ideology, subtitle: directoryStatus(for: peopleStore.directory.ideologyPeople.count)) {
                 knowledgeSymbol(.ideology)
             }
 
@@ -406,12 +406,17 @@ struct LearningView: View {
             .appSheet(isPresented: ideologyPersonIsPresented) {
                 PersonDetailSheet(
                     selectedPerson: $selectedIdeologyPerson,
-                    orderedPeople: peopleStore.directory.orderedByActivity.filter { $0.topic == .ideology },
+                    orderedPeople: peopleStore.directory.ideologyPeopleByActivity,
                     onClose: { selectedIdeologyPerson = nil }
                 )
                 .appPresentationDetents([.large])
                 .appPresentationCornerRadius(28)
                 .appPresentationScrollsWithoutExpanding()
+            }
+            .onChange(of: ObjectIdentifier(peopleStore.directory)) {
+                guard let selectedIdeologyPerson else { return }
+                let updated = peopleStore.directory.peopleByID[selectedIdeologyPerson.id]
+                self.selectedIdeologyPerson = updated?.topic == .ideology ? updated : nil
             }
         case .people:
             PeopleView(store: peopleStore)
@@ -463,18 +468,18 @@ struct LearningView: View {
             learningPath(milestones)
             WeeklyStudyCard(studiedDays: progressStore.studyDays())
                 .padding(.horizontal, 20)
-        } else if store.isLoading {
-            InvestmentContentLoadingView()
-        } else {
+        } else if let error = store.errorMessage, !store.isLoading {
             ContentUnavailableView {
                 Label("投资知识载入失败", systemImage: "wifi.exclamationmark")
             } description: {
-                Text(store.errorMessage ?? "请稍后重试")
+                Text(error)
             } actions: {
                 Button("重试") { Task { await store.load(force: true) } }
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 14)
+        } else {
+            InvestmentContentLoadingView()
         }
         videoLessons
         if let catalog = store.catalog {
@@ -511,7 +516,7 @@ struct LearningView: View {
                 .scrollTargetBehavior(.viewAligned)
                 .scrollIndicators(.hidden)
             }
-        } else if store.isVideoLibraryLoading {
+        } else if store.isVideoLibraryLoading || (store.videoLibrary == nil && store.videoLibraryErrorMessage == nil) {
             ContentLoadingPlaceholder(title: "正在载入课程视频", layout: .cards)
         } else if let error = store.videoLibraryErrorMessage {
             ContentUnavailableView {
@@ -644,21 +649,24 @@ struct LearningView: View {
             .padding(.horizontal, 20)
 
             if bookshelf.books.count > 1 {
+                let books = bookshelf.books
+                let rows = books.indices.dropFirst().lazy.map { (index: $0, book: books[$0]) }
                 VStack(alignment: .leading, spacing: 10) {
                     KnowledgeSectionHeading("书架")
-                    VStack(spacing: 0) {
-                        ForEach(Array(bookshelf.books.dropFirst().enumerated()), id: \.element.id) { index, recentBook in
+                    LazyVStack(spacing: 0) {
+                        ForEach(rows, id: \.book.id) { index, recentBook in
                             Button {
                                 if let url = recentBook.openURL { openURL(url) }
                             } label: {
-                                RecentKnowledgeBookRow(book: recentBook, paletteIndex: index + 1)
+                                RecentKnowledgeBookRow(book: recentBook, paletteIndex: index, source: bookshelf.source)
                                     .padding(.horizontal, 12)
                             }
                             .buttonStyle(LearningPressStyle())
                             .disabled(recentBook.openURL == nil)
-
-                            if recentBook.id != bookshelf.books.last?.id {
-                                Divider().padding(.leading, 88)
+                            .overlay(alignment: .bottom) {
+                                if index != books.endIndex - 1 {
+                                    Divider().padding(.leading, 88)
+                                }
                             }
                         }
                     }
@@ -666,7 +674,7 @@ struct LearningView: View {
                 }
                 .padding(.horizontal, 20)
             }
-        } else if store.isBookshelfLoading && store.bookshelf == nil {
+        } else if store.bookshelf == nil && (store.isBookshelfLoading || store.bookshelfErrorMessage == nil) {
             ContentLoadingPlaceholder(title: "正在载入书架", layout: .cards)
         } else if let error = store.bookshelfErrorMessage {
             ContentUnavailableView {
@@ -731,18 +739,10 @@ struct LearningView: View {
                 if let selectedConceptID, IDs.contains(selectedConceptID) { return }
                 self.selectedConceptID = IDs.first
             }
-        } else if store.isConceptLibraryLoading {
-            ContentLoadingPlaceholder(title: "正在载入概念卡片", layout: .cards)
-        } else if let error = store.conceptLibraryErrorMessage {
+        } else if let error = store.conceptLibraryErrorMessage, !store.isConceptLibraryLoading {
             conceptLoadFailure(error)
         } else {
-            ContentUnavailableView(
-                "暂无概念",
-                systemImage: "rectangle.stack",
-                description: Text("稍后重新进入页面查看")
-            )
-            .frame(maxWidth: .infinity)
-            .padding(.top, 36)
+            ContentLoadingPlaceholder(title: "正在载入概念卡片", layout: .cards)
         }
     }
 
@@ -796,7 +796,7 @@ struct LearningView: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.top, 36)
-        } else if ideologyPeople.isEmpty {
+        } else if peopleStore.directory.ideologyPeople.isEmpty {
             ContentUnavailableView(
                 "暂无人物",
                 systemImage: "person.2",
@@ -805,20 +805,21 @@ struct LearningView: View {
             .frame(maxWidth: .infinity)
             .padding(.top, 36)
         } else {
+            let groups = peopleStore.directory.ideologyPeopleByCamp
             VStack(alignment: .leading, spacing: 17) {
                 ForEach(visibleIdeologyCamps) { camp in
                     ideologyCampSection(
                         title: camp.title,
                         color: camp.color,
-                        people: ideologyPeople.filter { IdeologyCamp(person: $0) == camp }
+                        people: groups[camp] ?? []
                     )
                 }
 
-                if ideologyCampFilter == .all, !unassignedIdeologyPeople.isEmpty {
+                if ideologyCampFilter == .all, let unassigned = groups[nil] {
                     ideologyCampSection(
                         title: "未分组",
                         color: .secondary,
-                        people: unassignedIdeologyPeople
+                        people: unassigned
                     )
                 }
 
@@ -908,14 +909,6 @@ struct LearningView: View {
         case .rebel:
             [.rebel]
         }
-    }
-
-    private var ideologyPeople: [SpecialPerson] {
-        peopleStore.people.filter { $0.topic == .ideology }
-    }
-
-    private var unassignedIdeologyPeople: [SpecialPerson] {
-        ideologyPeople.filter { IdeologyCamp(person: $0) == nil }
     }
 
     private var ideologyPersonIsPresented: Binding<Bool> {
@@ -1214,11 +1207,7 @@ enum KnowledgePagePalette {
     }
 }
 
-enum IdeologyCamp: String, CaseIterable, Identifiable {
-    case loyalist = "忠臣"
-    case rebel = "反贼"
-
-    var id: Self { self }
+private extension IdeologyCamp {
     var title: String {
         switch self {
         case .loyalist: "正方"
@@ -1233,13 +1222,6 @@ enum IdeologyCamp: String, CaseIterable, Identifiable {
         case .rebel:
             KnowledgePagePalette.accent
         }
-    }
-
-    init?(person: SpecialPerson) {
-        guard let camp = Self.allCases.first(where: { person.focusTags.contains($0.rawValue) }) else {
-            return nil
-        }
-        self = camp
     }
 }
 
@@ -1408,13 +1390,26 @@ private struct LearningVideoLessonDetailView: View {
     @State private var detailRetry = 0
     @State private var player: AVPlayer?
     @State private var playbackState: LearningVideoPlaybackState = .idle
-    @State private var playbackTask: Task<Void, Never>?
-    @State private var pendingStartSeconds = 0
+    @State private var playbackRequest: PlaybackRequest?
+    @State private var pendingSeek: SeekTarget?
     @State private var isPlaying = false
     @State private var currentPlaybackTime = 0.0
     @State private var playbackDuration = 0.0
-    @State private var timeObserver: Any?
+    @State private var timeObserver: (player: AVPlayer, token: Any)?
+    @State private var itemObservation: NSKeyValueObservation?
+    @State private var playbackObservation: NSKeyValueObservation?
     @State private var showsFullscreenPlayer = false
+
+    private struct PlaybackRequest: Equatable {
+        let id = UUID()
+        let url: URL
+        let title: String
+    }
+
+    private struct SeekTarget {
+        let id = UUID()
+        let seconds: Double
+    }
 
     init(seed: LearningVideoLesson) {
         _lesson = State(initialValue: seed)
@@ -1473,6 +1468,7 @@ private struct LearningVideoLessonDetailView: View {
                         isPlaying: $isPlaying,
                         currentTime: $currentPlaybackTime,
                         duration: $playbackDuration,
+                        onSeek: { seek(player, to: $0) },
                         isFullscreen: true,
                         title: lesson.title,
                         chapters: lesson.chapters
@@ -1509,33 +1505,37 @@ private struct LearningVideoLessonDetailView: View {
                 if !Task.isCancelled { detailState = .failed }
             }
         }
+        .task(id: playbackRequest) { [playbackRequest] in
+            if let playbackRequest { await preparePlayback(playbackRequest) }
+        }
         .onReceive(
             NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime)
                 .receive(on: DispatchQueue.main)
         ) { notification in
-            guard let failedItem = notification.object as? AVPlayerItem,
-                  failedItem === player?.currentItem else { return }
-            stopObservingPlayback()
-            player?.pause()
-            player = nil
-            isPlaying = false
-            playbackState = .failed
+            if let item = notification.object as? AVPlayerItem { playbackFailed(item) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+            .receive(on: DispatchQueue.main)) { notification in
+            guard let reason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  AVAudioSession.RouteChangeReason(rawValue: reason) == .oldDeviceUnavailable else { return }
+            pausePlayback()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)
+            .receive(on: DispatchQueue.main)) { notification in
+            guard let type = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  AVAudioSession.InterruptionType(rawValue: type) == .began else { return }
+            pausePlayback()
         }
         .onChange(of: scenePhase) { _, phase in
-            guard phase == .background else { return }
-            player?.pause()
-            isPlaying = false
+            if phase == .background { pausePlayback() }
         }
         .onDisappear {
-            playbackTask?.cancel()
-            stopObservingPlayback()
-            player?.pause()
-            player = nil
+            stopPlayback()
         }
     }
 
     private var lastPlaybackSecond: Int {
-        currentPlaybackTime.isFinite ? Int(max(0, currentPlaybackTime)) : 0
+        Int(exactly: (pendingSeek?.seconds ?? currentPlaybackTime).rounded(.down)) ?? 0
     }
 
     private func videoSurface(posterImage: UIImage?) -> some View {
@@ -1549,6 +1549,7 @@ private struct LearningVideoLessonDetailView: View {
                     isPlaying: $isPlaying,
                     currentTime: $currentPlaybackTime,
                     duration: $playbackDuration,
+                    onSeek: { seek(player, to: $0) },
                     onFullscreen: { showsFullscreenPlayer = true }
                 )
             } else {
@@ -1625,7 +1626,7 @@ private struct LearningVideoLessonDetailView: View {
 
     private func playButton(symbol: String, accessibilityLabel: String) -> some View {
         Button {
-            startPlayback()
+            startPlayback(at: lastPlaybackSecond)
         } label: {
             Image(systemName: symbol)
                 .font(.system(size: 25, weight: .bold))
@@ -1643,92 +1644,149 @@ private struct LearningVideoLessonDetailView: View {
     }
 
     private func close() {
-        player?.pause()
+        stopPlayback()
         dismiss?()
     }
 
-    private func startPlayback(at seconds: Int = 0) {
+    private func pausePlayback() {
+        playbackRequest = nil
+        if playbackState == .loading { playbackState = .idle }
+        player?.pause()
+        isPlaying = false
+    }
+
+    private func stopPlayback() {
+        pausePlayback()
+        stopObservingPlayback()
+        player = nil
+        playbackState = .idle
+    }
+
+    private func startPlayback(at seconds: Int) {
+        guard scenePhase != .background else { return }
         if let player {
-            seek(player, to: seconds)
+            seek(player, to: Double(seconds))
             playbackState = .playing
             player.play()
             isPlaying = true
             return
         }
-        pendingStartSeconds = seconds
-        if playbackTask != nil { return }
+        pendingSeek = SeekTarget(seconds: Double(max(0, seconds)))
+        if playbackRequest != nil { return }
         guard let pageURL = lesson.watchURL() else {
             playbackState = .failed
             return
         }
 
         playbackState = .loading
-        playbackTask = Task { @MainActor in
-            defer { playbackTask = nil }
-            do {
-                let source = try await APIClient(
-                    baseURL: ServerConfiguration.currentURL
-                ).resolveBilibiliPlayback(url: pageURL, title: lesson.title)
-                try Task.checkCancellation()
+        playbackRequest = PlaybackRequest(url: pageURL, title: lesson.title)
+    }
 
-                let asset = AVURLAsset(
-                    url: source.url,
-                    options: ["AVURLAssetHTTPHeaderFieldsKey": source.httpHeaders]
-                )
-                guard try await asset.load(.isPlayable) else {
-                    throw LearningError.invalidResponse
+    @MainActor private func preparePlayback(_ request: PlaybackRequest) async {
+        defer { if playbackRequest == request { playbackRequest = nil } }
+        do {
+            guard !Task.isCancelled, playbackRequest == request else { return }
+            let source = try await APIClient(
+                baseURL: ServerConfiguration.currentURL
+            ).resolveBilibiliPlayback(url: request.url, title: request.title)
+            guard !Task.isCancelled, playbackRequest == request else { return }
+            let asset = AVURLAsset(
+                url: source.url,
+                options: ["AVURLAssetHTTPHeaderFieldsKey": source.httpHeaders]
+            )
+            guard try await asset.load(.isPlayable) else { throw LearningError.invalidResponse }
+            guard !Task.isCancelled, playbackRequest == request, scenePhase != .background else { return }
+
+            let item = AVPlayerItem(asset: asset)
+            item.preferredForwardBufferDuration = 2
+            let newPlayer = AVPlayer(playerItem: item)
+            newPlayer.automaticallyWaitsToMinimizeStalling = true
+            #if targetEnvironment(simulator)
+            newPlayer.isMuted = true
+            #endif
+            player = newPlayer
+            playbackState = .playing
+            observePlayback(newPlayer, item: item)
+            if let pendingSeek, pendingSeek.seconds > 0 {
+                seek(newPlayer, to: pendingSeek.seconds)
+            } else {
+                pendingSeek = nil
+                currentPlaybackTime = 0
+            }
+            newPlayer.play()
+            isPlaying = true
+        } catch {
+            guard !Task.isCancelled, playbackRequest == request else { return }
+            playbackState = .failed
+        }
+    }
+
+    private func seek(_ player: AVPlayer, to seconds: Double) {
+        guard seconds.isFinite else { return }
+        let duration = player.currentItem?.duration.seconds ?? 0
+        let target = max(0, duration.isFinite && duration > 0 ? min(seconds, duration) : seconds)
+        let request = SeekTarget(seconds: target)
+        pendingSeek = request
+        currentPlaybackTime = target
+        player.seek(
+            to: CMTime(seconds: target, preferredTimescale: 600),
+            toleranceBefore: .zero,
+            toleranceAfter: .zero
+        ) { finished in
+            DispatchQueue.main.async {
+                guard self.player === player, pendingSeek?.id == request.id else { return }
+                if !finished {
+                    if let item = player.currentItem, item.status == .failed {
+                        playbackFailed(item)
+                        return
+                    }
+                    let actualTime = player.currentTime().seconds
+                    if actualTime.isFinite { currentPlaybackTime = max(0, actualTime) }
+                    isPlaying = player.timeControlStatus != .paused
                 }
-                try Task.checkCancellation()
-
-                let item = AVPlayerItem(asset: asset)
-                item.preferredForwardBufferDuration = 2
-                let newPlayer = AVPlayer(playerItem: item)
-                newPlayer.automaticallyWaitsToMinimizeStalling = true
-                #if targetEnvironment(simulator)
-                newPlayer.isMuted = true
-                #endif
-                player = newPlayer
-                playbackState = .playing
-                observePlayback(newPlayer)
-                if pendingStartSeconds > 0 { seek(newPlayer, to: pendingStartSeconds) }
-                newPlayer.play()
-                isPlaying = true
-            } catch is CancellationError {
-                return
-            } catch {
-                guard !Task.isCancelled else { return }
-                player = nil
-                playbackState = .failed
+                pendingSeek = nil
             }
         }
     }
 
-    private func seek(_ player: AVPlayer, to seconds: Int) {
-        player.seek(
-            to: CMTime(seconds: Double(max(0, seconds)), preferredTimescale: 600),
-            toleranceBefore: .zero,
-            toleranceAfter: .zero
-        )
+    private func playbackFailed(_ item: AVPlayerItem) {
+        guard item === player?.currentItem else { return }
+        stopPlayback()
+        playbackState = .failed
     }
 
-    private func observePlayback(_ player: AVPlayer) {
+    private func observePlayback(_ player: AVPlayer, item: AVPlayerItem) {
         stopObservingPlayback()
-        timeObserver = player.addPeriodicTimeObserver(
+        itemObservation = item.observe(\.status, options: [.initial, .new]) { item, _ in
+            guard item.status == .failed else { return }
+            DispatchQueue.main.async { playbackFailed(item) }
+        }
+        playbackObservation = player.observe(\.timeControlStatus, options: [.new]) { player, _ in
+            DispatchQueue.main.async {
+                guard self.player === player else { return }
+                isPlaying = player.timeControlStatus != .paused
+            }
+        }
+        let token = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
             queue: .main
-        ) { [weak player] time in
-            guard let player else { return }
-            currentPlaybackTime = max(0, time.seconds.isFinite ? time.seconds : 0)
+        ) { [weak player] _ in
+            guard let player, self.player === player else { return }
+            let time = player.currentTime().seconds
+            if pendingSeek == nil, time.isFinite { currentPlaybackTime = max(0, time) }
             let seconds = player.currentItem?.duration.seconds ?? 0
-            if seconds.isFinite, seconds > 0 {
+            if seconds.isFinite, seconds > 0, playbackDuration != seconds {
                 playbackDuration = seconds
             }
         }
+        timeObserver = (player, token)
     }
 
     private func stopObservingPlayback() {
-        if let timeObserver, let player {
-            player.removeTimeObserver(timeObserver)
+        itemObservation = nil
+        playbackObservation = nil
+        if let timeObserver {
+            timeObserver.player.removeTimeObserver(timeObserver.token)
         }
         timeObserver = nil
     }
@@ -1894,6 +1952,7 @@ private struct LearningInlineVideoPlayer: View {
     @Binding var isPlaying: Bool
     @Binding var currentTime: Double
     @Binding var duration: Double
+    let onSeek: (Double) -> Void
     var isFullscreen = false
     var title: String? = nil
     var chapters: [LearningVideoChapter] = []
@@ -2042,7 +2101,7 @@ private struct LearningInlineVideoPlayer: View {
                         Menu {
                             ForEach(chapters) { chapter in
                                 Button("\(chapter.timestampText)  \(chapter.title)") {
-                                    seek(to: Double(chapter.startSeconds))
+                                    onSeek(Double(chapter.startSeconds))
                                     if isPlaying { scheduleControlsDismissal() }
                                 }
                             }
@@ -2086,7 +2145,7 @@ private struct LearningInlineVideoPlayer: View {
                     get: { min(max(isSeeking ? seekPreview : currentTime, 0), max(duration, 1)) },
                     set: { seconds in
                         if isSeeking { seekPreview = seconds }
-                        else { seek(to: seconds) }
+                        else { onSeek(seconds) }
                     }
                 ),
                 in: 0...max(duration, 1),
@@ -2096,7 +2155,7 @@ private struct LearningInlineVideoPlayer: View {
                         seekPreview = currentTime
                         controlsTask?.cancel()
                     } else {
-                        seek(to: seekPreview)
+                        onSeek(seekPreview)
                         if isPlaying { scheduleControlsDismissal() }
                     }
                 }
@@ -2107,8 +2166,8 @@ private struct LearningInlineVideoPlayer: View {
             .accessibilityValue("\(timeText(currentTime))，总时长 \(timeText(duration))")
             .accessibilityAdjustableAction { direction in
                 switch direction {
-                case .increment: seek(to: min(currentTime + 15, max(duration, 0)))
-                case .decrement: seek(to: max(0, currentTime - 15))
+                case .increment: onSeek(min(currentTime + 15, max(duration, 0)))
+                case .decrement: onSeek(max(0, currentTime - 15))
                 @unknown default: break
                 }
             }
@@ -2120,7 +2179,7 @@ private struct LearningInlineVideoPlayer: View {
 
     private func seekButton(seconds: Double, symbol: String) -> some View {
         Button {
-            seek(to: currentTime + seconds)
+            onSeek(currentTime + seconds)
             if isPlaying { scheduleControlsDismissal() }
         } label: {
             Image(systemName: symbol)
@@ -2139,22 +2198,12 @@ private struct LearningInlineVideoPlayer: View {
             controlsTask?.cancel()
         } else {
             if currentTime >= duration - 0.5, duration > 0 {
-                seek(to: 0)
+                onSeek(0)
             }
             player.play()
             scheduleControlsDismissal()
         }
         isPlaying.toggle()
-    }
-
-    private func seek(to seconds: Double) {
-        let target = max(duration > 0 ? min(seconds, duration) : seconds, 0)
-        player.seek(
-            to: CMTime(seconds: target, preferredTimescale: 600),
-            toleranceBefore: .zero,
-            toleranceAfter: .zero
-        )
-        currentTime = target
     }
 
     private func scheduleControlsDismissal() {
@@ -2193,8 +2242,7 @@ private struct LearningPlayerLayer: UIViewRepresentable {
 
     func updateUIView(_ view: PlayerView, context: Context) {
         context.coordinator.onReadyForDisplay = onReadyForDisplay
-        view.playerLayer.player = player
-        context.coordinator.observe(view.playerLayer)
+        if view.playerLayer.player !== player { view.playerLayer.player = player }
     }
 
     static func dismantleUIView(_ view: PlayerView, coordinator: Coordinator) {
@@ -2432,6 +2480,7 @@ private struct KnowledgeBookCover: View {
 private struct RecentKnowledgeBookRow: View {
     let book: KnowledgeBook
     let paletteIndex: Int
+    let source: String
 
     var body: some View {
         HStack(spacing: 14) {
@@ -2459,14 +2508,16 @@ private struct RecentKnowledgeBookRow: View {
                 BookReadingProgressView(book: book, compact: true)
             }
 
-            Image(systemName: "chevron.right")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.tertiary)
+            if book.openURL != nil {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
         }
         .padding(.vertical, 8)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(book.title)，作者\(book.author)，\(book.displayReadingProgress.map { "阅读进度\($0)%" } ?? "进度未同步")")
-        .accessibilityHint("在微信读书打开")
+        .accessibilityHint(book.openURL == nil ? "" : "在\(source)打开")
     }
 }
 
@@ -2484,8 +2535,9 @@ private struct BookMetadataLine: View {
     }
 
     var body: some View {
-        if !items.isEmpty {
-            Text(items.joined(separator: " · "))
+        let metadata = items
+        if !metadata.isEmpty {
+            Text(metadata.joined(separator: " · "))
                 .font(.system(size: compact ? 10 : 11, weight: .medium))
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
@@ -2628,36 +2680,7 @@ private struct BooksReadingSummaryCard: View {
 
             Divider()
 
-            Button {
-                Task { await reminder.setEnabled(!reminder.isEnabled) }
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: reminder.isEnabled ? "bell.fill" : "bell")
-                        .foregroundStyle(KnowledgePagePalette.accent)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("每天 21:00 读书提醒")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.primary)
-                        Text(reminder.errorMessage ?? (reminder.isEnabled ? "已开启" : "点击开启"))
-                            .font(.system(size: 11))
-                            .foregroundStyle(reminder.errorMessage == nil ? Color.secondary : Color.red)
-                    }
-                    Spacer()
-                    if reminder.isUpdating {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: reminder.isEnabled ? "checkmark.circle.fill" : "chevron.right")
-                            .foregroundStyle(
-                                reminder.isEnabled
-                                    ? KnowledgePagePalette.accent
-                                    : Color(uiColor: .tertiaryLabel)
-                            )
-                    }
-                }
-                .padding(.vertical, 12)
-            }
-            .buttonStyle(.plain)
-            .disabled(reminder.isUpdating)
+            ReadingReminderButton(reminder: reminder)
         }
         .padding(.horizontal, 14)
         .knowledgeCard()
@@ -2669,6 +2692,43 @@ private struct BooksReadingSummaryCard: View {
             Text(value).font(.system(size: 14, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.75)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct ReadingReminderButton: View {
+    let reminder: ReadingReminderManager
+
+    var body: some View {
+        Button {
+            Task { await reminder.setEnabled(!reminder.isEnabled) }
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: reminder.isEnabled ? "bell.fill" : "bell")
+                    .foregroundStyle(KnowledgePagePalette.accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("每天 21:00 读书提醒")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text(reminder.errorMessage ?? (reminder.isEnabled ? "已开启" : "点击开启"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(reminder.errorMessage == nil ? Color.secondary : Color.red)
+                }
+                Spacer()
+                if reminder.isUpdating {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: reminder.isEnabled ? "checkmark.circle.fill" : "chevron.right")
+                        .foregroundStyle(
+                            reminder.isEnabled
+                                ? KnowledgePagePalette.accent
+                                : Color(uiColor: .tertiaryLabel)
+                        )
+                }
+            }
+            .padding(.vertical, 12)
+        }
+        .buttonStyle(.plain)
+        .disabled(reminder.isUpdating)
     }
 }
 

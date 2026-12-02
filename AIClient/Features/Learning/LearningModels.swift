@@ -5,14 +5,22 @@ struct LearningCatalog: Decodable, Equatable {
     let source: String
     let fetchedAt: Date
     let sections: [LearningSection]
+    let topicCount: Int
+    let milestones: [LearningMilestone]
 
     enum CodingKeys: String, CodingKey {
         case source, sections
         case fetchedAt = "fetched_at"
     }
 
-    var topicCount: Int { sections.reduce(0) { $0 + $1.topics.count } }
-    var stockTopics: [LearningTopic] { sections.first { $0.name == "股票" }?.topics ?? [] }
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        source = try values.decode(String.self, forKey: .source)
+        fetchedAt = try values.decode(Date.self, forKey: .fetchedAt)
+        sections = try values.decode([LearningSection].self, forKey: .sections)
+        topicCount = sections.reduce(0) { $0 + $1.topics.count }
+        milestones = LearningMilestone.plan(from: sections.first { $0.name == "股票" }?.topics ?? [])
+    }
 }
 
 struct LearningSection: Decodable, Identifiable, Equatable {
@@ -21,7 +29,7 @@ struct LearningSection: Decodable, Identifiable, Equatable {
     let topics: [LearningTopic]
 }
 
-struct LearningMilestone: Identifiable {
+struct LearningMilestone: Identifiable, Equatable {
     let title: String
     let topic: LearningTopic
 
@@ -107,26 +115,10 @@ struct LearningDetail: Decodable, Hashable {
     let videoPosterURLValue: String?
     let videoDuration: Int?
     let blocks: [LearningBlock]
-    let companyExamples: [LearningCompanyExample]?
+    let uniqueCompanyExamples: [LearningCompanyExample]
     let videoReferences: [LearningVideoReference]?
-
-    // A loaded lesson is immutable. Its source order also distinguishes repeated paragraphs.
-    var numberedBlocks: [(index: Int, block: LearningBlock, heading: Int?)] {
-        var heading = 0
-        return blocks.enumerated().map { index, block in
-            if block.type == "heading" {
-                heading += 1
-                return (index, block, heading)
-            }
-            return (index, block, nil)
-        }
-    }
-
-    /// Only identical cases are duplicates; distinct explanations for a company remain visible.
-    var uniqueCompanyExamples: [LearningCompanyExample] {
-        var seen = Set<LearningCompanyExample>()
-        return (companyExamples ?? []).filter { seen.insert($0).inserted }
-    }
+    let headingNumbers: [Int: Int]
+    let imageBlockIndices: [Int]
 
     enum CodingKeys: String, CodingKey {
         case title, subtitle, views, blocks
@@ -137,6 +129,34 @@ struct LearningDetail: Decodable, Hashable {
         case videoDuration = "video_duration_seconds"
         case companyExamples = "company_examples"
         case videoReferences = "video_references"
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        title = try values.decode(String.self, forKey: .title)
+        subtitle = try values.decode(String.self, forKey: .subtitle)
+        views = try values.decode(Int.self, forKey: .views)
+        viewsText = try values.decode(String.self, forKey: .viewsText)
+        updatedAt = try values.decode(String.self, forKey: .updatedAt)
+        videoURLValue = try values.decodeIfPresent(String.self, forKey: .videoURLValue)
+        videoPosterURLValue = try values.decodeIfPresent(String.self, forKey: .videoPosterURLValue)
+        videoDuration = try values.decodeIfPresent(Int.self, forKey: .videoDuration)
+        blocks = try values.decode([LearningBlock].self, forKey: .blocks)
+        var headings = [Int: Int]()
+        var images = [Int]()
+        for (index, block) in blocks.enumerated() {
+            switch block.type {
+            case "heading": headings[index] = headings.count + 1
+            case "image": images.append(index)
+            default: break
+            }
+        }
+        headingNumbers = headings
+        imageBlockIndices = images
+        let examples = try values.decodeIfPresent([LearningCompanyExample].self, forKey: .companyExamples)
+        var seen = Set<LearningCompanyExample>()
+        uniqueCompanyExamples = (examples ?? []).filter { seen.insert($0).inserted }
+        videoReferences = try values.decodeIfPresent([LearningVideoReference].self, forKey: .videoReferences)
     }
 }
 
@@ -329,6 +349,7 @@ final class LearningProgressStore {
     }
 
     func markCompleted(_ topicID: String, at date: Date = .now) {
+        guard completedAt[topicID] == nil else { return }
         completedAt[topicID] = date
         persist()
     }

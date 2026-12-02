@@ -178,20 +178,33 @@ struct KnowledgeConceptDetailView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            KnowledgeConceptDetailPage(id: concept.id, initialCard: concept)
+            KnowledgeConceptDetailPage(id: concept.id, initialCard: concept, openRelated: openRelated)
+                .id(concept.id)
                 .navigationTitle("概念卡片")
                 .navigationDestination(for: String.self) { id in
-                    KnowledgeConceptDetailPage(id: id)
+                    KnowledgeConceptDetailPage(id: id, openRelated: openRelated)
+                        .id(id)
                         .navigationTitle("概念卡片")
                 }
         }
         .floatingSheetClose("关闭概念详情") { dismissModal?() }
+    }
+
+    private func openRelated(_ id: String) {
+        if id == concept.id {
+            path.removeAll()
+        } else if let existing = path.firstIndex(of: id) {
+            path.removeLast(path.count - existing - 1)
+        } else {
+            path.append(id)
+        }
     }
 }
 
 private struct KnowledgeConceptDetailPage: View {
     let id: String
     var initialCard: KnowledgeConceptCard?
+    let openRelated: (String) -> Void
     @State private var detail: KnowledgeConceptDetail?
     @State private var failed = false
     @State private var retry = 0
@@ -199,7 +212,7 @@ private struct KnowledgeConceptDetailPage: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            LazyVStack(alignment: .leading, spacing: 20) {
                 if let card = detail?.card ?? initialCard {
                     header(card)
                 }
@@ -212,7 +225,7 @@ private struct KnowledgeConceptDetailPage: View {
                         VStack(alignment: .leading, spacing: 8) {
                             heading("相关概念")
                             ForEach(detail.related) { related in
-                                NavigationLink(value: related.id) {
+                                Button { openRelated(related.id) } label: {
                                     HStack {
                                         VStack(alignment: .leading, spacing: 3) {
                                             Text(related.title).font(.headline)
@@ -231,6 +244,7 @@ private struct KnowledgeConceptDetailPage: View {
                                     .frame(minHeight: 44)
                                     .knowledgeCard(cornerRadius: 11)
                                 }
+                                .buttonStyle(.plain)
                             }
                         }
                     }
@@ -250,7 +264,7 @@ private struct KnowledgeConceptDetailPage: View {
                             summary: card.summary, url: url
                         )
                     } label: {
-                            Label("阅读维基百科", systemImage: "book.pages")
+                        Label("阅读维基百科", systemImage: "book.pages")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(KnowledgePagePalette.archive)
                             .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
@@ -274,6 +288,7 @@ private struct KnowledgeConceptDetailPage: View {
             do {
                 let loaded = try await LearningService().fetchConcept(id: id)
                 try Task.checkCancellation()
+                guard loaded.card.id == id else { throw LearningError.invalidResponse }
                 detail = loaded
             } catch {
                 if !Task.isCancelled { failed = true }
@@ -326,8 +341,8 @@ private struct KnowledgeConceptDetailPage: View {
         if !content.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 heading(title)
-                ForEach(Array(content.enumerated()), id: \.offset) { _, line in
-                    Text(line).font(.body).lineSpacing(4).textSelection(.enabled)
+                ForEach(content.indices, id: \.self) { index in
+                    Text(content[index]).font(.body).lineSpacing(4).textSelection(.enabled)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -341,7 +356,8 @@ private struct KnowledgeConceptDetailPage: View {
         if !points.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
                 heading("时间线")
-                ForEach(Array(points.enumerated()), id: \.offset) { _, point in
+                ForEach(points.indices, id: \.self) { index in
+                    let point = points[index]
                     VStack(alignment: .leading, spacing: 5) {
                         Text(point.date)
                             .font(.footnote.monospacedDigit().weight(.semibold))
