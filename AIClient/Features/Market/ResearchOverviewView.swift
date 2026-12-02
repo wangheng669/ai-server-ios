@@ -594,7 +594,7 @@ private struct ResearchGlobalMarketSnapshot: View {
                     ResearchPictogram(symbol: ResearchTopic.aShareSentiment.icon, size: 22)
                     rowTitle(
                         ResearchTopic.aShareSentiment.title,
-                        detail: reading == nil ? (aShareSentimentUnavailable ? "暂无数据" : "加载中") : detail
+                        detail: reading == nil ? (aShareSentimentUnavailable ? "获取失败" : "加载中") : detail
                     )
                 }
             } price: {
