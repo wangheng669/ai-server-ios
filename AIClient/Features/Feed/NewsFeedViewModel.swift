@@ -1100,6 +1100,7 @@ final class NewsFeedViewModel: ObservableObject {
     }
 
     private func restoreFeed(_ saved: Snapshot?) {
+        if source == .x, let saved { seedCachedXTranslations(for: saved.posts) }
         posts = saved?.posts ?? []
         page = saved?.page ?? 1
         canLoadMore = saved?.canLoadMore ?? true

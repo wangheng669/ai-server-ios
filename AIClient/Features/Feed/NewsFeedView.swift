@@ -1544,7 +1544,10 @@ struct NewsFeedView: View {
                     ForEach(posts.indexedRows(), id: \.post.id) { index, post in
                         let isPaginationRow = post.id == paginationPostID || index == posts.count - 1
                         let displayed = model.postForDisplay(post)
-                        xTimelineCard(post: post, displayed: displayed, width: cardWidth, relatedCount: relatedCounts[post.id])
+                        xTimelineCard(
+                            post: post, displayed: displayed, width: cardWidth,
+                            relatedCount: relatedCounts[post.id], isActive: isActive
+                        )
                             .background {
                                 if isActive {
                                     XFeedDeviceTranslations(model: model, post: post, displayed: displayed)
@@ -1668,10 +1671,10 @@ struct NewsFeedView: View {
     }
 
     @ViewBuilder
-    private func xTimelineCard(post: Post, displayed: Post, width: CGFloat, relatedCount: Int?) -> some View {
+    private func xTimelineCard(post: Post, displayed: Post, width: CGFloat, relatedCount: Int?, isActive: Bool) -> some View {
         let card = NewsCardView(post: displayed, onOpen: {
             openPost(model.postForDisplay(post, includePending: true))
-        }, xTimelineWidth: width).equatable()
+        }, xTimelineWidth: width, waitsForInitialXTranslation: isActive).equatable()
         if let relatedCount {
             VStack(alignment: .leading, spacing: 0) {
                 card
@@ -3757,9 +3760,11 @@ struct NewsCardView: View, Equatable {
 
     static let xHorizontalInset: CGFloat = 18
     var xTimelineWidth: CGFloat? = nil
+    var waitsForInitialXTranslation = false
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.post == rhs.post && lhs.xTimelineWidth == rhs.xTimelineWidth
+            && lhs.waitsForInitialXTranslation == rhs.waitsForInitialXTranslation
             && lhs.rssAvatarURL == rhs.rssAvatarURL && lhs.usesWeChatStyle == rhs.usesWeChatStyle
             && lhs.isFeaturedBilibili == rhs.isFeaturedBilibili && lhs.isExpandedFlash == rhs.isExpandedFlash
     }
@@ -3781,16 +3786,13 @@ struct NewsCardView: View, Equatable {
                 .accessibilityIdentifier("feed-x-author-\(post.id)")
 
             if !content.isEmpty {
-                xRichText(content)
-                    .font(.system(size: 16))
-                    .lineSpacing(3)
-                    .lineLimit(8)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .contentShape(Rectangle())
-                    .onTapGesture { onOpen?() }
-                    .accessibilityAction(named: Text("打开帖子详情")) { onOpen?() }
+                XTimelineBody(
+                    content: xRichText(content),
+                    translationPending: waitsForInitialXTranslation
+                        ? post.needsXTranslation && LocalTranslatedText.chineseText(post.contentZH) == nil
+                        : nil,
+                    onOpen: onOpen
+                )
             }
 
             if let reply = post.xReplyContext, let replyText = reply.displayText {
@@ -3810,6 +3812,42 @@ struct NewsCardView: View, Equatable {
         .padding(.top, 15)
         .padding(.bottom, 10)
         .accessibilityElement(children: .contain)
+    }
+
+    private struct XTimelineBody: View {
+        let content: Text
+        let translationPending: Bool?
+        let onOpen: (() -> Void)?
+        @State private var didRevealBody = false
+
+        var body: some View {
+            let isWaiting = translationPending == true && !didRevealBody
+            content
+                .font(.system(size: 16))
+                .lineSpacing(3)
+                .lineLimit(8)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .redacted(reason: isWaiting ? .placeholder : [])
+                .contentShape(Rectangle())
+                .onTapGesture { onOpen?() }
+                .accessibilityAction(named: Text("打开帖子详情")) { onOpen?() }
+                .accessibilityHidden(isWaiting)
+                .allowsHitTesting(!isWaiting)
+                .task(id: translationPending) {
+                    guard translationPending != nil, !didRevealBody else { return }
+                    if isWaiting {
+                        do {
+                            try await Task.sleep(for: .milliseconds(800))
+                        } catch {
+                            return
+                        }
+                    }
+                    guard !Task.isCancelled else { return }
+                    didRevealBody = true
+                }
+        }
     }
 
     private var xAuthorHeader: some View {
