@@ -1,6 +1,7 @@
 import NaturalLanguage
 import SwiftUI
 import WebKit
+import libxml2
 
 struct WikipediaEntity: Identifiable, Hashable {
     let id: String
@@ -8,6 +9,58 @@ struct WikipediaEntity: Identifiable, Hashable {
     let title: String
     let summary: String
     let url: URL
+}
+
+struct WikipediaArticleLink: Identifiable {
+    let url: URL
+    let language: String
+    let title: String
+    var id: URL { url }
+
+    init?(_ url: URL) {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              let scheme = parts.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              parts.user == nil, parts.password == nil, parts.query == nil,
+              parts.port == nil || parts.port == (scheme == "https" ? 443 : 80),
+              parts.percentEncodedPath.hasPrefix("/wiki/"),
+              let decodedTitle = String(parts.percentEncodedPath.dropFirst("/wiki/".count)).removingPercentEncoding
+        else { return nil }
+        switch parts.host?.lowercased() {
+        case "zh.wikipedia.org", "zh.m.wikipedia.org": language = "zh"
+        case "en.wikipedia.org", "en.m.wikipedia.org": language = "en"
+        default: return nil
+        }
+        let title = decodedTitle.replacingOccurrences(of: "_", with: " ")
+        guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        if let colon = title.firstIndex(of: ":") {
+            let prefix = title[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            if Self.namespaces.contains(prefix) || prefix.hasSuffix(" talk") ||
+                prefix.hasSuffix("讨论") || prefix.hasSuffix("討論") { return nil }
+        }
+        if let fragment = parts.fragment,
+           fragment.contains(":~:") || fragment.hasPrefix("/media/") { return nil }
+        self.url = url
+        self.title = title
+    }
+
+    private static let namespaces: Set<String> = [
+        "special", "media", "talk", "user", "wikipedia", "project", "file", "image", "mediawiki", "template",
+        "help", "category", "portal", "draft", "module", "book", "timedtext", "gadget", "gadget definition",
+        "topic", "wp", "wt", "mos", "特殊", "特别", "特別", "媒体", "媒體", "媒体文件", "媒體文件", "讨论", "討論",
+        "用户", "用戶", "使用者", "维基百科", "維基百科", "文件", "檔案", "档案", "图像", "圖像",
+        "模板", "帮助", "幫助", "说明", "說明", "分类", "分類", "主题", "主題", "专题", "專題",
+        "草稿", "模块", "模組", "书籍", "書籍"
+    ]
+
+    @MainActor
+    static func open(_ url: URL, present: (Self) -> Void) {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return }
+        if let article = Self(url) {
+            present(article)
+        } else {
+            UIApplication.shared.open(url)
+        }
+    }
 }
 
 struct WikipediaSelection: Identifiable {
@@ -31,6 +84,7 @@ enum WikipediaEntityCandidateExtractor {
     ]
 
     static func candidates(in paragraphs: [String], limit: Int = 96) -> [String] {
+        guard limit > 0, !paragraphs.isEmpty else { return [] }
         var results: [String] = []
         var seen = Set<String>()
 
@@ -41,11 +95,12 @@ enum WikipediaEntityCandidateExtractor {
             for entity in commonChineseEntities where paragraph.contains(entity) {
                 append(entity, to: &results, seen: &seen, limit: limit)
             }
+            if results.count == limit { return results }
         }
 
+        let tagger = NLTagger(tagSchemes: [.nameType])
         for paragraph in paragraphs {
             guard !Task.isCancelled else { return [] }
-            let tagger = NLTagger(tagSchemes: [.nameType])
             tagger.string = paragraph
             let fullRange = paragraph.startIndex..<paragraph.endIndex
             tagger.enumerateTags(
@@ -60,7 +115,8 @@ enum WikipediaEntityCandidateExtractor {
                 return results.count < limit
             }
 
-            let nsRange = NSRange(paragraph.startIndex..<paragraph.endIndex, in: paragraph)
+            if results.count == limit { return results }
+            let nsRange = NSRange(fullRange, in: paragraph)
             for match in englishNameRegex.matches(in: paragraph, range: nsRange) {
                 guard let range = Range(match.range, in: paragraph) else { continue }
                 let value = String(paragraph[range])
@@ -90,29 +146,32 @@ enum WikipediaEntityCandidateExtractor {
 actor WikipediaEntityResolver {
     static let shared = WikipediaEntityResolver()
 
-    private enum CacheEntry { case found(WikipediaEntity), missing }
-    private var cache: [String: CacheEntry] = [:]
-    private let fetchPages: @Sendable ([String], String) async throws -> [WikipediaRelayEntity]
+    private final class CacheEntry {
+        let entity: WikipediaEntity?
+        let expiresAt = Date.now.addingTimeInterval(3600)
 
-    init(fetchPages: @escaping @Sendable ([String], String) async throws -> [WikipediaRelayEntity] = { titles, language in
-        try await APIClient(baseURL: ServerConfiguration.currentURL)
-            .fetchWikipediaEntities(titles: titles, language: language)
-    }) {
-        self.fetchPages = fetchPages
+        init(_ entity: WikipediaEntity?) { self.entity = entity }
+    }
+
+    private let cache = NSCache<NSString, CacheEntry>()
+
+    init() {
+        cache.countLimit = 1024
     }
 
     func resolve(paragraphs: [String]) async -> [Int: [WikipediaEntity]] {
+        let server = ServerConfiguration.currentURL
         let candidates = WikipediaEntityCandidateExtractor.candidates(in: paragraphs)
         guard !candidates.isEmpty else { return [:] }
 
         var resolved: [String: WikipediaEntity] = [:]
         var uncached: [String] = []
         for candidate in candidates {
-            let key = cacheKey(candidate, language: "zh")
-            switch cache[key] {
-            case .found(let entity): resolved[candidate] = entity
-            case .missing: break
-            case nil: uncached.append(candidate)
+            let key = cacheKey(candidate, server: server)
+            if let entry = cache.object(forKey: key), entry.expiresAt > .now {
+                resolved[candidate] = entry.entity
+            } else {
+                uncached.append(candidate)
             }
         }
 
@@ -121,17 +180,17 @@ actor WikipediaEntityResolver {
             let end = min(start + 40, uncached.count)
             let batch = Array(uncached[start..<end])
             // Only a successful relay response can establish a missing entity.
-            guard let fetched = try? await fetch(titles: batch, language: "zh") else { continue }
+            guard let fetched = try? await fetch(titles: batch, server: server) else { continue }
             guard !Task.isCancelled else { return [:] }
             for candidate in batch {
-                let key = cacheKey(candidate, language: "zh")
+                let key = cacheKey(candidate, server: server)
                 if let entity = fetched[candidate] {
-                    cache[key] = .found(entity)
+                    cache.setObject(CacheEntry(entity), forKey: key)
                     resolved[candidate] = entity
-                } else if case .found(let entity) = cache[key] {
+                } else if let entry = cache.object(forKey: key), entry.expiresAt > .now, let entity = entry.entity {
                     resolved[candidate] = entity
                 } else {
-                    cache[key] = .missing
+                    cache.setObject(CacheEntry(nil), forKey: key)
                 }
             }
         }
@@ -149,8 +208,8 @@ actor WikipediaEntityResolver {
         return result
     }
 
-    private func fetch(titles: [String], language: String) async throws -> [String: WikipediaEntity] {
-        let pages = try await fetchPages(titles, language)
+    private func fetch(titles: [String], server: URL) async throws -> [String: WikipediaEntity] {
+        let pages = try await APIClient(baseURL: server).fetchWikipediaEntities(titles: titles, language: "zh")
         var result: [String: WikipediaEntity] = [:]
         for page in pages {
             let trimmedSummary = page.extract?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -166,8 +225,8 @@ actor WikipediaEntityResolver {
         return result
     }
 
-    private func cacheKey(_ title: String, language: String) -> String {
-        "\(language):\(title.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current))"
+    private func cacheKey(_ title: String, server: URL) -> NSString {
+        "\(server.absoluteString)|zh|\(title.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current))" as NSString
     }
 }
 
@@ -288,19 +347,19 @@ struct WikipediaChapter: Equatable, Identifiable {
 }
 
 struct WikipediaReaderView: View {
-    let entity: WikipediaEntity
+    let article: WikipediaArticleLink
 
     var body: some View {
-        WikipediaReaderPage(entity: entity).id(entity.url)
+        WikipediaReaderPage(article: article).id(article.id)
     }
 }
 
 private struct WikipediaReaderPage: View {
-    let entity: WikipediaEntity
+    let article: WikipediaArticleLink
     @Environment(\.dismissAppModal) private var dismissModal
-    @Environment(\.openURL) private var openURL
     @StateObject private var browser = WikipediaBrowserModel()
-    @State private var presentedLink: WikipediaEntity?
+    @State private var linkedArticle: WikipediaArticleLink?
+    @State private var website: InAppBrowserDestination?
     @State private var document: WikipediaRelayedHTML?
     @State private var loadAttempt = 0
     @State private var loadError: String?
@@ -311,7 +370,13 @@ private struct WikipediaReaderPage: View {
             readerHeader
             Group {
                 if let document {
-                    WikipediaWebView(url: document.url, html: document.html, model: browser) { presentedLink = $0 }
+                    WikipediaWebView(url: document.url, html: document.html, model: browser) { url in
+                        if url.isWikipediaURL {
+                            WikipediaArticleLink.open(url) { linkedArticle = $0 }
+                        } else {
+                            website = InAppBrowserDestination(url: url)
+                        }
+                    }
                 } else if let loadError {
                     ContentUnavailableView {
                         Label("百科内容载入失败", systemImage: "wifi.exclamationmark")
@@ -336,24 +401,18 @@ private struct WikipediaReaderPage: View {
             chapterSheet
                 .readingSheetPresentation()
         }
-        .appSheet(item: $presentedLink) { linkedEntity in
-            if linkedEntity.url.isWikipediaURL {
-                WikipediaReaderView(entity: linkedEntity)
-                    .wikipediaReaderPresentation()
-            } else {
-                ServerArticleReaderView(url: linkedEntity.url)
-                    .environment(\.knowledgeReading, true)
-                    .floatingSheetClose("关闭网页详情") { presentedLink = nil }
-                    .readingSheetPresentation()
-            }
+        .appSheet(item: $linkedArticle) { article in
+            WikipediaReaderView(article: article)
+                .wikipediaReaderPresentation()
         }
+        .inAppBrowserCover(item: $website)
     }
 
     private func loadArticle() async {
         guard document == nil else { return }
         loadError = nil
         do {
-            let prepared = try await WikipediaRelayedHTML.load(entity: entity)
+            let prepared = try await WikipediaRelayedHTML.load(article)
             try Task.checkCancellation()
             document = prepared
         } catch {
@@ -405,9 +464,9 @@ private struct WikipediaReaderPage: View {
             }
             Menu {
                 Button("打开原站", systemImage: "safari") {
-                    openURL(browser.currentURL ?? entity.url)
+                    UIApplication.shared.open(browser.currentURL ?? article.url)
                 }
-                ShareLink(item: browser.currentURL ?? entity.url)
+                ShareLink(item: browser.currentURL ?? article.url)
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.subheadline.weight(.semibold))
@@ -441,7 +500,7 @@ private struct WikipediaReaderPage: View {
     private var chapterSheet: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Text(entity.title)
+                Text(article.title)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                 KnowledgePageHeading(title: "目录", icon: "list.bullet.indent", tint: KnowledgePagePalette.archive)
@@ -519,7 +578,7 @@ final class WikipediaBrowserModel: ObservableObject {
         let estimated = max(webView.estimatedProgress, 0.05)
         if progress != estimated { progress = estimated }
         if canGoBack != webView.canGoBack { canGoBack = webView.canGoBack }
-        if currentURL != webView.url { currentURL = webView.url }
+        if let url = webView.url, url.isWikipediaURL, currentURL != url { currentURL = url }
         updateScrollProgress(from: webView.scrollView)
     }
 
@@ -586,6 +645,12 @@ enum WikipediaReaderStyle {
       if (!/(^|\.)wikipedia\.org$/i.test(window.location.hostname)) return;
 
       const styleID = "aiserver-wikipedia-reader-style";
+      let originalPosition = null;
+      const rememberOriginal = (node, index = null, atBodyEnd = false) => {
+        const anchorTop = node.getClientRects().length ? node.getBoundingClientRect().top : null;
+        originalPosition = { node, index, y: window.scrollY, anchorTop, atBodyEnd };
+      };
+      window.__aiserverRememberOriginalAnchor = (node) => rememberOriginal(node);
 
       const installReaderStyle = () => {
         if (!document.documentElement || document.getElementById(styleID)) {
@@ -1017,7 +1082,10 @@ enum WikipediaReaderStyle {
           heading.textContent
         ).replace(/\s*编辑\s*$/, "").trim();
         let slides = [];
-        let sectionEntries = [];
+        const sectionEntries = [];
+        const sourceNodes = new WeakMap();
+        const readingBlocks = "p, tr, li, dt, dd, pre, blockquote, img, figcaption";
+        let pendingHeading = null;
         let currentSection = titleText;
         let currentSubsection = "";
         let sectionNumber = 0;
@@ -1025,35 +1093,37 @@ enum WikipediaReaderStyle {
         let paragraphLength = 0;
 
         const textOf = (node) => (node?.textContent || "").replace(/\s+/g, " ").trim();
-        const bestImageSource = (image) => {
-          const largestSource = (image?.getAttribute("srcset") || image?.dataset.srcset || "")
-            .split(",")
-            .map((candidate) => candidate.trim().split(/\s+/)[0])
-            .filter(Boolean)
-            .pop();
-          const source = largestSource || image?.dataset.src || image?.currentSrc || image?.src || "";
-          return /^data:image\/(?:svg\+xml|gif)/i.test(source) ? "" : source;
+        const prepareDeckImage = (image, fullWidth = false) => {
+          const sources = image.parentElement?.matches("picture") ? [...image.parentElement.querySelectorAll("source")] : [];
+          for (const element of [...sources, image]) {
+            if (!element.srcset && element.dataset.srcset) element.srcset = element.dataset.srcset;
+            if (element.srcset && fullWidth) element.sizes = "calc(100vw - 40px)";
+          }
+          if (image.dataset.src) image.src = image.dataset.src;
+          image.loading = "lazy";
+          return Boolean(image.getAttribute("src") || image.srcset || sources.some(source => source.srcset));
         };
         const cloneClean = (node) => {
           const clone = node.cloneNode(true);
+          sourceNodes.set(clone, node);
+          const copies = clone.querySelectorAll(readingBlocks);
+          if (copies.length) {
+            const originals = node.querySelectorAll(readingBlocks);
+            copies.forEach((copy, index) => sourceNodes.set(copy, originals[index]));
+          }
           clone.querySelectorAll(".mw-editsection, .mw-empty-elt, style, script, template, .noprint, .nomobile, .navbox, .navbar, .metadata, [hidden], [aria-hidden='true']").forEach((item) => item.remove());
           clone.querySelectorAll("[id]").forEach((item) => item.removeAttribute("id"));
           Array.from(clone.querySelectorAll("img")).forEach((image) => {
-            const source = bestImageSource(image);
-            if (!source) {
-              image.remove();
-              return;
-            }
-            image.src = source;
-            image.removeAttribute("srcset");
-            image.removeAttribute("loading");
+            if (!prepareDeckImage(image)) image.remove();
           });
           return clone;
         };
-        const makeSlide = (type, slideTitle) => {
+        const makeSlide = (type, slideTitle, source) => {
           const slide = document.createElement("section");
           slide.className = `aiserver-deck-slide ${type}`;
           if (slideTitle) slide.dataset.title = slideTitle;
+          sourceNodes.set(slide, pendingHeading || source);
+          pendingHeading = null;
           slides.push(slide);
           return slide;
         };
@@ -1072,7 +1142,7 @@ enum WikipediaReaderStyle {
         };
         const flushParagraphs = () => {
           if (!paragraphBuffer.length) return;
-          const slide = makeSlide("aiserver-deck-content", currentSection);
+          const slide = makeSlide("aiserver-deck-content", currentSection, paragraphBuffer[0]);
           appendHeader(slide, currentSubsection ? currentSection : "WIKIPEDIA · 中文", currentSubsection || currentSection);
           const body = document.createElement("div");
           body.className = "aiserver-deck-body";
@@ -1099,23 +1169,21 @@ enum WikipediaReaderStyle {
         const addMediaSlide = (node) => {
           const image = node.matches("img") ? node : node.querySelector("img");
           if (!image) return false;
-          const imageSource = bestImageSource(image);
-          if (!imageSource) return false;
           const width = Number(image.getAttribute("width") || image.naturalWidth || 0);
           const height = Number(image.getAttribute("height") || image.naturalHeight || 0);
           if (width && height && width < 140 && height < 140) return false;
+          const picture = image.parentElement?.matches("picture") ? image.parentElement : image;
+          const copy = picture.cloneNode(true);
+          const clonedImage = copy.matches("img") ? copy : copy.querySelector("img");
+          if (!prepareDeckImage(clonedImage, true)) return false;
+          clonedImage.removeAttribute("width");
+          clonedImage.removeAttribute("height");
           flushParagraphs();
-          const slide = makeSlide("aiserver-deck-media", currentSection);
+          const slide = makeSlide("aiserver-deck-media", currentSection, node);
           appendHeader(slide, "WIKIPEDIA · 中文", currentSubsection || currentSection);
           const frame = document.createElement("div");
           frame.className = "aiserver-deck-media-frame";
-          const clonedImage = image.cloneNode(true);
-          clonedImage.src = imageSource;
-          clonedImage.removeAttribute("srcset");
-          clonedImage.removeAttribute("loading");
-          clonedImage.removeAttribute("width");
-          clonedImage.removeAttribute("height");
-          frame.appendChild(clonedImage);
+          frame.appendChild(copy);
           const captionText = textOf(node.querySelector("figcaption, .thumbcaption"));
           slide.appendChild(frame);
           if (captionText) {
@@ -1128,7 +1196,7 @@ enum WikipediaReaderStyle {
         };
         const addStructuredSlide = (node) => {
           flushParagraphs();
-          const slide = makeSlide("aiserver-deck-content aiserver-deck-data", currentSection);
+          const slide = makeSlide("aiserver-deck-content aiserver-deck-data", currentSection, node);
           appendHeader(slide, "WIKIPEDIA · 中文", currentSubsection || currentSection);
           const body = document.createElement("div");
           body.className = "aiserver-deck-body";
@@ -1160,9 +1228,10 @@ enum WikipediaReaderStyle {
             flushParagraphs();
             currentSection = textOf(effectiveHeading.querySelector(".mw-headline")) || textOf(effectiveHeading);
             currentSubsection = "";
+            pendingHeading = effectiveHeading;
             if (!currentSection || /^(参见|参考资料|参考文献|外部链接|注释|脚注)$/i.test(currentSection)) return;
             sectionNumber += 1;
-            const divider = makeSlide("aiserver-deck-section", currentSection);
+            const divider = makeSlide("aiserver-deck-section", currentSection, effectiveHeading);
             const number = document.createElement("div");
             number.className = "aiserver-deck-section-number";
             number.textContent = String(sectionNumber).padStart(2, "0");
@@ -1174,12 +1243,13 @@ enum WikipediaReaderStyle {
             rule.className = "aiserver-deck-section-rule";
             copy.append(sectionTitle, rule);
             divider.append(number, copy);
-            sectionEntries.push({ title: currentSection, slideIndex: slides.length - 1 });
+            sectionEntries.push({ title: currentSection, slide: divider });
             return;
           }
           if (effectiveTagName === "H3" || effectiveTagName === "H4") {
             flushParagraphs();
             currentSubsection = textOf(effectiveHeading.querySelector(".mw-headline")) || textOf(effectiveHeading);
+            pendingHeading ??= effectiveHeading;
             return;
           }
           if (tagName === "P") {
@@ -1209,30 +1279,25 @@ enum WikipediaReaderStyle {
         });
         flushParagraphs();
 
-        const sourceSlides = slides;
-        const validSlides = sourceSlides.filter((slide, index) => {
-          if (index === 0 || slide.classList.contains("aiserver-deck-section")) {
+        slides = slides.filter((slide) => {
+          if (slide.classList.contains("aiserver-deck-section")) {
             return textOf(slide).length > 0;
           }
           if (slide.classList.contains("aiserver-deck-media")) {
-            const image = slide.querySelector("img");
-            return Boolean(image?.getAttribute("src"));
+            return Boolean(slide.querySelector("img[src], img[srcset], picture source[srcset]"));
           }
           const body = slide.querySelector(".aiserver-deck-body");
           if (!body) return false;
           return textOf(body).length > 0 || Boolean(body.querySelector("img, table, svg, video"));
         });
-        sectionEntries = sectionEntries.map((entry) => {
-          const sourceSlide = sourceSlides[entry.slideIndex];
-          return { ...entry, slideIndex: validSlides.indexOf(sourceSlide) };
-        }).filter((entry) => entry.slideIndex >= 0);
-        slides = validSlides;
+        const anchors = slides.map((slide) => sourceNodes.get(slide));
 
         const root = document.createElement("div");
         root.id = "aiserver-deck-root";
         slides.forEach((slide, index) => {
           slide.dataset.pageIndex = String(index);
           slide.dataset.pageLabel = `${String(index + 1).padStart(2, "0")} / ${String(slides.length).padStart(2, "0")}`;
+          slide.setAttribute("aria-hidden", index === 0 ? "false" : "true");
           root.appendChild(slide);
         });
 
@@ -1254,47 +1319,183 @@ enum WikipediaReaderStyle {
         document.body.append(root);
         window.webkit?.messageHandlers?.wikipediaDeck?.postMessage({
           chapters: chapters.map(({ id, title, depth }) => ({ id, title, depth })),
-          deckChapters: sectionEntries.map(({ title, slideIndex }) => ({ id: slideIndex, title, depth: 2 }))
+          deckChapters: sectionEntries.map(({ title, slide }) => ({ id: Number(slide.dataset.pageIndex), title, depth: 2 }))
         });
 
         let currentIndex = 0;
+        let requestedPage = null;
+        let entryBodyOffset = 0;
+        let deckWidth = 0;
         let scrollTimer;
+        const inDeck = () => document.body.classList.contains("aiserver-deck-mode");
+        const setIndex = (index) => {
+          if (index === currentIndex) return;
+          slides[currentIndex].setAttribute("aria-hidden", "true");
+          currentIndex = index;
+          slides[index].setAttribute("aria-hidden", "false");
+        };
         const postState = () => {
-          slides.forEach((slide, index) => slide.setAttribute("aria-hidden", index === currentIndex ? "false" : "true"));
           window.webkit?.messageHandlers?.wikipediaDeck?.postMessage({
             pageIndex: currentIndex,
             pageCount: slides.length,
-            isOriginalMode: !document.body.classList.contains("aiserver-deck-mode")
+            isOriginalMode: !inDeck()
           });
         };
+        const clampPage = (index) => Math.min(slides.length - 1, Math.max(0, index));
+        const visibleDeckPage = () => root.clientWidth
+          ? clampPage(Math.round(root.scrollLeft / root.clientWidth))
+          : currentIndex;
+        const alignDeck = () => {
+          deckWidth = root.clientWidth;
+          if (deckWidth) root.scrollTo({ left: currentIndex * deckWidth, behavior: "instant" });
+        };
+        new ResizeObserver(() => {
+          if (inDeck() && root.clientWidth !== deckWidth) alignDeck();
+        }).observe(root);
+
+        // Read article geometry only on a mode switch or an explicit chapter jump.
+        const pageAtOriginalLine = (line) => {
+          let closestTop = -Infinity;
+          let index = 0;
+          anchors.forEach((node, candidate) => {
+            const rect = node.getBoundingClientRect();
+            if (rect.height && rect.top <= line && rect.top >= closestTop) {
+              closestTop = rect.top;
+              index = candidate;
+            }
+          });
+          return index;
+        };
+        const atSavedOriginalPosition = () => originalPosition &&
+          Math.abs(window.scrollY - originalPosition.y) < 1 &&
+          (originalPosition.anchorTop === null ||
+           Math.abs(originalPosition.node.getBoundingClientRect().top - originalPosition.anchorTop) < 1);
+        const atOriginalEnd = () => {
+          const scroller = document.scrollingElement;
+          return window.scrollY > 0 && window.scrollY + scroller.clientHeight >= scroller.scrollHeight - 1;
+        };
+        const pageInOriginal = () => {
+          const y = window.scrollY;
+          if (atSavedOriginalPosition()) {
+            if (originalPosition.index !== null) return originalPosition.index;
+            if (originalPosition.anchorTop !== null) return pageAtOriginalLine(originalPosition.anchorTop + 1);
+          }
+          if (y <= 0) return 0;
+          if (atOriginalEnd()) return slides.length - 1;
+          return pageAtOriginalLine(13);
+        };
+        // Match a row, paragraph or image before switching layouts. The local fraction
+        // accommodates different line wrapping and type sizes in the two views.
+        const positionInBody = (body, fromOriginal, line) => {
+          let closest = null;
+          let distance = Infinity;
+          let height = Infinity;
+          for (const copy of body.querySelectorAll(":scope > *, " + readingBlocks)) {
+            const source = sourceNodes.get(copy);
+            if (!source) continue;
+            const rect = (fromOriginal ? source : copy).getBoundingClientRect();
+            if (!rect.height) continue;
+            const gap = Math.max(rect.top - line, line - rect.bottom, 0);
+            if (gap > distance || (gap === distance && rect.height >= height)) continue;
+            distance = gap;
+            height = rect.height;
+            closest = {
+              node: fromOriginal ? copy : source,
+              fraction: Math.max(0, Math.min(1, (line - rect.top) / rect.height))
+            };
+          }
+          return closest;
+        };
+        const restoreBodyPosition = (position, scroller, line) => {
+          if (!position) return false;
+          const rect = position.node.getBoundingClientRect();
+          if (!rect.height) return false;
+          scroller.scrollBy({ top: rect.top + rect.height * position.fraction - line, behavior: "instant" });
+          return true;
+        };
+        const bodyLine = (body, end) => {
+          const top = body.getBoundingClientRect().top + body.clientTop;
+          return top + (end ? body.clientHeight - 1 : 1);
+        };
         const goToPage = (pageIndex) => {
-          if (!document.body.classList.contains("aiserver-deck-mode")) return;
-          currentIndex = Math.min(slides.length - 1, Math.max(0, pageIndex));
-          root.scrollTo({ left: currentIndex * root.clientWidth, behavior: "smooth" });
+          if (!inDeck()) return;
+          clearTimeout(scrollTimer);
+          requestedPage = clampPage(pageIndex);
+          setIndex(requestedPage);
+          if (root.clientWidth) root.scrollTo({ left: currentIndex * root.clientWidth, behavior: "smooth" });
           postState();
         };
+        const resumeGesture = () => { requestedPage = null; };
+        root.addEventListener("touchstart", resumeGesture, { passive: true });
+        root.addEventListener("wheel", resumeGesture, { passive: true });
         root.addEventListener("scroll", () => {
+          if (!inDeck()) return;
           clearTimeout(scrollTimer);
           scrollTimer = setTimeout(() => {
-            currentIndex = Math.min(slides.length - 1, Math.max(0, Math.round(root.scrollLeft / root.clientWidth)));
-            postState();
+            if (!inDeck() || !root.clientWidth) return;
+            const index = visibleDeckPage();
+            requestedPage = null;
+            if (index !== currentIndex) {
+              setIndex(index);
+              postState();
+            }
           }, 90);
         }, { passive: true });
         window.__aiserverDeckPrevious = () => goToPage(currentIndex - 1);
         window.__aiserverDeckNext = () => goToPage(currentIndex + 1);
         window.__aiserverGoToChapter = (id) => {
-          if (document.body.classList.contains("aiserver-deck-mode")) {
+          if (inDeck()) {
             goToPage(id);
           } else {
-            chapters.find((chapter) => chapter.id === id)?.node.scrollIntoView({
-              behavior: "smooth", block: "start"
-            });
+            const node = chapters.find((chapter) => chapter.id === id)?.node;
+            if (!node) return;
+            node.scrollIntoView({ behavior: "instant", block: "start" });
+            rememberOriginal(node);
           }
         };
+        if (!slides.length) return;
         window.__aiserverToggleOriginal = () => {
-          const deckMode = document.body.classList.toggle("aiserver-deck-mode");
-          root.classList.toggle("aiserver-hidden", !deckMode);
-          if (deckMode) goToPage(currentIndex);
+          clearTimeout(scrollTimer);
+          if (inDeck()) {
+            setIndex(requestedPage ?? visibleDeckPage());
+            requestedPage = null;
+            const body = slides[currentIndex].querySelector(".aiserver-deck-body");
+            const samePage = originalPosition.index === currentIndex;
+            const offsetChanged = body && Math.abs(body.scrollTop - (samePage ? entryBodyOffset : 0)) >= 1;
+            const end = body && body.scrollTop > 0 && body.scrollTop + body.clientHeight >= body.scrollHeight - 1;
+            const position = offsetChanged && body.scrollHeight > body.clientHeight
+              ? positionInBody(body, false, bodyLine(body, end)) : null;
+            document.body.classList.remove("aiserver-deck-mode");
+            root.classList.add("aiserver-hidden");
+            const anchor = anchors[currentIndex];
+            const mapped = restoreBodyPosition(position, window, end ? document.documentElement.clientHeight - 1 : 13);
+            if (!mapped && samePage) {
+              const rect = anchor.getBoundingClientRect();
+              const y = originalPosition.anchorTop !== null && rect.height
+                ? window.scrollY + rect.top - originalPosition.anchorTop
+                : originalPosition.y;
+              window.scrollTo({ top: y, behavior: "instant" });
+            } else if (!mapped) {
+              anchor.scrollIntoView({ block: "start", behavior: "instant" });
+            }
+            rememberOriginal(anchor, currentIndex, end);
+          } else {
+            setIndex(pageInOriginal());
+            const body = slides[currentIndex].querySelector(".aiserver-deck-body");
+            const saved = atSavedOriginalPosition();
+            const explicitTop = saved && originalPosition.index === null
+              ? originalPosition.anchorTop : null;
+            const end = explicitTop === null && (saved && originalPosition.atBodyEnd || atOriginalEnd());
+            const line = explicitTop !== null ? explicitTop + 1
+              : end ? document.documentElement.clientHeight - 1 : 13;
+            const position = body ? positionInBody(body, true, line) : null;
+            rememberOriginal(anchors[currentIndex], currentIndex);
+            document.body.classList.add("aiserver-deck-mode");
+            root.classList.remove("aiserver-hidden");
+            alignDeck();
+            if (body) restoreBodyPosition(position, body, bodyLine(body, end));
+            entryBodyOffset = body?.scrollTop ?? 0;
+          }
           postState();
         };
         postState();
@@ -1312,46 +1513,9 @@ enum WikipediaReaderStyle {
 
 extension URL {
     var isWikipediaURL: Bool {
-        guard let host = host?.lowercased() else { return false }
+        guard let scheme = scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = host?.lowercased() else { return false }
         return host == "wikipedia.org" || host.hasSuffix(".wikipedia.org")
-    }
-}
-
-enum WikipediaLinkPresentation {
-    static func entity(for destinationURL: URL, currentURL: URL?) -> WikipediaEntity? {
-        guard ["http", "https"].contains(destinationURL.scheme?.lowercased() ?? "") else {
-            return nil
-        }
-        guard !isSameDocument(destinationURL, currentURL) else { return nil }
-
-        let encodedPathTitle = destinationURL.path
-            .split(separator: "/")
-            .last
-            .map(String.init)
-        let decodedPathTitle = encodedPathTitle?.removingPercentEncoding ?? encodedPathTitle ?? ""
-        let pathTitle = decodedPathTitle
-            .replacingOccurrences(of: "_", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = (pathTitle.isEmpty ? nil : pathTitle)
-            ?? destinationURL.host
-            ?? "链接"
-
-        return WikipediaEntity(
-            id: destinationURL.absoluteString,
-            term: title,
-            title: title,
-            summary: "",
-            url: destinationURL
-        )
-    }
-
-    private static func isSameDocument(_ destinationURL: URL, _ currentURL: URL?) -> Bool {
-        guard let currentURL else { return false }
-        var destination = URLComponents(url: destinationURL, resolvingAgainstBaseURL: false)
-        var current = URLComponents(url: currentURL, resolvingAgainstBaseURL: false)
-        destination?.fragment = nil
-        current?.fragment = nil
-        return destination?.url == current?.url
     }
 }
 
@@ -1359,10 +1523,10 @@ private struct WikipediaWebView: UIViewRepresentable {
     let url: URL
     let html: String
     let model: WikipediaBrowserModel
-    let openLink: (WikipediaEntity) -> Void
+    let openLink: (URL) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(model: model, openLink: openLink)
+        Coordinator(url: url, model: model, openLink: openLink)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -1410,12 +1574,16 @@ private struct WikipediaWebView: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler, UIGestureRecognizerDelegate {
+        private let url: URL
         private let model: WikipediaBrowserModel
-        private let openLink: (WikipediaEntity) -> Void
+        private let openLink: (URL) -> Void
+        private var initialAnchorPending = true
+        private var anchorRequest: UUID?
         private var progressObservation: NSKeyValueObservation?
         private var contentOffsetObservation: NSKeyValueObservation?
 
-        init(model: WikipediaBrowserModel, openLink: @escaping (WikipediaEntity) -> Void) {
+        init(url: URL, model: WikipediaBrowserModel, openLink: @escaping (URL) -> Void) {
+            self.url = url
             self.model = model
             self.openLink = openLink
         }
@@ -1432,6 +1600,7 @@ private struct WikipediaWebView: UIViewRepresentable {
         }
 
         func stopObserving() {
+            anchorRequest = nil
             progressObservation?.invalidate()
             contentOffsetObservation?.invalidate()
         }
@@ -1492,25 +1661,55 @@ private struct WikipediaWebView: UIViewRepresentable {
             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
         ) {
             guard navigationAction.navigationType == .linkActivated,
-                  let destinationURL = navigationAction.request.url else {
+                  let destination = navigationAction.request.url,
+                  let scheme = destination.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
                 decisionHandler(.allow)
                 return
             }
-
-            guard let entity = WikipediaLinkPresentation.entity(
-                    for: destinationURL,
-                    currentURL: webView.url
-                  ) else {
-                decisionHandler(.allow)
-                return
-            }
-
-            openLink(entity)
             decisionHandler(.cancel)
+            initialAnchorPending = false
+            if let target = WikipediaArticleLink(destination), let current = WikipediaArticleLink(url),
+               target.language == current.language, target.title == current.title {
+                focusAnchor(of: destination, in: webView)
+            } else {
+                anchorRequest = nil
+                openLink(destination)
+            }
+        }
+
+        private func focusAnchor(of destination: URL, in webView: WKWebView) {
+            let request = UUID()
+            anchorRequest = request
+            let parts = URLComponents(url: destination, resolvingAgainstBaseURL: false)
+            let script = """
+                const target = anchor ? document.getElementById(anchor) || document.getElementsByName(anchor)[0] : document.documentElement;
+                if (!target) return false;
+                if (document.body.classList.contains("aiserver-deck-mode")) window.__aiserverToggleOriginal?.();
+                if (location.hash.slice(1) !== encodedAnchor) location.hash = encodedAnchor;
+                target.scrollIntoView({behavior: "instant", block: "start"});
+                window.__aiserverRememberOriginalAnchor?.(target);
+                return true;
+                """
+            webView.callAsyncJavaScript(script, arguments: [
+                "anchor": parts?.fragment ?? "", "encodedAnchor": parts?.percentEncodedFragment ?? ""
+            ], in: nil, in: .page) { [weak self, weak webView] result in
+                guard let self, let webView, self.anchorRequest == request, self.model.webView === webView else { return }
+                if case let .success(value) = result, value as? Bool == true {
+                    self.model.currentURL = destination
+                } else {
+                    UIApplication.shared.open(destination)
+                }
+            }
         }
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { model.update(from: webView) }
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { model.update(from: webView) }
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { model.update(from: webView) }
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            model.update(from: webView)
+            if initialAnchorPending {
+                initialAnchorPending = false
+                if url.fragment != nil { focusAnchor(of: url, in: webView) }
+            }
+        }
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { model.update(from: webView) }
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { model.update(from: webView) }
     }
@@ -1520,23 +1719,29 @@ private struct WikipediaRelayedHTML {
     let url: URL
     let html: String
 
-    static func load(entity: WikipediaEntity) async throws -> Self {
-        let language = entity.url.host?.lowercased().hasPrefix("en.") == true ? "en" : "zh"
+    static func load(_ link: WikipediaArticleLink) async throws -> Self {
         let article = try await APIClient(baseURL: ServerConfiguration.currentURL)
-            .fetchWikipediaArticle(title: entity.title, language: language)
+            .fetchWikipediaArticle(title: link.title, language: link.language)
         try Task.checkCancellation()
-        return Self(url: article.articleURL, html: document(article.html, title: article.title, baseURL: article.articleURL))
+        guard article.language == link.language, !article.html.isEmpty,
+              var target = URLComponents(url: article.articleURL, resolvingAgainstBaseURL: false)
+        else { throw APIError.invalidResponse }
+        target.percentEncodedFragment = URLComponents(url: link.url, resolvingAgainstBaseURL: false)?.percentEncodedFragment
+        guard let url = target.url else { throw APIError.invalidResponse }
+        return Self(url: url, html: document(article.html, title: article.title, language: link.language, baseURL: article.articleURL))
     }
 
-    private static let imageAttributeRegex = try! NSRegularExpression(
-        pattern: #"(?i)\b(src|data-src)\s*=\s*([\"'])([^\"']+)\2"#
+    private static let mediaTags = try! NSRegularExpression(pattern: #"(?i)<(?:img|source|audio|video|track|iframe|embed|input|script)(?=[\s/>])(?:[^'"<>]|"[^"]*"|'[^']*')*>"#)
+    private static let attributes = try! NSRegularExpression(
+        pattern: #"\s+([^\s=>/]+)(?:\s*=\s*("([^"]*)"|'([^']*)'|([^\s>]+)))?"#
     )
+    private static let characterReferences = try! NSRegularExpression(pattern: #"&(#(?:[xX][0-9A-Fa-f]+|[0-9]+)|[A-Za-z][A-Za-z0-9]*);"#)
 
-    static func document(_ fragment: String, title: String, baseURL: URL) -> String {
+    static func document(_ fragment: String, title: String, language: String, baseURL: URL) -> String {
         let relayed = relayImages(in: fragment, baseURL: baseURL)
         return """
         <!doctype html>
-        <html lang="zh">
+        <html lang="\(language)">
           <head>
             <meta name="viewport" content="width=device-width,initial-scale=1">
             <base href="\(escape(baseURL.absoluteString))">
@@ -1551,17 +1756,82 @@ private struct WikipediaRelayedHTML {
     }
 
     private static func relayImages(in html: String, baseURL: URL) -> String {
-        let mutable = NSMutableString(string: html)
-        let matches = imageAttributeRegex.matches(
-            in: html,
-            range: NSRange(location: 0, length: (html as NSString).length)
-        )
-        for match in matches.reversed() {
-            let raw = (html as NSString).substring(with: match.range(at: 3))
-            let absoluteValue = raw.hasPrefix("//") ? "https:\(raw)" : raw
-            guard let absolute = URL(string: absoluteValue, relativeTo: baseURL)?.absoluteURL,
-                  let relayed = MediaURL.image(absolute.absoluteString) else { continue }
-            mutable.replaceCharacters(in: match.range(at: 3), with: escape(relayed.absoluteString))
+        let source = html as NSString
+        var result = ""
+        result.reserveCapacity(source.length)
+        var copied = 0
+        for tag in mediaTags.matches(in: html, range: NSRange(location: 0, length: source.length)) {
+            let text = source.substring(with: tag.range)
+            let markup = text as NSString
+            for attribute in attributes.matches(in: text, range: NSRange(location: 0, length: markup.length)) {
+                let name = markup.substring(with: attribute.range(at: 1)).lowercased()
+                guard ["src", "data-src", "srcset", "data-srcset"].contains(name),
+                      let group = (3...5).first(where: { attribute.range(at: $0).location != NSNotFound }) else { continue }
+                let value = decodeAttribute(markup.substring(with: attribute.range(at: group)))
+                let rewritten = name.hasSuffix("srcset")
+                    ? relaySourceSet(value, baseURL: baseURL)
+                    : relayImageURL(value, baseURL: baseURL)
+                guard rewritten != value else { continue }
+                let range = attribute.range(at: 2)
+                let start = tag.range.location + range.location
+                result += source.substring(with: NSRange(location: copied, length: start - copied))
+                result += "\"" + escape(rewritten) + "\""
+                copied = start + range.length
+            }
+        }
+        guard copied != 0 else { return html }
+        result += source.substring(from: copied)
+        return result
+    }
+
+    private static func relayImageURL(_ raw: String, baseURL: URL) -> String {
+        let origin = raw.hasPrefix("/api/ios/v1/image-proxy?") ? ServerConfiguration.currentURL : baseURL
+        guard !raw.isEmpty, let absolute = URL(string: raw, relativeTo: origin)?.absoluteURL,
+              let scheme = absolute.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return raw }
+        // MediaURL.image accepts HTML-escaped URL strings.
+        let input = absolute.absoluteString.replacingOccurrences(of: "&", with: "&amp;")
+        return MediaURL.image(input)?.absoluteString ?? raw
+    }
+
+    private static func relaySourceSet(_ value: String, baseURL: URL) -> String {
+        let whitespace = CharacterSet(charactersIn: " \t\n\r\u{000C}")
+        let separators = whitespace.union(CharacterSet(charactersIn: ","))
+        let scanner = Scanner(string: value)
+        scanner.charactersToBeSkipped = nil
+        var result = ""
+        while !scanner.isAtEnd {
+            result += scanner.scanCharacters(from: separators) ?? ""
+            guard let token = scanner.scanUpToCharacters(from: whitespace),
+                  let last = token.lastIndex(where: { $0 != "," }) else { break }
+            // The HTML srcset grammar permits interior commas in a URL, including data URLs.
+            let end = token.index(after: last)
+            result += relayImageURL(String(token[..<end]), baseURL: baseURL)
+            if end != token.endIndex {
+                result += String(token[end...])
+            } else {
+                result += scanner.scanUpToString(",") ?? ""
+            }
+        }
+        return result
+    }
+
+    private static func decodeAttribute(_ raw: String) -> String {
+        guard raw.contains("&") else { return raw }
+        let source = raw as NSString
+        let mutable = NSMutableString(string: raw)
+        for match in characterReferences.matches(in: raw, range: NSRange(location: 0, length: source.length)).reversed() {
+            let name = source.substring(with: match.range(at: 1))
+            let value: UInt32?
+            if name.hasPrefix("#x") || name.hasPrefix("#X") {
+                value = UInt32(name.dropFirst(2), radix: 16)
+            } else if name.hasPrefix("#") {
+                value = UInt32(name.dropFirst())
+            } else {
+                value = name.withCString { htmlEntityLookup(UnsafeRawPointer($0).assumingMemoryBound(to: UInt8.self))?.pointee.value }
+            }
+            if let value, let scalar = Unicode.Scalar(value) {
+                mutable.replaceCharacters(in: match.range, with: String(scalar))
+            }
         }
         return mutable as String
     }

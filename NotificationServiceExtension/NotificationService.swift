@@ -1,3 +1,5 @@
+import ImageIO
+import UniformTypeIdentifiers
 import UserNotifications
 
 final class NotificationService: UNNotificationServiceExtension {
@@ -5,7 +7,7 @@ final class NotificationService: UNNotificationServiceExtension {
         let id: UUID
         let original: UNNotificationContent
         let handler: (UNNotificationContent) -> Void
-        var imageTask: URLSessionDataTask?
+        var imageTask: URLSessionDownloadTask?
     }
 
     private let deliveryLock = NSLock()
@@ -27,7 +29,9 @@ final class NotificationService: UNNotificationServiceExtension {
             previous.handler(previous.original)
         }
 
-        guard let value = original.userInfo["image_url"] as? String,
+        // Person posts display the Focus icon in the expanded notification.
+        guard original.categoryIdentifier != "person-post",
+              let value = original.userInfo["image_url"] as? String,
               let url = URL(string: value),
               ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
             finish(id: id, with: original)
@@ -36,30 +40,38 @@ final class NotificationService: UNNotificationServiceExtension {
 
         var urlRequest = URLRequest(url: url, timeoutInterval: 12)
         urlRequest.cachePolicy = .returnCacheDataElseLoad
-        let imageTask = URLSession.shared.dataTask(with: urlRequest) { [weak self] data, response, _ in
+        let imageTask = URLSession.shared.downloadTask(with: urlRequest) { [weak self] location, response, error in
             guard let self else { return }
-            guard let data, !data.isEmpty, let http = response as? HTTPURLResponse,
+            guard error == nil, let location, let http = response as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode),
+                  let source = CGImageSourceCreateWithURL(location as CFURL, nil),
+                  let identifier = CGImageSourceGetType(source),
+                  let type = UTType(identifier as String), type.conforms(to: .image),
+                  let fileExtension = type.preferredFilenameExtension,
                   let content = original.mutableCopy() as? UNMutableNotificationContent else {
                 finish(id: id, with: original)
                 return
             }
-            let fileExtension = (http.mimeType == "image/png") ? "png" : "jpg"
             let fileURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent(UUID().uuidString)
+                .appendingPathComponent(id.uuidString)
                 .appendingPathExtension(fileExtension)
             do {
-                try data.write(to: fileURL, options: .atomic)
+                try FileManager.default.moveItem(at: location, to: fileURL)
                 let attachment = try UNNotificationAttachment(
                     identifier: "notification-image",
                     url: fileURL,
-                    options: [UNNotificationAttachmentOptionsThumbnailHiddenKey: content.categoryIdentifier == "person-post"]
+                    options: nil
                 )
                 content.attachments = [attachment]
+                guard let delivery = takeDelivery(id: id) else {
+                    try? FileManager.default.removeItem(at: fileURL)
+                    return
+                }
+                delivery.handler(content)
             } catch {
                 try? FileManager.default.removeItem(at: fileURL)
+                finish(id: id, with: original)
             }
-            finish(id: id, with: content)
         }
         let canStart = deliveryLock.withLock {
             guard pendingDelivery?.id == id else { return false }

@@ -87,8 +87,12 @@ private struct AppModalModifier<Selection, Sheet: View>: ViewModifier {
     let presentation: (Selection) -> Sheet?
 
     func body(content: Content) -> some View {
-        content.background(AppModalPresenter(
-            identity: identity(selection),
+        let selectedID = identity(selection)
+        return content.background(AppModalPresenter(
+            identity: selectedID,
+            isCurrentSelection: { [selection = $selection, identity] in
+                identity(selection.wrappedValue) == selectedID
+            },
             fullscreen: fullscreen,
             abovePresentedContent: abovePresentedContent,
             initialContentHeight: initialContentHeight,
@@ -103,6 +107,7 @@ private struct AppModalModifier<Selection, Sheet: View>: ViewModifier {
 
 private struct AppModalPresenter<Sheet: View>: UIViewControllerRepresentable {
     let identity: AnyHashable?
+    let isCurrentSelection: () -> Bool
     let fullscreen: Bool
     let abovePresentedContent: Bool
     let initialContentHeight: CGFloat?
@@ -127,6 +132,7 @@ private struct AppModalPresenter<Sheet: View>: UIViewControllerRepresentable {
             coordinator.content = PresentedContent(
                 content: content,
                 identity: identity,
+                isCurrentSelection: isCurrentSelection,
                 openURL: context.environment.openURL,
                 scenePhase: context.environment.scenePhase,
                 knowledgeReading: context.environment.knowledgeReading
@@ -165,6 +171,7 @@ private struct AppModalPresenter<Sheet: View>: UIViewControllerRepresentable {
     struct PresentedContent {
         let content: Sheet
         let identity: AnyHashable
+        let isCurrentSelection: () -> Bool
         let openURL: OpenURLAction
         let scenePhase: ScenePhase
         let knowledgeReading: Bool
@@ -272,7 +279,9 @@ private struct AppModalPresenter<Sheet: View>: UIViewControllerRepresentable {
 
         private func presentIfPossible() {
             presentationScheduled = false
-            guard host == nil, let content, let anchor, let window = anchor.viewIfLoaded?.window else { return }
+            // A replacement selection can arrive before SwiftUI updates this coordinator.
+            guard host == nil, let content, content.isCurrentSelection(),
+                  let anchor, let window = anchor.viewIfLoaded?.window else { return }
             let owner = anchor.presentationOwner(abovePresentedContent: abovePresentedContent)
             if let transition = owner.transitionCoordinator,
                transition.animate(alongsideTransition: nil, completion: { [weak self] _ in self?.reconcile() }) {

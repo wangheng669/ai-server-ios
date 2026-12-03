@@ -64,7 +64,7 @@ struct PostDetailView: View {
     @State private var qbitAIArticleBlocks: [RSSArticleBlock]?
     @State private var wikipediaEntitiesByParagraph: [Int: [WikipediaEntity]] = [:]
     @State private var selectedWikipediaEntity: WikipediaSelection?
-    @State private var presentedWikipediaEntity: WikipediaEntity?
+    @State private var wikipediaArticle: WikipediaArticleLink?
     @State private var isRSSBookmarked: Bool
     @State private var xComments: [XComment] = []
     @State private var isLoadingXComments = false
@@ -190,8 +190,8 @@ struct PostDetailView: View {
         .toolbar(hidesNavigationBar ? .hidden : .visible, for: .navigationBar)
         .navigationBarBackButtonHidden(hidesNavigationBar)
         .toolbar(.hidden, for: .tabBar)
-        .appSheet(item: $presentedWikipediaEntity) { entity in
-            WikipediaReaderView(entity: entity)
+        .appSheet(item: $wikipediaArticle) { article in
+            WikipediaReaderView(article: article)
                 .wikipediaReaderPresentation()
         }
         .inAppBrowserCover(item: $presentedArticleLink)
@@ -435,7 +435,7 @@ struct PostDetailView: View {
             }
             if let selection = selectedWikipediaEntity, selection.paragraphIndex == index {
                 WikipediaEntityCard(entity: selection.entity) {
-                    presentedWikipediaEntity = selection.entity
+                    openArticleLink(selection.entity.url)
                 } close: {
                     withAnimation(.easeOut(duration: 0.15)) {
                         selectedWikipediaEntity = nil
@@ -2526,7 +2526,11 @@ struct PostDetailView: View {
     }
 
     private func openArticleLink(_ url: URL) {
-        presentedArticleLink = InAppBrowserDestination(url: url)
+        if url.isWikipediaURL {
+            WikipediaArticleLink.open(url) { wikipediaArticle = $0 }
+        } else {
+            presentedArticleLink = InAppBrowserDestination(url: url)
+        }
     }
 
     private func openOriginal() {
