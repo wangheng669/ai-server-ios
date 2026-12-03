@@ -285,8 +285,10 @@ struct XTweetDetailItem: Decodable, Equatable {
     let metrics: PostMetrics?
     let lang: String?
     let quotedTweet: XQuotedPost?
+    let retweetWrapperID: String?
+    let retweetWrapperAuthor: Author?
 
-    struct Author: Decodable, Equatable {
+    struct Author: Codable, Hashable {
         let name: String?
         let screenName: String?
         let profileImageURL: String?
@@ -295,6 +297,27 @@ struct XTweetDetailItem: Decodable, Equatable {
         enum CodingKeys: String, CodingKey {
             case name, screenName, verified
             case profileImageURL = "profileImageUrl"
+        }
+
+        var handle: String? {
+            guard let value = screenName?.trimmingCharacters(in: CharacterSet(charactersIn: "@ \n\t")),
+                  !value.isEmpty, value.lowercased() != "unknown" else { return nil }
+            return "@\(value)"
+        }
+
+        private var knownName: String? {
+            guard let name = xNonempty(name), name != "Unknown" else { return nil }
+            return name
+        }
+
+        var displayName: String { knownName ?? handle ?? "X" }
+
+        func updated(with live: Self?) -> Self {
+            guard let live, let liveHandle = live.handle else { return self }
+            guard handle?.lowercased() == liveHandle.lowercased() else { return live }
+            return Self(name: live.knownName ?? name, screenName: live.screenName,
+                        profileImageURL: xNonempty(live.profileImageURL) ?? profileImageURL,
+                        verified: live.verified ?? verified)
         }
     }
 
@@ -682,8 +705,8 @@ struct Post: Codable, Identifiable, Hashable {
     var xQuotedTextZH: String? = nil
     // Runtime-only reply context loaded or translated after the feed payload arrives.
     var xReplyContextOverride: XReplyContext? = nil
-    // Runtime-only attribution retained when an X repost wrapper is replaced by its live original.
-    var xReposterName: String? = nil
+    // Retain both identities when a live original replaces the stored repost.
+    var resolvedXAuthors: XAuthors? = nil
 
     var displayTitle: String {
         rssServerLocalizedTitle
@@ -836,26 +859,57 @@ struct Post: Codable, Identifiable, Hashable {
 
     var isXRetweetWrapper: Bool {
         guard sourceName == "X" else { return false }
-        return Self.xRetweetedHandle(in: originalDisplayContent) != nil
+        return Self.xRepost(in: originalDisplayContent) != nil
     }
 
-    var xRepostedAuthorHandle: String? {
-        guard sourceName == "X" else { return nil }
+    var xRepostByline: (reposter: String, originalHandle: String)? {
+        guard sourceName == "X", let handle = storedXOriginalAuthor?.handle else { return nil }
+        return (resolvedXAuthors?.reposter?.displayName ?? authorName, handle)
+    }
+
+    private var storedXOriginalAuthor: XTweetDetailItem.Author? {
+        let stored = resolvedXAuthors?.author ?? meta?.repostProvenance?.author
+        if stored?.handle != nil { return stored }
         // The post list keeps the repost prefix in its title and summary after resolving the body.
-        return Self.xRetweetedHandle(in: title)
-            ?? Self.xRetweetedHandle(in: summary)
-            ?? Self.xRetweetedHandle(in: originalDisplayContent)
+        let handle = Self.xRepost(in: title)?.handle
+            ?? Self.xRepost(in: summary)?.handle
+            ?? Self.xRepost(in: originalDisplayContent)?.handle
+        guard let handle else { return stored }
+        return .init(name: nil, screenName: handle, profileImageURL: nil, verified: nil)
     }
 
-    private static func xRetweetedHandle(in text: String?) -> String? {
+    static func xRepost(in text: String?) -> (handle: String, body: Substring)? {
         guard let text,
               let match = xRetweetPrefix.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let prefix = Range(match.range, in: text),
               let handle = Range(match.range(at: 1), in: text) else { return nil }
-        return String(text[handle])
+        return (String(text[handle]), text[prefix.upperBound...])
+    }
+
+    struct XAuthors: Hashable {
+        let author: XTweetDetailItem.Author
+        let reposter: XTweetDetailItem.Author?
+    }
+
+    func xAuthors(live: XTweetDetailItem?) -> XAuthors {
+        let isLiveRepost = live?.retweetWrapperID != nil && live?.retweetWrapperID == xTweetID
+        let account = XTweetDetailItem.Author(name: authorName, screenName: user?.userScreenName,
+                                             profileImageURL: user?.avatarURL, verified: user?.verified)
+        let stored = storedXOriginalAuthor
+        guard isLiveRepost || resolvedXAuthors?.reposter != nil || stored != nil else {
+            return XAuthors(author: account.updated(with: live?.author), reposter: nil)
+        }
+        let original = stored ?? XTweetDetailItem.Author(name: nil, screenName: nil, profileImageURL: nil, verified: nil)
+        let matchingAuthor = live?.author?.handle?.lowercased() == original.handle?.lowercased()
+        let reposter = resolvedXAuthors?.reposter ?? account
+        return XAuthors(
+            author: original.updated(with: isLiveRepost || matchingAuthor ? live?.author : nil),
+            reposter: reposter.updated(with: isLiveRepost ? live?.retweetWrapperAuthor : nil)
+        )
     }
 
     var xRepostAttributionText: String? {
-        clean(xReposterName).map { "\($0) 已转帖" }
+        resolvedXAuthors?.reposter.map { "\($0.displayName) 已转帖" }
     }
 
     var xQuotedPost: XQuotedPost? {
@@ -931,7 +985,7 @@ struct Post: Codable, Identifiable, Hashable {
             postTags: postTags, images: images, videos: videos, feedRank: feedRank, meta: meta
         )
         replaced.rssOriginalTitle = rssOriginalTitle
-        replaced.xReposterName = xReposterName
+        replaced.resolvedXAuthors = resolvedXAuthors
         return replaced
     }
 
@@ -996,7 +1050,8 @@ struct Post: Codable, Identifiable, Hashable {
             meta: meta?.replacingXLiveDetail(with: detail)
                 ?? PostMeta.xLiveDetail(detail)
         )
-        replaced.xReposterName = xReposterName ?? (isXRetweetWrapper ? authorName : nil)
+        let authors = xAuthors(live: detail)
+        if authors.reposter != nil { replaced.resolvedXAuthors = authors }
         return replaced
     }
     /// The RSS localization pipeline stores its Chinese card headline in `summary`.
@@ -2126,6 +2181,11 @@ struct Post: Codable, Identifiable, Hashable {
 }
 
 struct PostMeta: Codable, Hashable {
+    struct RepostProvenance: Codable, Hashable {
+        let author: XTweetDetailItem.Author?
+    }
+
+    var repostProvenance: RepostProvenance? = nil
     let metrics: PostMetrics?
     let lang: String?
     let urls: [String]?
@@ -2160,6 +2220,7 @@ struct PostMeta: Codable, Hashable {
     let flashPlatforms: [String]?
     enum CodingKeys: String, CodingKey {
         case metrics, lang, urls
+        case repostProvenance = "retweet_original_provenance"
         case rawText = "raw_text"
         case noteText = "note_text"
         case inReplyToScreenName = "in_reply_to_screen_name"

@@ -778,18 +778,26 @@ final class ServerArticlePreviewCache {
     }
 }
 
+extension EnvironmentValues {
+    @Entry var isInAppBrowserPresented = false
+    @Entry var feedVideosAreVisible = true
+    @Entry var feedGallerySelection: Binding<ImageGallerySelection?>?
+}
+
 private struct InAppBrowserCoverModifier: ViewModifier {
     @Binding var destination: InAppBrowserDestination?
     let abovePresentedContent: Bool
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     func body(content: Content) -> some View {
-        content.appModal(item: $destination, fullscreen: horizontalSizeClass == .regular,
-                         abovePresentedContent: abovePresentedContent) { destination in
-            browser(for: destination)
-                .appPresentationDetents([.large])
-                .appPresentationCornerRadius(28)
-        }
+        content
+            .environment(\.isInAppBrowserPresented, destination != nil)
+            .appModal(item: $destination, fullscreen: horizontalSizeClass == .regular,
+                      abovePresentedContent: abovePresentedContent) { destination in
+                browser(for: destination)
+                    .appPresentationDetents([.large])
+                    .appPresentationCornerRadius(28)
+            }
     }
 
     @ViewBuilder
@@ -2311,6 +2319,7 @@ struct PostMediaGrid: View {
     var imageTapLabel: String? = nil
     var xImagePreviews: [String: URL] = [:]
     @State private var gallerySelection: ImageGallerySelection?
+    @Environment(\.feedGallerySelection) private var feedGallerySelection
 
     private var isXTimelinePreview: Bool { usesFeedSizedImages && post.source == "x" }
 
@@ -2428,7 +2437,8 @@ struct PostMediaGrid: View {
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            gallerySelection = ImageGallerySelection(urls: galleryURLs, initialIndex: initialIndex, previews: previews)
+            let selection = feedGallerySelection ?? $gallerySelection
+            selection.wrappedValue = ImageGallerySelection(urls: galleryURLs, initialIndex: initialIndex, previews: previews)
         }
     }
 
@@ -2737,6 +2747,7 @@ struct XFeedQuotedPostCard: View {
                 reportsPlaybackEvents: true,
                 observationSurface: "x-quoted"
             )
+            .id(videoURL)
             .frame(height: quotedMediaHeight(media))
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         } else if let imageURL = media.feedDisplayURL {
@@ -2856,16 +2867,18 @@ struct XVideoPlayerView: View {
     @State private var observationSessionID: String?
     @State private var observationStartedAt: Date?
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.feedVideosAreVisible) private var feedVideosAreVisible
     private let fallbackURL: URL?
     private let thumbnailURL: URL?
     private let fallbackThumbnailURL: URL?
     private let contentMode: ContentMode
     private let chromeStyle: XVideoPlayerChromeStyle
-    private let isPlaybackActive: Bool
     private let usesTimelinePoster: Bool
     private let generatesThumbnailWhenMissing: Bool
     private let reportsPlaybackEvents: Bool
     private let observationSurface: String
+
+    private var isPlaybackActive: Bool { isFullscreenPresented || feedVideosAreVisible }
 
     private var posterSource: PosterSource {
         let automaticURL = generatesThumbnailWhenMissing ? MediaURL.videoThumbnail(for: playbackURL) : nil
@@ -2900,7 +2913,6 @@ struct XVideoPlayerView: View {
         usesTimelinePoster: Bool = false,
         contentMode: ContentMode = .fit,
         chromeStyle: XVideoPlayerChromeStyle = .standard,
-        isPlaybackActive: Bool = true,
         generatesThumbnailWhenMissing: Bool = true,
         reportsPlaybackEvents: Bool = false,
         observationSurface: String = "x-video"
@@ -2912,7 +2924,6 @@ struct XVideoPlayerView: View {
         self.fallbackThumbnailURL = fallbackThumbnailURL == thumbnailURL ? nil : fallbackThumbnailURL
         self.contentMode = contentMode
         self.chromeStyle = chromeStyle
-        self.isPlaybackActive = isPlaybackActive
         self.generatesThumbnailWhenMissing = generatesThumbnailWhenMissing
         self.reportsPlaybackEvents = reportsPlaybackEvents
         self.observationSurface = observationSurface
@@ -2934,9 +2945,7 @@ struct XVideoPlayerView: View {
                 if !isFullscreenPresented { stopPlayback() }
             }
             .onChange(of: isPlaybackActive) { _, isActive in
-                guard !isActive else { return }
-                isFullscreenPresented = false
-                stopPlayback()
+                if !isActive { stopPlayback() }
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background { pausePlayback() }

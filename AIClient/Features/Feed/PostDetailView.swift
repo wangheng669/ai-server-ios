@@ -2237,62 +2237,55 @@ struct PostDetailView: View {
 
     @ViewBuilder
     private var xAuthorHeader: some View {
-        if let handle = xDetailAuthorHandle {
+        let authors = post.xAuthors(live: xLiveDetail)
+        if let reposter = authors.reposter {
+            xAuthorButton(reposter) {
+                Label("\(reposter.displayName) 转发", systemImage: "arrow.2.squarepath")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .frame(minHeight: 44)
+            }
+            .accessibilityIdentifier("x-detail-reposter-\(post.id)")
+        }
+        xAuthorButton(authors.author) { xAuthorIdentity(authors.author) }
+            .accessibilityIdentifier("x-detail-author-\(post.id)")
+    }
+
+    @ViewBuilder
+    private func xAuthorButton<Label: View>(_ author: XTweetDetailItem.Author, @ViewBuilder label: () -> Label) -> some View {
+        if let handle = author.handle {
             Button {
                 selectedXAuthor = XAuthorDestination(
-                    name: xDetailAuthorName,
-                    screenName: handle, avatarURL: xDetailAuthorAvatarURL
+                    name: author.displayName, screenName: handle,
+                    avatarURL: author.profileImageURL.flatMap(MediaURL.image)
                 )
             } label: {
-                xAuthorIdentity
-                    .contentShape(Rectangle())
+                label().contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityHint("查看该作者的帖子")
-            .accessibilityIdentifier("x-detail-author-\(post.id)")
         } else {
-            xAuthorIdentity
+            label()
         }
     }
 
-    private var xAuthorIdentity: some View {
+    private func xAuthorIdentity(_ author: XTweetDetailItem.Author) -> some View {
         HStack(spacing: 10) {
-            AvatarView(url: xDetailAuthorAvatarURL, name: xDetailAuthorName, size: 44)
+            AvatarView(url: author.profileImageURL.flatMap(MediaURL.image), name: author.displayName, size: 44)
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
-                    Text(xDetailAuthorName).font(.system(size: 16, weight: .bold)).lineLimit(1)
-                    XAuthorVerificationBadge(
-                        handle: xDetailAuthorHandle,
-                        reported: xLiveDetail?.author?.verified ?? post.user?.verified
-                    )
-                    .font(.caption)
-                    .foregroundStyle(.blue)
+                    Text(author.displayName).font(.system(size: 16, weight: .bold)).lineLimit(1)
+                    XAuthorVerificationBadge(handle: author.handle, reported: author.verified)
+                        .font(.caption)
+                        .foregroundStyle(.blue)
                 }
-                if let handle = xDetailAuthorHandle {
+                if let handle = author.handle, handle != author.displayName {
                     Text(handle).font(.system(size: 14)).foregroundStyle(.secondary)
                 }
             }
             Spacer()
         }
         .accessibilityElement(children: .combine)
-    }
-
-    private var xDetailAuthorName: String {
-        let name = xLiveDetail?.author?.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return name.isEmpty ? post.authorName : name
-    }
-
-    private var xDetailAuthorHandle: String? {
-        if let screenName = xLiveDetail?.author?.screenName?
-            .trimmingCharacters(in: CharacterSet(charactersIn: "@ \n\t")),
-           !screenName.isEmpty {
-            return "@\(screenName)"
-        }
-        return post.authorHandle
-    }
-
-    private var xDetailAuthorAvatarURL: URL? {
-        xLiveDetail?.author?.profileImageURL.flatMap(MediaURL.image) ?? post.avatarURL
     }
 
     private func xStyledParagraph(_ paragraph: String) -> AttributedString {
