@@ -3756,7 +3756,7 @@ private enum XBookmarkStore {
 
 extension View {
     func imageGallery(item: Binding<ImageGallerySelection?>) -> some View {
-        appFullScreenCover(item: item) { selection in
+        appFullScreenCover(item: item, transition: .fade) { selection in
             ImageGalleryView(selection: selection)
                 .appPresentationBackground(.black)
         }
