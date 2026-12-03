@@ -1889,7 +1889,7 @@ private func feedID(from source: String?) -> Int? {
 
 struct EmbeddedWebPage: View {
     let url: URL
-    let source: FeedSource
+    var source: FeedSource? = nil
     var onClose: (() -> Void)? = nil
     @StateObject private var model = EmbeddedWebViewModel()
 
@@ -1911,9 +1911,11 @@ struct EmbeddedWebPage: View {
     var body: some View {
         let showsWeiboAccountToolbar = source == .weibo && !hidesWeiboAccountToolbar
         let showsNavigationBar = showsWeiboAccountToolbar || onClose == nil
+        let selectedDocument = model.selectedDocumentURL ?? url
+        let offersExtractedText = source == nil && ExternalAccessPolicy.requiresServerRelay(selectedDocument)
 
         ZStack(alignment: .top) {
-            EmbeddedWebView(url: requestURL, model: model)
+            EmbeddedWebView(url: requestURL, model: model, tracksSourceLinks: source == nil)
 
             if model.isLoading {
                 ProgressView(value: model.estimatedProgress)
@@ -1930,6 +1932,7 @@ struct EmbeddedWebPage: View {
                 } actions: {
                     Button("重新加载") { model.reload() }
                         .accessibilityIdentifier("embedded-web-retry")
+                    if offersExtractedText { extractedTextLink(for: selectedDocument) }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(uiColor: .systemBackground))
@@ -1937,6 +1940,18 @@ struct EmbeddedWebPage: View {
 
             if source == .weibo, model.requiresWeiboAuthentication {
                 weiboAuthenticationPrompt
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            if offersExtractedText, !model.isLoading, model.loadError == nil, let status = model.httpErrorStatus {
+                HStack {
+                    Text("网站返回 HTTP \(String(status))").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    extractedTextLink(for: selectedDocument)
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 44)
+                .background(.bar)
             }
         }
         .background(Color(uiColor: .systemBackground))
@@ -1989,6 +2004,14 @@ struct EmbeddedWebPage: View {
         }
     }
 
+    private func extractedTextLink(for url: URL) -> some View {
+        NavigationLink("阅读提取文本") {
+            ServerArticleReaderView(url: url)
+                .navigationTitle("提取文本")
+                .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
     @ViewBuilder private var weiboAccountActions: some View {
         Button("重新登录微博") { model.beginWeiboLogin() }
         Button("退出微博登录", role: .destructive) { model.logoutWeibo() }
@@ -2024,6 +2047,8 @@ private final class EmbeddedWebViewModel: ObservableObject {
     @Published var isLoading = true
     @Published var estimatedProgress = 0.0
     @Published var loadError: String?
+    @Published var httpErrorStatus: Int?
+    @Published var selectedDocumentURL: URL?
     @Published var isAuthenticating = false
     @Published var isWeiboLoggedIn = false
     @Published var requiresWeiboAuthentication = false
@@ -2147,9 +2172,10 @@ private final class EmbeddedWebViewModel: ObservableObject {
 private struct EmbeddedWebView: UIViewRepresentable {
     let url: URL
     @ObservedObject var model: EmbeddedWebViewModel
+    let tracksSourceLinks: Bool
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(model: model)
+        Coordinator(model: model, tracksSourceLinks: tracksSourceLinks)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -2379,17 +2405,19 @@ private struct EmbeddedWebView: UIViewRepresentable {
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKHTTPCookieStoreObserver {
         private let model: EmbeddedWebViewModel
+        private let tracksSourceLinks: Bool
         private var progressObservation: NSKeyValueObservation?
         private var observedWeiboCookieStore: WKHTTPCookieStore?
         private var pageInspectionTask: Task<Void, Never>?
         private var didBeginLoad = false
-        private var requestedURL: URL?
+        private var pendingSourceLink: URL?
         private var activeNavigation: WKNavigation?
         private var loadTask: Task<Void, Never>?
         private var timeoutTask: Task<Void, Never>?
 
-        init(model: EmbeddedWebViewModel) {
+        init(model: EmbeddedWebViewModel, tracksSourceLinks: Bool) {
             self.model = model
+            self.tracksSourceLinks = tracksSourceLinks
         }
 
         func observeProgress(_ webView: WKWebView) {
@@ -2404,10 +2432,10 @@ private struct EmbeddedWebView: UIViewRepresentable {
         func load(_ url: URL, in webView: WKWebView) {
             guard !didBeginLoad else { return }
             didBeginLoad = true
-            requestedURL = url
             model.rememberReturnURL(url)
             loadTask = Task { @MainActor [weak webView] in
                 guard let webView, !Task.isCancelled else { return }
+                if model.selectedDocumentURL == nil { model.selectedDocumentURL = url }
                 startTimeout(for: webView)
                 if isWeiboHost(url.host) {
                     let cookieStore = webView.configuration.websiteDataStore.httpCookieStore
@@ -2458,15 +2486,18 @@ private struct EmbeddedWebView: UIViewRepresentable {
         }
 
         func retry(in webView: WKWebView) {
-            guard let requestedURL else { return }
+            guard let url = model.selectedDocumentURL else { return }
             loadTask?.cancel()
             webView.stopLoading()
             didBeginLoad = false
-            load(requestedURL, in: webView)
+            load(url, in: webView)
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-            guard navigation != nil, webView.url?.scheme != "about" else { return }
+            guard let navigation, webView.url?.scheme != "about" else { return }
+            // Redirect policy callbacks can repeat the original action. Commit only when a new navigation starts.
+            if navigation !== activeNavigation, let url = pendingSourceLink { model.selectedDocumentURL = url }
+            pendingSourceLink = nil
             activeNavigation = navigation
             startTimeout(for: webView)
             pageInspectionTask?.cancel()
@@ -2533,9 +2564,40 @@ private struct EmbeddedWebView: UIViewRepresentable {
 
         func webView(
             _ webView: WKWebView,
+            decidePolicyFor navigationResponse: WKNavigationResponse,
+            decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+        ) {
+            if tracksSourceLinks, navigationResponse.isForMainFrame {
+                let status = (navigationResponse.response as? HTTPURLResponse)?.statusCode
+                let errorStatus = status.flatMap { $0 >= 400 ? $0 : nil }
+                if model.httpErrorStatus != errorStatus { model.httpErrorStatus = errorStatus }
+                if !navigationResponse.canShowMIMEType {
+                    timeoutTask?.cancel()
+                    model.isLoading = false
+                    model.loadError = "当前网页格式无法显示"
+                }
+            }
+            decisionHandler(navigationResponse.canShowMIMEType ? .allow : .cancel)
+        }
+
+        private func sourceLink(for action: WKNavigationAction) -> URL? {
+            // iOS WebKit requires a user gesture for a script to open a new window.
+            let opensWindow = action.targetFrame == nil && action.sourceFrame.isMainFrame && action.navigationType == .other
+            guard tracksSourceLinks, action.request.httpMethod == "GET",
+                  action.navigationType == .linkActivated || action.navigationType == .backForward || opensWindow,
+                  let url = action.request.url, let scheme = url.scheme?.lowercased(),
+                  scheme == "https" || scheme == "http" else { return nil }
+            return url
+        }
+
+        func webView(
+            _ webView: WKWebView,
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
         ) {
+            if navigationAction.targetFrame?.isMainFrame == true {
+                pendingSourceLink = sourceLink(for: navigationAction)
+            }
             if isWeiboLoginURL(navigationAction.request.url) {
                 Task { @MainActor in
                     if let current = webView.url, !isWeiboLoginURL(current) {
@@ -2555,6 +2617,7 @@ private struct EmbeddedWebView: UIViewRepresentable {
             windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
             if navigationAction.targetFrame == nil {
+                if let url = sourceLink(for: navigationAction) { model.selectedDocumentURL = url }
                 webView.load(navigationAction.request)
             }
             return nil

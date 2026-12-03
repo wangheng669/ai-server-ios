@@ -22,7 +22,6 @@ struct InstitutionResearchCoverage: Decodable, Identifiable {
 }
 
 struct InstitutionResearchPayload: Decodable {
-    let revision = UUID()
     let sources: [InstitutionResearchCoverage]
     let institutionsCount: Int
     let items: [InstitutionResearchItem]
@@ -180,22 +179,34 @@ struct InstitutionResearchService {
     var baseURL: URL = ServerConfiguration.currentURL
     var session: URLSession = .shared
 
-    func fetch(onCached: @escaping @MainActor (InstitutionResearchPayload) -> Void) async throws -> InstitutionResearchPayload {
+    fileprivate final class Page {
+        let data: Data
+        let payload: InstitutionResearchPayload
+
+        init(data: Data) throws {
+            self.data = data
+            payload = try JSONDecoder().decode(InstitutionResearchResponse.self, from: data).data
+        }
+    }
+
+    fileprivate func fetch(current: Page?, onCached: @escaping @MainActor (Page) -> Void) async throws -> Page {
         let url = baseURL.appending(path: "api/ios/v1/market/institution-research")
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-        return try await loadDisplayPage(request: request, session: session, onCached: onCached) { data in
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            return try decoder.decode(InstitutionResearchResponse.self, from: data).data
-        }
+        return try await loadDisplayPage(
+            request: request, session: session, unchangedWriteInterval: 900,
+            current: current.map { (data: $0.data, value: $0) }, onCached: onCached,
+            decode: Page.init(data:)
+        )
     }
 }
 
 @MainActor
 final class InstitutionResearchStore: ObservableObject {
-    @Published private(set) var payload: InstitutionResearchPayload?
+    @Published private var page: InstitutionResearchService.Page?
+    private(set) var revision = 0
+    var payload: InstitutionResearchPayload? { page?.payload }
     @Published private(set) var isLoading = false
     @Published private(set) var errorMessage: String?
 
@@ -220,22 +231,27 @@ final class InstitutionResearchStore: ObservableObject {
     }
 
     private func fetchReports() async {
-        isLoading = true
-        errorMessage = nil
+        if page == nil { isLoading = true }
+        if errorMessage != nil { errorMessage = nil }
         defer {
-            isLoading = false
+            if isLoading { isLoading = false }
             loadTask = nil
         }
         do {
-            payload = try await service.fetch { cached in
-                if self.payload == nil { self.payload = cached }
-            }
+            let refreshed = try await service.fetch(current: page, onCached: display)
+            display(refreshed)
             lastLoadedAt = Date()
         } catch is CancellationError {
             return
         } catch {
             errorMessage = "机构研究暂时无法载入"
         }
+    }
+
+    private func display(_ next: InstitutionResearchService.Page) {
+        guard page !== next else { return }
+        revision += 1
+        page = next
     }
 }
 
@@ -247,15 +263,19 @@ struct InstitutionResearchView: View {
     @State private var selectedInstitution: String?
     @State private var scope = ResearchScope.all
     @State private var search = ""
-    @State private var matches: (filter: ReportFilter, items: [InstitutionResearchItem])?
+    @State private var matches: (request: FilterRequest, items: [InstitutionResearchItem])?
     private let accent = ResearchDesign.accent
 
     private enum ResearchScope: String, CaseIterable {
         case all = "全部", recent = "近30天", history = "历史"
     }
 
+    private struct FilterRequest: Equatable {
+        let revision: Int
+        let filter: ReportFilter
+    }
+
     private struct ReportFilter: Equatable {
-        let revision: UUID
         let institution: String?
         let scope: ResearchScope
         let query: String
@@ -287,13 +307,14 @@ struct InstitutionResearchView: View {
             filters
             if let payload = store.payload {
                 let filter = ReportFilter(
-                    revision: payload.revision, institution: selectedInstitution,
+                    institution: selectedInstitution,
                     scope: scope, query: search.trimmingCharacters(in: .whitespacesAndNewlines),
                     utcDay: scope == .all ? nil : Int(Date().timeIntervalSince1970 / 86400)
                 )
-                let ready = filter.isUnfiltered || matches?.filter == filter
-                let filtered = filter.isUnfiltered ? payload.items
-                    : (ready ? matches?.items ?? [] : [])
+                let request = FilterRequest(revision: store.revision, filter: filter)
+                let ready = filter.isUnfiltered || matches?.request == request
+                let previous = matches?.request.filter == filter ? matches?.items : nil
+                let filtered = filter.isUnfiltered ? payload.items : previous ?? []
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         if let message = store.errorMessage {
@@ -340,17 +361,17 @@ struct InstitutionResearchView: View {
                     .padding(.horizontal, 18)
                     .padding(.bottom, 64)
                 }
-                .task(id: rootTabIsActive ? filter : nil) {
+                .task(id: rootTabIsActive ? request : nil) {
                     guard rootTabIsActive, !Task.isCancelled else { return }
                     if filter.isUnfiltered {
                         if matches != nil { matches = nil }
                         return
                     }
-                    guard matches?.filter != filter,
+                    guard matches?.request != request,
                           let result = await filter.apply(to: payload.items), !Task.isCancelled else { return }
-                    matches = (filter, result)
+                    matches = (request, result)
                 }
-                .onChange(of: payload.revision, initial: true) {
+                .onChange(of: payload.institutionShortNames, initial: true) {
                     if let selectedInstitution, !payload.institutionShortNames.contains(selectedInstitution) {
                         self.selectedInstitution = nil
                     }
@@ -383,7 +404,9 @@ struct InstitutionResearchView: View {
         DisclosureGroup {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(payload.sources) { source in
-                    Link(destination: source.officialResearchUrl) {
+                    NavigationLink {
+                        EmbeddedWebPage(url: source.officialResearchUrl)
+                    } label: {
                         HStack {
                             Text(source.institutionNameZh)
                             Spacer()
@@ -557,7 +580,9 @@ struct InstitutionResearchDetail: View {
                     }
                 }
                 Divider().opacity(0.45)
-                Link(destination: item.source.url) {
+                NavigationLink {
+                    EmbeddedWebPage(url: item.source.url)
+                } label: {
                     HStack {
                         VStack(alignment: .leading, spacing: 5) {
                             Text("打开官方来源").font(.subheadline.weight(.semibold))

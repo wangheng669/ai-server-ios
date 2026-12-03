@@ -79,6 +79,7 @@ struct ResearchHomeView: View {
     @State private var stockRegion: MarketRegion = .unitedStates
     @State private var aShareSentiment: AShareSentimentSummary?
     @State private var aShareSentimentUnavailable = false
+    @State private var aShareSentimentDetails = AShareSentimentDetailStore()
     @State private var presentedTopic: ResearchTopic? = {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--company-preview") { return .company }
@@ -92,6 +93,10 @@ struct ResearchHomeView: View {
     private var shouldRefreshAShareSentiment: Bool {
         rootTabIsActive && scenePhase == .active && selectedPage == .globalMarkets
             && (presentedTopic == nil || presentedTopic == .aShareSentiment)
+    }
+    private var visibleAShareSentimentDay: Int? {
+        guard shouldRefreshAShareSentiment, presentedTopic == .aShareSentiment else { return nil }
+        return aShareSentiment?.reading.day ?? AShareSentimentService.today
     }
     private var shouldRefreshIndustryQuotes: Bool {
         rootTabIsActive && scenePhase == .active && selectedPage == .industries
@@ -138,7 +143,8 @@ struct ResearchHomeView: View {
                 case .sentiment:
                     ResearchSentimentView(store: store)
                 case .aShareSentiment:
-                    AShareSentimentView(summary: aShareSentiment, summaryUnavailable: aShareSentimentUnavailable)
+                    AShareSentimentView(summary: aShareSentiment, summaryUnavailable: aShareSentimentUnavailable,
+                                        store: aShareSentimentDetails)
                 case .chinaMarketStructure:
                     ScrollView {
                         ChinaMarketStructurePanel(store: store)
@@ -166,6 +172,12 @@ struct ResearchHomeView: View {
                 do { try await Task.sleep(for: .seconds(60)) }
                 catch { return }
             }
+        }
+        .task(id: visibleAShareSentimentDay) {
+            await aShareSentimentDetails.keepUpdated { visibleAShareSentimentDay }
+        }
+        .onChange(of: rootTabIsActive && scenePhase == .active) { _, active in
+            if !active { aShareSentimentDetails.cancelRequest() }
         }
         .task(id: shouldRefreshIndustryQuotes) {
             guard shouldRefreshIndustryQuotes else { return }

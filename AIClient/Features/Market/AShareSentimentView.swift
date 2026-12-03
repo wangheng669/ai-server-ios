@@ -1,16 +1,54 @@
 import Charts
 import SwiftUI
 
+@MainActor
+@Observable
+final class AShareSentimentDetailStore {
+    private(set) var detail: AShareSentimentDetail?
+    private(set) var loadedAt: Date?
+    private var request: (day: Int, task: Task<Void, Never>)?
+    @ObservationIgnored private var nextRefresh = ContinuousClock.now
+
+    func isRefreshing(day: Int) -> Bool { request?.day == day }
+
+    func keepUpdated(whileVisibleOn currentDay: () -> Int?) async {
+        while !Task.isCancelled, let day = currentDay() {
+            if let request, request.day != day { cancelRequest() }
+            if detail?.day == day, ContinuousClock.now < nextRefresh {
+                do { try await Task.sleep(until: nextRefresh, clock: .continuous) }
+                catch { return }
+                continue
+            }
+            if request == nil {
+                let task = Task {
+                    let next = await AShareSentimentService().detail(for: day)
+                    guard !Task.isCancelled else { return }
+                    detail = next
+                    loadedAt = Date()
+                    nextRefresh = .now.advanced(by: .seconds(60))
+                    request = nil
+                }
+                request = (day, task)
+            }
+            await request?.task.value
+        }
+    }
+
+    func cancelRequest() {
+        request?.task.cancel()
+        request = nil
+    }
+}
+
 struct AShareSentimentView: View {
     let summary: AShareSentimentSummary?
     let summaryUnavailable: Bool
+    let store: AShareSentimentDetailStore
 
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var snapshot: AShareSentimentDetail?
     @State private var showsFullHistory = false
 
     private var marketDay: Int { summary?.reading.day ?? AShareSentimentService.today }
-    private var detail: AShareSentimentDetail? { snapshot?.day == marketDay ? snapshot : nil }
+    private var detail: AShareSentimentDetail? { store.detail?.day == marketDay ? store.detail : nil }
 
     var body: some View {
         ScrollView {
@@ -29,18 +67,6 @@ struct AShareSentimentView: View {
             .padding(18)
             .padding(.bottom, 54)
         }
-        .task(id: scenePhase == .active ? marketDay : nil) {
-            guard scenePhase == .active else { return }
-            let day = marketDay
-            let service = AShareSentimentService()
-            while !Task.isCancelled {
-                let next = await service.detail(for: day)
-                guard !Task.isCancelled else { return }
-                snapshot = next
-                do { try await Task.sleep(for: .seconds(60)) }
-                catch { return }
-            }
-        }
         .accessibilityIdentifier("research-ashare-sentiment-detail")
     }
 
@@ -57,6 +83,16 @@ struct AShareSentimentView: View {
                     .foregroundStyle(.secondary)
             } else {
                 unavailable(summaryUnavailable ? "获取失败 · 自动重试" : "加载中")
+            }
+            if detail != nil, let loadedAt = store.loadedAt {
+                HStack(spacing: 6) {
+                    Text("上次请求 \(loadedAt.formatted(date: .abbreviated, time: .shortened))")
+                    if store.isRefreshing(day: marketDay) {
+                        ProgressView().controlSize(.mini).accessibilityLabel("更新详情")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
         }
     }
