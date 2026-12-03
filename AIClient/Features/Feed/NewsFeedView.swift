@@ -307,16 +307,10 @@ struct NewsFeedView: View {
         }
         .task(id: xTopicRefreshKey, priority: .utility) {
             guard let request = xTopicRefreshKey else { return }
-            do {
-                try await Task.sleep(for: .milliseconds(350))
-                while !Task.isCancelled {
-                    await refreshXTopics(author: request.author)
-                    if let topic = visibleXTopic, xTopics.groups != nil || xTopics.postsError != nil {
-                        await loadXTopicPosts(topic.id, author: request.author)
-                    }
-                    try await Task.sleep(for: .seconds(60))
-                }
-            } catch {}
+            await refreshXTopics(author: request.author)
+            guard !Task.isCancelled, let topic = visibleXTopic,
+                  xTopics.groups != nil || xTopics.postsError != nil else { return }
+            await loadXTopicPosts(topic.id, author: request.author)
         }
         .task(id: xTopicSelectionKey, priority: .userInitiated) {
             guard let request = xTopicSelectionKey, let topicID = request.topic else { return }
@@ -444,6 +438,7 @@ struct NewsFeedView: View {
             select: selectXTopic,
             retry: { Task { await refreshXTopics(author: author) } }
         )
+        .task { await refreshXTopics(author: author) }
     }
 
     private func selectXTopic(_ topic: XFeedTopic?) {
