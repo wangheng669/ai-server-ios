@@ -207,6 +207,7 @@ struct NewsFeedView: View {
     }
 
     var body: some View {
+        let controlsBottom = FeedChromeLayout.sourceSelectorBottomPadding(rootBottomChromeHeight: rootBottomChromeHeight)
         NavigationStack {
             ZStack(alignment: .bottomTrailing) {
                 content
@@ -239,20 +240,15 @@ struct NewsFeedView: View {
                     }
                     sourceSelector
                 }
-                    .overlay(alignment: .bottomTrailing) {
-                        if isXTopicSelectorExpanded, model.source == .x {
-                            xTopicMenu
-                                .alignmentGuide(.bottom) { $0[.bottom] + 52 }
-                                .transition(.scale(scale: 0.94, anchor: .bottomTrailing).combined(with: .opacity))
-                        }
-                    }
-                    .padding(.trailing, 8)
-                    .padding(
-                        .bottom,
-                        FeedChromeLayout.sourceSelectorBottomPadding(
-                            rootBottomChromeHeight: rootBottomChromeHeight
-                        )
-                    )
+                .padding(.trailing, 8)
+                .padding(.bottom, controlsBottom)
+
+                if isXTopicSelectorExpanded, model.source == .x {
+                    xTopicMenu
+                        .padding(.trailing, 8)
+                        .padding(.bottom, controlsBottom + 52)
+                        .transition(.scale(scale: 0.94, anchor: .bottomTrailing).combined(with: .opacity))
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(uiColor: .systemBackground))
