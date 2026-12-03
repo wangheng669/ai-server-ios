@@ -1476,7 +1476,8 @@ struct NewsFeedView: View {
 
     private var canAcceptAtTop: Bool {
         isFeedVisible && scenePhase == .active && !feedsAwayFromTop.contains(model.source)
-            && !model.pendingRealtimePosts.isEmpty && (model.source != .x || visibleXTopic == nil)
+            && !model.pendingRealtimePosts.isEmpty
+            && (model.source != .x || (visibleXTopic == nil && !model.isPreparingXTimelineUpdate))
     }
 
     private var automaticUpdateSource: FeedSource? {
@@ -1543,7 +1544,7 @@ struct NewsFeedView: View {
                     }
                     ForEach(posts.indexedRows(), id: \.post.id) { index, post in
                         let isPaginationRow = post.id == paginationPostID || index == posts.count - 1
-                        let displayed = model.postForDisplay(post)
+                        let displayed = isActive ? model.xTimelinePostForDisplay(post) : model.postForDisplay(post)
                         xTimelineCard(
                             post: post, displayed: displayed, width: cardWidth,
                             relatedCount: relatedCounts[post.id], isActive: isActive
@@ -1577,7 +1578,7 @@ struct NewsFeedView: View {
                             .task(id: isActive) {
                                 guard isActive, index.isMultiple(of: 3), !Task.isCancelled else { return }
                                 let upcoming = Array(posts.dropFirst(index + 1).prefix(7))
-                                model.prefetchXTimelineImages(for: upcoming)
+                                model.prefetchXTimelineRows(upcoming)
                             }
                             .task(id: isActive ? post : nil) {
                                 guard isActive else { return }
@@ -1674,7 +1675,7 @@ struct NewsFeedView: View {
     private func xTimelineCard(post: Post, displayed: Post, width: CGFloat, relatedCount: Int?, isActive: Bool) -> some View {
         let card = NewsCardView(post: displayed, onOpen: {
             openPost(model.postForDisplay(post, includePending: true))
-        }, xTimelineWidth: width, waitsForInitialXTranslation: isActive).equatable()
+        }, xTimelineWidth: width, keepsXBodyLanguageWhileVisible: isActive).equatable()
         if let relatedCount {
             VStack(alignment: .leading, spacing: 0) {
                 card
@@ -2031,7 +2032,14 @@ struct NewsFeedView: View {
     }
 
     private func xNewPostsPill(action: @escaping () -> Void) -> some View {
-        let title = model.hasIncompleteXUpdateCount ? "查看最新帖子" : "\(model.pendingRealtimePosts.count) 条新帖"
+        let isPreparing = model.isPreparingXTimelineUpdate
+        let title = if isPreparing {
+            "正在翻译新帖"
+        } else if model.hasIncompleteXUpdateCount {
+            "查看最新帖子"
+        } else {
+            "\(model.pendingRealtimePosts.count) 条新帖"
+        }
         return Button(action: action) {
             HStack(spacing: 9) {
                 Image(systemName: "arrow.up")
@@ -2053,7 +2061,8 @@ struct NewsFeedView: View {
             .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(title)，点按回到顶部")
+        .disabled(isPreparing)
+        .accessibilityLabel(isPreparing ? title : "\(title)，点按回到顶部")
     }
 
     private func openPost(_ post: Post) {
@@ -3760,11 +3769,11 @@ struct NewsCardView: View, Equatable {
 
     static let xHorizontalInset: CGFloat = 18
     var xTimelineWidth: CGFloat? = nil
-    var waitsForInitialXTranslation = false
+    var keepsXBodyLanguageWhileVisible = false
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.post == rhs.post && lhs.xTimelineWidth == rhs.xTimelineWidth
-            && lhs.waitsForInitialXTranslation == rhs.waitsForInitialXTranslation
+            && lhs.keepsXBodyLanguageWhileVisible == rhs.keepsXBodyLanguageWhileVisible
             && lhs.rssAvatarURL == rhs.rssAvatarURL && lhs.usesWeChatStyle == rhs.usesWeChatStyle
             && lhs.isFeaturedBilibili == rhs.isFeaturedBilibili && lhs.isExpandedFlash == rhs.isExpandedFlash
     }
@@ -3788,7 +3797,7 @@ struct NewsCardView: View, Equatable {
             if !content.isEmpty {
                 XTimelineBody(
                     content: xRichText(content),
-                    translationPending: waitsForInitialXTranslation
+                    translationPending: keepsXBodyLanguageWhileVisible
                         ? post.needsXTranslation && LocalTranslatedText.chineseText(post.contentZH) == nil
                         : nil,
                     onOpen: onOpen
@@ -3818,34 +3827,28 @@ struct NewsCardView: View, Equatable {
         let content: Text
         let translationPending: Bool?
         let onOpen: (() -> Void)?
-        @State private var didRevealBody = false
+        @State private var visibleOriginal: Text?
 
         var body: some View {
-            let isWaiting = translationPending == true && !didRevealBody
-            content
+            (visibleOriginal ?? content)
                 .font(.system(size: 16))
                 .lineSpacing(3)
                 .lineLimit(8)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
-                .redacted(reason: isWaiting ? .placeholder : [])
                 .contentShape(Rectangle())
                 .onTapGesture { onOpen?() }
                 .accessibilityAction(named: Text("打开帖子详情")) { onOpen?() }
-                .accessibilityHidden(isWaiting)
-                .allowsHitTesting(!isWaiting)
-                .task(id: translationPending) {
-                    guard translationPending != nil, !didRevealBody else { return }
-                    if isWaiting {
-                        do {
-                            try await Task.sleep(for: .milliseconds(800))
-                        } catch {
-                            return
-                        }
-                    }
-                    guard !Task.isCancelled else { return }
-                    didRevealBody = true
+                .onAppear {
+                    visibleOriginal = translationPending == true ? content : nil
+                }
+                .onChange(of: translationPending != nil) {
+                    // Keep a visible original stable when its translation arrives late.
+                    visibleOriginal = translationPending == true ? content : nil
+                }
+                .onDisappear {
+                    visibleOriginal = nil
                 }
         }
     }

@@ -127,6 +127,7 @@ final class FeedTranslationCache {
         original: String,
         sourceLanguage: String? = nil,
         replyContext: String? = nil,
+        isPrefetch: Bool = false,
         using fetch: (String) async throws -> XTranslation
     ) async throws -> String {
         let key = Self.xKey(tweetID: tweetID, original: original)
@@ -146,6 +147,8 @@ final class FeedTranslationCache {
 
             let now = xTranslationClock.now
             let nextRequest = max(xPostRetryAt[tweetID] ?? now, xTranslationRetryAt ?? now)
+            // A prefetch may use an idle connection, but visible rows keep priority.
+            if isPrefetch, nextRequest > now || !activeXTranslations.isEmpty { throw CancellationError() }
             if nextRequest > now {
                 requestXDeviceTranslation(key: key, sourceLanguage: sourceLanguage)
                 guard nextRequest <= retryDeadline else { throw APIError.invalidResponse }
@@ -194,7 +197,7 @@ final class FeedTranslationCache {
                    [404, 502, 503, 504].contains(status) {
                     requestXDeviceTranslation(key: key)
                 }
-                if !warmingXTranslations.contains(key) { failed(key) }
+                if !isPrefetch, !warmingXTranslations.contains(key) { failed(key) }
                 throw error
             }
         }

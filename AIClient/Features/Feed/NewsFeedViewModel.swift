@@ -165,6 +165,7 @@ final class NewsFeedViewModel: ObservableObject {
     @Published private(set) var canLoadMore = true
     @Published private(set) var isSwitchingSource = false
     @Published private(set) var pendingRealtimePosts: [Post] = []
+    @Published private(set) var isPreparingXTimelineUpdate = false
     @Published private var xPresentations: [Int: XPresentation] = [:]
     private(set) var isXTimelineScrolling = false
     @Published private(set) var rssFeeds: [RSSFeedSource] = []
@@ -239,6 +240,7 @@ final class NewsFeedViewModel: ObservableObject {
     private var pendingXPresentations: [Int: XPresentation] = [:]
     private var pendingXPostUpdates: [Int: Post] = [:]
     private var xPresentationPublishTask: Task<Void, Never>?
+    private var xPendingPreparationTask: Task<Void, Never>?
     private var xTimelinePrefetchTask: Task<Void, Never>?
     private var xTimelinePrefetchIDs: [Int] = []
     private var checkingXGeneration: UUID?
@@ -776,6 +778,15 @@ final class NewsFeedViewModel: ObservableObject {
         return displayed
     }
 
+    func xTimelinePostForDisplay(_ post: Post) -> Post {
+        let displayed = postForDisplay(post)
+        guard let input = displayed.xBodyTranslationInput,
+              let translation = FeedTranslationCache.shared.cachedXTranslation(
+                tweetID: input.tweetID, original: input.original
+              ) else { return displayed }
+        return displayed.replacingTranslation(with: translation)
+    }
+
     func xDeviceBodySource(for post: Post) -> (id: String, text: String, language: String?)? {
         if post.isXRetweetWrapper, let detail = xPresentations[post.id]?.detail {
             return (detail.id, detail.fullText, detail.lang)
@@ -843,14 +854,14 @@ final class NewsFeedViewModel: ObservableObject {
         await loadAndTranslateXReplyContextIfNeeded(post)
     }
 
-    private func translateXMainPostIfNeeded(_ post: Post) async {
+    private func translateXMainPostIfNeeded(_ post: Post, isPrefetch: Bool = false) async {
         guard let input = post.xBodyTranslationInput,
               xPresentation(for: post.id)?.translation == nil,
               !loadingXTranslationIDs.contains(post.id) else { return }
         loadingXTranslationIDs.insert(post.id)
         defer { loadingXTranslationIDs.remove(post.id) }
         do {
-            let value = try await resolvedXTranslation(input)
+            let value = try await resolvedXTranslation(input, isPrefetch: isPrefetch)
             guard !Task.isCancelled else { return }
             let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !normalized.isEmpty, normalized != post.originalDisplayContent, Self.containsHanCharacters(normalized) else { return }
@@ -945,7 +956,7 @@ final class NewsFeedViewModel: ObservableObject {
         }
     }
 
-    private func loadXRetweetPresentationIfNeeded(_ post: Post) async {
+    private func loadXRetweetPresentationIfNeeded(_ post: Post, isPrefetch: Bool = false) async {
         guard let tweetID = post.xTweetID,
               xPresentation(for: post.id)?.detail == nil,
               !loadingXTranslationIDs.contains(post.id) else { return }
@@ -955,17 +966,22 @@ final class NewsFeedViewModel: ObservableObject {
             let detail = try await fetchXTweetDetail(tweetID)
             guard !Task.isCancelled else { return }
             XAuthorVerificationStore.shared.recordLive(handle: detail.author?.screenName, verified: detail.author?.verified)
-            stageXPresentation(for: post.id) { $0.detail = detail }
-
-            guard detail.lang?.lowercased().hasPrefix("zh") != true,
-                  xPresentation(for: post.id)?.translation == nil else { return }
+            let needsTranslation = detail.lang?.lowercased().hasPrefix("zh") != true
+                && xPresentation(for: post.id)?.translation == nil
+            if !isPrefetch || !needsTranslation {
+                stageXPresentation(for: post.id) { $0.detail = detail }
+            }
+            guard needsTranslation else { return }
             let value = try await resolvedXTranslation(.init(
                 tweetID: detail.id, original: detail.fullText, sourceLanguage: detail.lang
-            ))
+            ), isPrefetch: isPrefetch)
             guard !Task.isCancelled else { return }
             let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !normalized.isEmpty, normalized != detail.fullText else { return }
-            stageXPresentation(for: post.id) { $0.translation = normalized }
+            stageXPresentation(for: post.id) {
+                $0.detail = detail
+                $0.translation = normalized
+            }
         } catch is CancellationError {
             return
         } catch {
@@ -973,10 +989,10 @@ final class NewsFeedViewModel: ObservableObject {
         }
     }
 
-    private func resolvedXTranslation(_ input: XTranslationInput) async throws -> String {
+    private func resolvedXTranslation(_ input: XTranslationInput, isPrefetch: Bool = false) async throws -> String {
         try await FeedTranslationCache.shared.translateXPost(
             tweetID: input.tweetID, original: input.original, sourceLanguage: input.sourceLanguage,
-            replyContext: input.replyContext, using: fetchXTranslation
+            replyContext: input.replyContext, isPrefetch: isPrefetch, using: fetchXTranslation
         )
     }
 
@@ -1085,6 +1101,7 @@ final class NewsFeedViewModel: ObservableObject {
             }
             pendingXPostUpdates.removeAll(keepingCapacity: true)
             cancelXTimelinePrefetch()
+            cancelPendingXPreparation()
             setXTimelineScrolling(false)
         }
         cache[source]?.pending = pendingRealtimePosts
@@ -1104,6 +1121,7 @@ final class NewsFeedViewModel: ObservableObject {
         posts = saved?.posts ?? []
         page = saved?.page ?? 1
         canLoadMore = saved?.canLoadMore ?? true
+        if source == .x, let saved { preparePendingXUpdate(saved.pending) }
         pendingRealtimePosts = saved?.pending ?? []
         pendingXUpdate = saved?.xUpdate
         hasRestoredXUpdates = source == .x && !pendingRealtimePosts.isEmpty
@@ -1208,7 +1226,7 @@ final class NewsFeedViewModel: ObservableObject {
             let limit = pageSize(for: source)
             do {
                 let posts = try await fetchPage(1, limit: limit, source: source, bypassCache: source == .x)
-                if source == .x { await warmXFirstScreen(posts) }
+                if source == .x { await prepareXTimelineBodies(posts) }
                 await restoration
                 try Task.checkCancellation()
                 let snapshot = Snapshot(posts: posts, page: 1, canLoadMore: hasMorePages(source, count: posts.count))
@@ -1351,7 +1369,10 @@ final class NewsFeedViewModel: ObservableObject {
                     xueqiuFeedID: selectedXueqiuFeedID,
                     bypassCache: requestedSource == .x || !restoringSnapshot
                 )
-                if requestedSource == .x, posts.isEmpty { await warmXFirstScreen(result) }
+                if requestedSource == .x, !restoringSnapshot || posts.isEmpty {
+                    let visible = Set(posts.map(\.id))
+                    await prepareXTimelineBodies(result.filter { !visible.contains($0.id) })
+                }
                 snapshot = Snapshot(posts: result, page: 1, canLoadMore: hasMorePages(requestedSource, count: result.count))
             }
             await restoration
@@ -1381,6 +1402,7 @@ final class NewsFeedViewModel: ObservableObject {
                 pendingRealtimePosts.removeAll { arrivals[$0.id] == nil || visibleIDs.contains($0.id) }
             }
             if requestedSource == .x {
+                if pendingRealtimePosts.isEmpty { cancelPendingXPreparation() }
                 pendingXPostUpdates.removeAll(keepingCapacity: true)
                 seedCachedXTranslations(for: result)
                 pretranslateTimeline(result)
@@ -1408,6 +1430,7 @@ final class NewsFeedViewModel: ObservableObject {
             if let apiError = error as? APIError, case .sourceUnavailable = apiError {
                 posts = []
                 pendingRealtimePosts = []
+                if requestedSource == .x { cancelPendingXPreparation() }
                 pendingXUpdate = nil
                 hasRestoredXUpdates = false
                 canLoadMore = false
@@ -1447,6 +1470,11 @@ final class NewsFeedViewModel: ObservableObject {
                 xueqiuFeedID: selectedXueqiuFeedID
             )
             guard !Task.isCancelled, requestGeneration == generation, pendingXUpdate?.restart != true else { return }
+            if requestedSource == .x {
+                let known = Set(posts.map(\.id)).union(pendingRealtimePosts.map(\.id))
+                await prepareXTimelineBodies(result.filter { !known.contains($0.id) })
+                guard !Task.isCancelled, requestGeneration == generation, pendingXUpdate?.restart != true else { return }
+            }
             var ids = Set(posts.map(\.id))
             ids.formUnion(pendingRealtimePosts.map(\.id))
             let added = result.filter { ids.insert($0.id).inserted }
@@ -1503,15 +1531,73 @@ final class NewsFeedViewModel: ObservableObject {
 
     var xTimelineNextPage: Int { page + 1 }
 
-    private func warmXFirstScreen(_ posts: [Post]) async {
-        guard #available(iOS 26.0, *), !Task.isCancelled else { return }
+    private func prepareXTimelineBodies(_ posts: [Post]) async {
+        guard !posts.isEmpty, !Task.isCancelled else { return }
         let candidates = posts.prefix(10)
+        let leading = candidates.prefix(3)
         let cache = FeedTranslationCache.shared
-        let firstBodies = candidates.prefix(3).compactMap(\.xBodyTranslationInput)
-        cache.warmXTranslations(firstBodies + candidates.flatMap(\.xTranslationInputs))
-        if let firstBody = firstBodies.first {
-            await cache.waitForXTranslations([firstBody.key], upTo: .milliseconds(200))
+        let firstBodies = leading.compactMap(\.xBodyTranslationInput)
+        let bodyKeys = Set(firstBodies.map(\.key))
+        let warming: [String] = if #available(iOS 26.0, *) {
+            cache.warmXTranslations(firstBodies + candidates.flatMap(\.xTranslationInputs)).filter { bodyKeys.contains($0) }
+        } else {
+            []
         }
+        let remote = leading.filter { post in
+            guard post.needsXTranslation, xPresentation(for: post.id)?.translation == nil else { return false }
+            guard let input = post.xBodyTranslationInput else { return post.isXRetweetWrapper }
+            return cache.cachedXTranslation(tweetID: input.tweetID, original: input.original) == nil
+        }
+        guard !warming.isEmpty || !remote.isEmpty else { return }
+
+        // Let Apple Translation and a small number of provider requests finish before insertion.
+        let budget = Duration.milliseconds(2_600)
+        await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                try? await Task.sleep(for: budget)
+                return false
+            }
+            group.addTask { @MainActor in
+                await cache.waitForXTranslations(warming, upTo: budget)
+                return !remote.allSatisfy { post in
+                    guard let input = post.xBodyTranslationInput else { return false }
+                    return cache.cachedXTranslation(tweetID: input.tweetID, original: input.original) != nil
+                } || remote.isEmpty
+            }
+            group.addTask { @MainActor in
+                for post in remote.prefix(2) {
+                    guard !Task.isCancelled else { break }
+                    if post.isXRetweetWrapper {
+                        await self.loadXRetweetPresentationIfNeeded(post, isPrefetch: true)
+                    } else {
+                        await self.translateXMainPostIfNeeded(post, isPrefetch: true)
+                    }
+                }
+                return true
+            }
+            // Stop at the shared deadline or as soon as the first rows are ready.
+            if await group.next() == true { _ = await group.next() }
+            group.cancelAll()
+        }
+    }
+
+    private func preparePendingXUpdate(_ posts: [Post]) {
+        guard xPendingPreparationTask == nil, posts.prefix(3).contains(where: \.needsXTranslation) else { return }
+        isPreparingXTimelineUpdate = true
+        xPendingPreparationTask = Task { [weak self] in
+            guard let self else { return }
+            await prepareXTimelineBodies(posts)
+            guard !Task.isCancelled else { return }
+            xPendingPreparationTask = nil
+            isPreparingXTimelineUpdate = false
+        }
+    }
+
+    private func cancelPendingXPreparation() {
+        guard let xPendingPreparationTask else { return }
+        xPendingPreparationTask.cancel()
+        self.xPendingPreparationTask = nil
+        isPreparingXTimelineUpdate = false
     }
 
     private func seedCachedXTranslations(for posts: [Post]) {
@@ -1554,11 +1640,12 @@ final class NewsFeedViewModel: ObservableObject {
         }
     }
 
-    func prefetchXTimelineImages(for upcoming: [Post]) {
+    func prefetchXTimelineRows(_ upcoming: [Post]) {
         guard source == .x, !upcoming.isEmpty else { return }
         let ids = upcoming.map(\.id)
         guard ids != xTimelinePrefetchIDs else { return }
         xTimelinePrefetchIDs = ids
+        pretranslateTimeline(upcoming)
         xTimelinePrefetchTask?.cancel()
         xTimelinePrefetchTask = Task(priority: .utility) {
             await ImageLoader.prefetchXTimelineImages(for: upcoming)
@@ -1641,7 +1728,12 @@ final class NewsFeedViewModel: ObservableObject {
     }
 
     func fetchXTopicPosts(topicID: Int, userID: String?) async throws -> XFeedTopicPosts {
-        try await APIClient(baseURL: serverURL).fetchXTopicPosts(topicID: topicID, userID: userID)
+        let result = try await APIClient(baseURL: serverURL).fetchXTopicPosts(topicID: topicID, userID: userID)
+        let heads = result.groups.compactMap(\.first)
+        await prepareXTimelineBodies(heads)
+        try Task.checkCancellation()
+        seedCachedXTranslations(for: heads)
+        return result
     }
 
     private func enqueueNewXTimelinePosts(_ latest: [Post], previousHead: Int?, previousPending: Set<Int>) {
@@ -1669,12 +1761,14 @@ final class NewsFeedViewModel: ObservableObject {
             accepted = Array(posts.prefix { !ids.contains($0.id) })
         }
         pendingXUpdate = XUpdate(firstPage: Array(accepted.prefix(Self.pendingLimit)) + firstPage, restart: restart)
-        pendingRealtimePosts = Array((waiting + additions.map { pending[$0.id] ?? $0 }).prefix(Self.pendingLimit))
+        let queued = Array((waiting + additions.map { pending[$0.id] ?? $0 }).prefix(Self.pendingLimit))
         let unseen = additions.filter { pending[$0.id] == nil }
         if !unseen.isEmpty {
             schedulePresentationPrewarm(for: unseen)
             pretranslateTimeline(unseen)
+            preparePendingXUpdate(queued)
         }
+        pendingRealtimePosts = queued
     }
 
     private func prependPending(_ additions: [Post]) {
@@ -1714,6 +1808,7 @@ final class NewsFeedViewModel: ObservableObject {
             pendingRealtimePosts[index] = post
             return
         } else {
+            if source == .x { preparePendingXUpdate([post]) }
             prependPending([post])
             return
         }
@@ -1722,10 +1817,9 @@ final class NewsFeedViewModel: ObservableObject {
     }
 
     func acceptPendingRealtimePosts() {
-        guard !pendingRealtimePosts.isEmpty else { return }
+        guard !pendingRealtimePosts.isEmpty, !isPreparingXTimelineUpdate else { return }
         let existingIDs = Set(posts.map(\.id))
         let additions = pendingRealtimePosts.filter { !existingIDs.contains($0.id) }
-        if source == .x { seedCachedXTranslations(for: additions) }
         if let update = pendingXUpdate {
             let pageIDs = Set(update.firstPage.map(\.id))
             let current = Dictionary((posts + additions).map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
@@ -1741,9 +1835,11 @@ final class NewsFeedViewModel: ObservableObject {
             } else if let last = update.firstPage.last, let index = posts.firstIndex(where: { $0.id == last.id }) {
                 merged += posts.dropFirst(index + 1).filter { !pageIDs.contains($0.id) }
             }
+            seedCachedXTranslations(for: merged.filter { !existingIDs.contains($0.id) })
             posts = merged
             pendingXUpdate = nil
         } else {
+            if source == .x { seedCachedXTranslations(for: additions) }
             posts.insert(contentsOf: additions, at: 0)
         }
         pendingRealtimePosts = []
