@@ -23,10 +23,12 @@ struct CompanyNewsPage: Codable, Equatable {
     let items: [CompanyNewsItem]
     let hasMore: Bool
     let nextCursor: String
+    var continuation: String? { hasMore && !nextCursor.isEmpty ? nextCursor : nil }
     enum CodingKeys: String, CodingKey { case items; case hasMore = "has_more"; case nextCursor = "next_cursor" }
 }
 struct CompanyNewsItem: Codable, Sendable, Identifiable, Equatable {
     let id: Int64
+    let translationPostID: Int?
     let quoteContent: String
     let replyContent: String
     let articleID: String
@@ -42,13 +44,12 @@ struct CompanyNewsItem: Codable, Sendable, Identifiable, Equatable {
     let sentiment: String
     enum CodingKeys: String, CodingKey {
         case id, source, title, companies, sentiment
+        case translationPostID = "translation_post_id"
         case quoteContent = "quote_content", replyContent = "reply_content"
         case articleID = "article_id", sourceURL = "source_url"
         case originalContent = "original_content", contentZH = "content_zh", authorName = "author_name"
         case authorHandle = "author_handle", publishedAt = "published_at"
     }
-    var displayTitle: String { title.isEmpty ? String(originalContent.prefix(100)) : title }
-    var displayAuthor: String { authorName.isEmpty ? source : authorName }
 
     fileprivate var sourceWebURL: URL? {
         guard let url = URL(string: sourceURL), let scheme = url.scheme?.lowercased(),
@@ -68,16 +69,22 @@ struct CompanyNewsItem: Codable, Sendable, Identifiable, Equatable {
         return articleID
     }
 
-    fileprivate var usesXBodyForTitle: Bool {
+    fileprivate func usesXBodyForTitle(_ heading: String) -> Bool {
         guard source == "x", !originalContent.isEmpty else { return false }
-        if title.isEmpty { return true }
-        func bodyText(_ text: String) -> String {
-            Self.singleLine(text)
-                .replacingOccurrences(of: #"^(?:@[A-Za-z0-9_]+ +)+"#, with: "", options: .regularExpression)
+        if heading.isEmpty || heading == originalContent { return true }
+        let body = Self.singleLine(originalContent)
+        let bodyWithoutMentions = body.hasPrefix("@")
+            ? body.replacingOccurrences(of: #"^(?:@[A-Za-z0-9_]+ +)+"#, with: "", options: .regularExpression)
+            : nil
+        func matches(_ text: String) -> Bool {
+            let excerpt = Self.singleLine(text)
+            if excerpt == body || excerpt == bodyWithoutMentions { return true }
+            guard excerpt.hasSuffix("…"), excerpt != "…" else { return false }
+            let prefix = String(excerpt.dropLast())
+            return body.hasPrefix(prefix) || bodyWithoutMentions?.hasPrefix(prefix) == true
         }
-        let excerpt = bodyText(title)
-        let prefix = String(excerpt.dropLast(excerpt.hasSuffix("…") ? 1 : 0))
-        return !prefix.isEmpty && bodyText(originalContent).hasPrefix(prefix)
+        // A repost's stored body may include the attribution or just the original text.
+        return matches(heading) || (heading != title && matches(title))
     }
 
     fileprivate static func singleLine(_ text: String) -> String {
@@ -103,6 +110,8 @@ struct CompanyNewsItem: Codable, Sendable, Identifiable, Equatable {
 private struct CompanyNewsRow: Identifiable, Sendable {
     let item: CompanyNewsItem
     let publishedAt: Date?
+    let displayTitle: String
+    let displayAuthor: String
     let usesXBodyForTitle: Bool
     let xTranslationKey: String?
     var id: Int64 { item.id }
@@ -110,7 +119,16 @@ private struct CompanyNewsRow: Identifiable, Sendable {
     init(_ item: CompanyNewsItem) {
         self.item = item
         publishedAt = GoogleSignalDateParser.date(from: item.publishedAt)
-        usesXBodyForTitle = item.usesXBodyForTitle
+        let repost = item.source == "x" ? Post.xRepost(in: item.title) : nil
+        let heading = (repost.map { String($0.body) } ?? item.title).trimmingCharacters(in: .whitespacesAndNewlines)
+        displayTitle = heading.isEmpty ? String(item.originalContent.prefix(100)) : heading
+        let author = item.authorName.isEmpty ? item.authorHandle : item.authorName
+        if let repost {
+            displayAuthor = author.isEmpty ? "原帖 @\(repost.handle)" : "\(author) 转发 · 原帖 @\(repost.handle)"
+        } else {
+            displayAuthor = author.isEmpty ? item.source : author
+        }
+        usesXBodyForTitle = item.usesXBodyForTitle(heading)
         xTranslationKey = item.xTweetID.map { FeedTranslationCache.xKey(tweetID: $0, original: item.originalContent) }
     }
 }
@@ -122,6 +140,8 @@ private struct CompanyNewsDisplayList: Sendable {
     private var contents = Set<String>()
     private var suppressedPageURLs = Set<String>()
     private var suppressedPageContents = Set<String>()
+
+    func contains(_ id: Int64) -> Bool { ids.contains(id) }
 
     mutating func append(_ candidates: [CompanyNewsItem]) {
         let isLaterPage = !items.isEmpty
@@ -174,7 +194,10 @@ private struct CompanyNewsDisplayList: Sendable {
 
 private struct CompanyNewsEnvelope<Value: Decodable>: Decodable { let success: Bool; let data: Value }
 struct GoogleSignalService {
+    private static let catalogs = CompanyNewsRequestCache<[CompanyNewsCompany]>(lifetime: 3600)
+    private static let pages = CompanyNewsRequestCache<CompanyNewsPage>(lifetime: 60)
     let baseURL: URL
+    private var catalogKey: String { baseURL.absoluteString + "|signal-catalog" }
     private let session: URLSession
     init(baseURL: URL = ServerConfiguration.currentURL, session: URLSession = .shared) {
         self.baseURL = baseURL; self.session = session
@@ -186,14 +209,26 @@ struct GoogleSignalService {
         if let cursor, !cursor.isEmpty { components?.queryItems?.append(.init(name: "cursor", value: cursor)) }
         guard let url = components?.url else { throw APIError.invalidResponse }; return url
     }
-    func fetchNews(company: String, sentiment: GoogleSignalSentimentFilter, cursor: String? = nil, refresh: Bool = false) async throws -> CompanyNewsPage {
+    func savedFirstPage(company: String, sentiment: GoogleSignalSentimentFilter) async throws -> DisplaySnapshotCache.Entry<CompanyNewsPage>? {
+        let url = try newsURL(company: company, sentiment: sentiment)
+        return await Self.pages.restore(key: url.absoluteString)
+    }
+
+    func savedCompanies() async -> [CompanyNewsCompany]? {
+        await Self.catalogs.restore(key: catalogKey)?.value
+    }
+
+    func fetchNews(
+        company: String, sentiment: GoogleSignalSentimentFilter, cursor: String? = nil, refresh: Bool = false
+    ) async throws -> DisplaySnapshotCache.Entry<CompanyNewsPage> {
         let url = try newsURL(company: company, sentiment: sentiment, cursor: cursor)
         if cursor == nil, session === URLSession.shared {
-            return try await CompanyNewsRequestCache.shared.page(url: url, refresh: refresh) {
+            return try await Self.pages.load(key: url.absoluteString, refresh: refresh) {
                 try await get(url, as: CompanyNewsPage.self)
             }
         }
-        return try await get(url, as: CompanyNewsPage.self)
+        let page = try await get(url, as: CompanyNewsPage.self)
+        return .init(value: page, savedAt: Date())
     }
     func prepareFirstPage() async {
         do {
@@ -210,9 +245,10 @@ struct GoogleSignalService {
         struct Catalog: Decodable { let companies: [CompanyNewsCompany] }
         let url = baseURL.appending(path: "api/ios/v1/company-news/catalog")
         if session === URLSession.shared {
-            return try await CompanyNewsRequestCache.shared.catalog(url: url) {
+            let catalog = try await Self.catalogs.load(key: catalogKey) {
                 try await get(url, as: Catalog.self).companies
             }
+            return catalog.value
         }
         return try await get(url, as: Catalog.self).companies
     }
@@ -231,34 +267,51 @@ struct GoogleSignalService {
     }
 }
 
-actor CompanyNewsRequestCache {
-    static let shared = CompanyNewsRequestCache()
-    private var catalogs: [URL: ([CompanyNewsCompany], Date)] = [:]
-    private var catalogRequests: [URL: Task<[CompanyNewsCompany], Error>] = [:]
-    private var pages: [URL: (CompanyNewsPage, Date)] = [:]
-    private var pageRequests: [URL: Task<CompanyNewsPage, Error>] = [:]
+private actor CompanyNewsRequestCache<Value: Codable & Equatable & Sendable> {
+    typealias Entry = DisplaySnapshotCache.Entry<Value>
+    private let lifetime: TimeInterval
+    private var entries: [String: Entry] = [:]
+    private var requests: [String: Task<Entry, Error>] = [:]
 
-    func catalog(url: URL, fetch: @escaping @Sendable () async throws -> [CompanyNewsCompany]) async throws -> [CompanyNewsCompany] {
-        if let (value, date) = catalogs[url], Date().timeIntervalSince(date) < 3600 { return value }
-        if let request = catalogRequests[url] { return try await request.value }
-        let request = Task { try await fetch() }
-        catalogRequests[url] = request
-        defer { catalogRequests[url] = nil }
-        let value = try await request.value
-        catalogs[url] = (value, Date())
-        return value
+    init(lifetime: TimeInterval) {
+        self.lifetime = lifetime
     }
 
-    func page(url: URL, refresh: Bool, fetch: @escaping @Sendable () async throws -> CompanyNewsPage) async throws -> CompanyNewsPage {
-        if !refresh, let (value, date) = pages[url], Date().timeIntervalSince(date) < 60 { return value }
-        if let request = pageRequests[url] { return try await request.value }
-        let request = Task { try await fetch() }
-        pageRequests[url] = request
-        defer { pageRequests[url] = nil }
-        let value = try await request.value
-        pages = pages.filter { Date().timeIntervalSince($0.value.1) < 60 }
-        pages[url] = (value, Date())
-        return value
+    func restore(key: String) async -> Entry? {
+        if let entry = entries[key], (0..<86400).contains(Date().timeIntervalSince(entry.savedAt)) {
+            return entry
+        }
+        return await DisplaySnapshotCache.pages.load(Value.self, key: key, maximumAge: 86400)
+    }
+
+    func load(key: String, refresh: Bool = false, fetch: @escaping @Sendable () async throws -> Value) async throws -> Entry {
+        if let request = requests[key] { return try await request.value }
+        let previous = entries[key]
+        if !refresh, let previous, (0..<lifetime).contains(Date().timeIntervalSince(previous.savedAt)) {
+            return previous
+        }
+        // Prefetch and visible readers share the network timestamp and a single disk write.
+        let request = Task {
+            defer { requests[key] = nil }
+            let value: Value
+            do {
+                value = try await fetch()
+            } catch {
+                entries[key] = nil
+                throw error
+            }
+            let entry = Entry(value: value, savedAt: Date())
+            entries[key] = entry
+            if entries.count > 16, let oldest = entries.min(by: { $0.value.savedAt < $1.value.savedAt }) {
+                entries.removeValue(forKey: oldest.key)
+            }
+            await DisplaySnapshotCache.pages.save(
+                value, key: key, at: entry.savedAt, minimumInterval: previous?.value == value ? 900 : 0
+            )
+            return entry
+        }
+        requests[key] = request
+        return try await request.value
     }
 }
 
@@ -274,31 +327,70 @@ struct GoogleSignalView: View {
         let retry: Int
     }
 
-    private struct TitleBatch {
-        let id = UUID()
-        let filter: Filter
+    private final class TitleBatch: Identifiable {
         let titles: [String]
+        var prepared = false
+
+        init?(_ rows: ArraySlice<CompanyNewsRow>) {
+            titles = rows.prefix(12).filter { !$0.usesXBodyForTitle }.map(\.displayTitle)
+            if titles.isEmpty { return nil }
+        }
     }
 
     private struct FirstPage {
         let page: CompanyNewsPage
         let list: CompanyNewsDisplayList
-        let fetchedAt: Date
+    }
+
+    private final class ReadingPosition: Identifiable {
+        var topID: Int64?
+    }
+
+    // Keep scroll updates local to the scroll view. Cached snapshots share the last visible row.
+    private struct RestoreReadingPosition: ViewModifier {
+        let position: ReadingPosition?
+        @State private var topID: Int64?
+
+        init(_ snapshot: ListSnapshot?) {
+            position = snapshot?.position
+            _topID = State(initialValue: snapshot?.resumeID)
+        }
+
+        func body(content: Content) -> some View {
+            content
+                .scrollPosition(id: $topID, anchor: .top)
+                .onChange(of: topID) { _, id in
+                    if let id { position?.topID = id }
+                }
+        }
     }
 
     private struct ListSnapshot {
+        let position: ReadingPosition
         var firstPage: FirstPage
         var list: CompanyNewsDisplayList
         var checkedAt: Date
+        var titleBatch: TitleBatch?
         var nextCursor: String?
         var didPaginate = false
         var pendingUpdate: FirstPage?
 
-        init(first: FirstPage) {
+        var resumeID: Int64? {
+            guard let id = position.topID, id != list.items.first?.id, list.contains(id) else { return nil }
+            return id
+        }
+
+        init(first: FirstPage, checkedAt: Date, preserving previous: ListSnapshot? = nil) {
+            if let previous, let id = previous.resumeID, first.list.contains(id) {
+                position = previous.position
+            } else {
+                position = ReadingPosition()
+            }
             firstPage = first
             list = first.list
-            checkedAt = first.fetchedAt
-            nextCursor = first.page.hasMore && !first.page.nextCursor.isEmpty ? first.page.nextCursor : nil
+            self.checkedAt = checkedAt
+            titleBatch = TitleBatch(first.list.items[...])
+            nextCursor = first.page.continuation
         }
 
         mutating func applyRevision(_ revised: FirstPage) -> Bool {
@@ -306,6 +398,11 @@ struct GoogleSignalView: View {
             guard previous.hasMore == revised.page.hasMore, previous.nextCursor == revised.page.nextCursor,
                   previous.items.elementsEqual(revised.page.items, by: { $0.id == $1.id }),
                   let updated = list.replacingFirstPage(firstPage.list, with: revised.list) else { return false }
+            let changedTitles = zip(firstPage.list.items, revised.list.items).compactMap { old, new -> CompanyNewsRow? in
+                guard !new.usesXBodyForTitle, old.usesXBodyForTitle || old.displayTitle != new.displayTitle else { return nil }
+                return new
+            }
+            if let batch = TitleBatch(changedTitles[...]) { titleBatch = batch }
             firstPage = revised
             list = updated
             pendingUpdate = nil
@@ -325,10 +422,8 @@ struct GoogleSignalView: View {
     @State private var company = ""
     @State private var loaded: ListSnapshot?
     @State private var selected: CompanyNewsRow?
-    @State private var titleBatch: TitleBatch?
     @State private var loadingFilter: Filter?
     @State private var paginationRequest: Task<Void, Never>?
-    @State private var latestScrollID = 0
     @State private var error: String?
     @State private var generation = 0
     @State private var retry = 0
@@ -344,7 +439,8 @@ struct GoogleSignalView: View {
     private var visible: ListSnapshot? { loadedFilter == filter ? loaded : snapshots[filter] }
     private var items: [CompanyNewsRow] { visible?.list.items ?? [] }
     private var paginationTaskCursor: String? {
-        guard isActive, loadingFilter == nil, loadedFilter == filter, paginationError == nil else { return nil }
+        guard isActive, loadingFilter == nil, loadedFilter == filter,
+              paginationRequest == nil, paginationError == nil else { return nil }
         return loaded?.nextCursor
     }
 
@@ -409,7 +505,8 @@ struct GoogleSignalView: View {
                             .padding(.horizontal, 18)
                             .padding(.vertical, 8)
                         }
-                        if loadingFilter == filter && !items.isEmpty && visible?.didPaginate != true {
+                        if loadingFilter == filter, let visible, !items.isEmpty, !visible.didPaginate,
+                           Date().timeIntervalSince(visible.checkedAt) >= 60 {
                             Text("正在更新资讯")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -429,12 +526,12 @@ struct GoogleSignalView: View {
                                         Spacer(minLength: 8)
                                         Text(row.item.sentimentTitle).font(.caption).foregroundStyle(.secondary)
                                     }
-                                    Text([row.item.displayAuthor, GoogleSignalDatePresentation.detail(row.publishedAt)].joined(separator: " · "))
+                                    Text([row.displayAuthor, GoogleSignalDatePresentation.detail(row.publishedAt)].joined(separator: " · "))
                                         .font(.caption).foregroundStyle(.secondary)
                                 }.padding(.horizontal, 18).padding(.vertical, 14).contentShape(Rectangle())
                             }.buttonStyle(.plain)
                             .accessibilityIdentifier("signal-news-\(row.id)")
-                            Divider().padding(.leading, 18)
+                            .overlay(alignment: .bottom) { Divider().padding(.leading, 18) }
                         }
                         if let paginationError, loadedFilter == filter {
                             VStack(spacing: 4) {
@@ -461,10 +558,13 @@ struct GoogleSignalView: View {
                                     requestMore()
                                 }
                         }
-                    }.padding(.bottom, 100)
+                    }
+                    .scrollTargetLayout()
+                    .padding(.bottom, 100)
                 }
+                .modifier(RestoreReadingPosition(visible))
                 .id(filter)
-                .id(latestScrollID)
+                .id(visible?.position.id)
                 .accessibilityIdentifier("signal-news-list")
                 .refreshable { await load(.refresh) }
                 .safeAreaInset(edge: .top, spacing: 0) {
@@ -490,27 +590,26 @@ struct GoogleSignalView: View {
         .task(id: "\(isActive)-\(catalogRetry)") {
             guard isActive else { return }
             let service = GoogleSignalService()
-            let key = service.baseURL.absoluteString + "|signal-catalog"
             async let network = service.fetchCompanies()
-            if !catalogLoaded, let saved = await DisplaySnapshotCache.pages.load([CompanyNewsCompany].self, key: key, maximumAge: 86400),
-               !Task.isCancelled {
-                applyCatalog(saved.value)
+            if !catalogLoaded, let saved = await service.savedCompanies(), !Task.isCancelled {
+                applyCatalog(saved)
             }
             do {
                 let catalog = try await network
                 guard !Task.isCancelled else { return }
                 applyCatalog(catalog)
                 catalogError = nil
-                await DisplaySnapshotCache.pages.save(catalog, key: key, at: Date())
             } catch {
                 if !Task.isCancelled {
                     catalogError = "公司目录读取失败。\(NetworkErrorPresentation.message(for: error))"
                 }
             }
         }
-        .task(id: isActive && titleBatch?.filter == filter ? titleBatch?.id : nil, priority: .utility) {
-            guard #available(iOS 26.0, *), isActive, let titleBatch, titleBatch.filter == filter else { return }
-            await FeedTranslationCache.shared.pretranslate(titleBatch.titles)
+        .task(id: isActive ? visible?.titleBatch?.id : nil, priority: .utility) {
+            guard #available(iOS 26.0, *), isActive, !Task.isCancelled,
+                  let batch = visible?.titleBatch, !batch.prepared else { return }
+            await FeedTranslationCache.shared.pretranslate(batch.titles)
+            if !Task.isCancelled { batch.prepared = true }
         }
         .task(id: requestKey) {
             guard isActive, !company.isEmpty else {
@@ -524,6 +623,7 @@ struct GoogleSignalView: View {
     private var companyPreference: String { ServerConfiguration.currentURL.absoluteString + "|signal-company" }
 
     private func applyCatalog(_ catalog: [CompanyNewsCompany]) {
+        guard !catalogLoaded || companies != catalog else { return }
         let preferred = company.isEmpty ? UserDefaults.standard.string(forKey: companyPreference) : company
         companies = catalog
         catalogLoaded = true
@@ -533,26 +633,21 @@ struct GoogleSignalView: View {
     private func remember(_ snapshot: ListSnapshot, for requestedFilter: Filter) {
         loaded = snapshot
         loadedFilter = requestedFilter
-        if snapshot.list.items.count <= 60 {
+        // Share the previous six-by-sixty row budget across filters for deeper reading.
+        if snapshot.list.items.count <= 360 {
             snapshots[requestedFilter] = snapshot
-            if snapshots.count > 6,
-               let oldest = snapshots.filter({ $0.key != requestedFilter }).min(by: { $0.value.checkedAt < $1.value.checkedAt }) {
+            while snapshots.count > 6 || snapshots.values.reduce(0, { $0 + $1.list.items.count }) > 360 {
+                guard let oldest = snapshots.filter({ $0.key != requestedFilter })
+                    .min(by: { $0.value.checkedAt < $1.value.checkedAt }) else { break }
                 snapshots.removeValue(forKey: oldest.key)
             }
         } else if var saved = snapshots[requestedFilter] {
             if saved.firstPage.page != snapshot.firstPage.page, !saved.applyRevision(snapshot.firstPage) {
-                saved = ListSnapshot(first: snapshot.firstPage)
+                saved = ListSnapshot(first: snapshot.firstPage, checkedAt: snapshot.checkedAt)
             }
             saved.checkedAt = snapshot.checkedAt
             saved.pendingUpdate = snapshot.pendingUpdate
             snapshots[requestedFilter] = saved
-        }
-    }
-
-    private func prepareTitles(_ rows: ArraySlice<CompanyNewsRow>, for requestedFilter: Filter) {
-        if #available(iOS 26.0, *) {
-            let titles = rows.prefix(12).filter { !$0.usesXBodyForTitle }.map(\.item.displayTitle)
-            titleBatch = titles.isEmpty ? nil : TitleBatch(filter: requestedFilter, titles: titles)
         }
     }
 
@@ -575,13 +670,11 @@ struct GoogleSignalView: View {
 
     private func showPendingUpdate() {
         guard loadedFilter == filter, let loaded, let first = loaded.pendingUpdate else { return }
-        invalidateRequests()
+        // A newer first page may already be on its way. Only pagination belongs to the old list.
+        if loadingFilter != filter { invalidateRequests() }
         paginationError = nil
-        var replacement = ListSnapshot(first: first)
-        replacement.checkedAt = loaded.checkedAt
+        let replacement = ListSnapshot(first: first, checkedAt: loaded.checkedAt)
         remember(replacement, for: filter)
-        prepareTitles(first.list.items[...], for: filter)
-        latestScrollID += 1
     }
 
     @MainActor private func load(_ intent: LoadIntent) async {
@@ -594,8 +687,6 @@ struct GoogleSignalView: View {
             requestedCursor = cursor
         } else {
             requestedCursor = nil
-            if intent == .activate, error == nil, loadedFilter == requestedFilter,
-               let loaded, Date().timeIntervalSince(loaded.checkedAt) < 60 { return }
             invalidateRequests()
             lastRequestRetry = retry
             error = nil
@@ -603,7 +694,6 @@ struct GoogleSignalView: View {
                 loaded = snapshots[requestedFilter]
                 loadedFilter = loaded == nil ? nil : requestedFilter
                 paginationError = nil
-                if intent == .activate, let loaded, Date().timeIntervalSince(loaded.checkedAt) < 60 { return }
             }
             loadingFilter = requestedFilter
         }
@@ -616,75 +706,66 @@ struct GoogleSignalView: View {
         }
         do {
             let service = GoogleSignalService()
-            let key = try service.newsURL(company: requestedFilter.company, sentiment: requestedFilter.sentiment).absoluteString
             async let network = service.fetchNews(
                 company: requestedFilter.company, sentiment: requestedFilter.sentiment, cursor: requestedCursor,
                 refresh: intent == .refresh || intent == .retry
             )
             if !more, loaded == nil,
-               let saved = await DisplaySnapshotCache.pages.load(CompanyNewsPage.self, key: key, maximumAge: 86400) {
+               let saved = try await service.savedFirstPage(company: requestedFilter.company, sentiment: requestedFilter.sentiment) {
+                guard canPublish() else { return }
                 let list = await CompanyNewsDisplayList().appending(saved.value.items)
                 guard canPublish() else { return }
-                loaded = ListSnapshot(first: FirstPage(page: saved.value, list: list, fetchedAt: saved.savedAt))
-                loadedFilter = requestedFilter
+                let first = FirstPage(page: saved.value, list: list)
+                remember(ListSnapshot(first: first, checkedAt: saved.savedAt), for: requestedFilter)
             }
-            let page = try await network
+            let result = try await network
             guard canPublish() else { return }
+            let page = result.value
             if more {
                 guard var snapshot = loaded else { return }
                 let count = snapshot.list.items.count
                 snapshot.list = await snapshot.list.appending(page.items)
                 guard canPublish() else { return }
                 snapshot.didPaginate = true
-                snapshot.nextCursor = page.hasMore && !page.nextCursor.isEmpty && page.nextCursor != requestedCursor
-                    ? page.nextCursor : nil
+                snapshot.nextCursor = page.continuation == requestedCursor ? nil : page.continuation
                 paginationError = nil
+                if let batch = TitleBatch(snapshot.list.items.dropFirst(count)) { snapshot.titleBatch = batch }
                 remember(snapshot, for: requestedFilter)
-                prepareTitles(snapshot.list.items.dropFirst(count), for: requestedFilter)
                 return
             }
 
-            let now = Date()
-            if var snapshot = loaded, snapshot.didPaginate,
-               !page.items.isEmpty, page.hasMore, !page.nextCursor.isEmpty {
-                if page == snapshot.firstPage.page {
-                    snapshot.pendingUpdate = nil
-                } else {
-                    let first: FirstPage
-                    if let pending = snapshot.pendingUpdate, pending.page == page {
-                        first = pending
-                    } else {
-                        let list = await CompanyNewsDisplayList().appending(page.items)
-                        guard canPublish() else { return }
-                        first = FirstPage(page: page, list: list, fetchedAt: now)
-                    }
-                    let previous = snapshot.firstPage.list
-                    if snapshot.applyRevision(first) {
-                        let changedTitles = zip(previous.items, first.list.items).compactMap { old, new -> CompanyNewsRow? in
-                            guard !new.usesXBodyForTitle,
-                                  old.usesXBodyForTitle || old.item.displayTitle != new.item.displayTitle else { return nil }
-                            return new
-                        }
-                        if !changedTitles.isEmpty { prepareTitles(changedTitles[...], for: requestedFilter) }
-                    } else if intent == .refresh {
-                        snapshot = ListSnapshot(first: first)
-                        paginationError = nil
-                        prepareTitles(first.list.items[...], for: requestedFilter)
-                    } else {
-                        snapshot.pendingUpdate = first
-                    }
-                }
-                snapshot.checkedAt = now
+            let pending = loaded?.pendingUpdate
+            let matchesPending = pending?.page == page
+            if var snapshot = loaded, page == snapshot.firstPage.page || (matchesPending && intent != .refresh) {
+                let withdrawn = pending != nil && !matchesPending
+                guard snapshot.checkedAt != result.savedAt || withdrawn else { return }
+                if withdrawn { snapshot.pendingUpdate = nil }
+                snapshot.checkedAt = result.savedAt
                 remember(snapshot, for: requestedFilter)
+                return
+            }
+            let first: FirstPage
+            if let pending, matchesPending {
+                first = pending
             } else {
                 let list = await CompanyNewsDisplayList().appending(page.items)
                 guard canPublish() else { return }
-                let first = FirstPage(page: page, list: list, fetchedAt: now)
-                remember(ListSnapshot(first: first), for: requestedFilter)
-                paginationError = nil
-                prepareTitles(list.items[...], for: requestedFilter)
+                first = FirstPage(page: page, list: list)
             }
-            await DisplaySnapshotCache.pages.save(page, key: key, at: now)
+            guard var snapshot = loaded else {
+                remember(ListSnapshot(first: first, checkedAt: result.savedAt), for: requestedFilter)
+                return
+            }
+            snapshot.checkedAt = result.savedAt
+            if !snapshot.applyRevision(first) {
+                if snapshot.didPaginate, intent != .refresh, !page.items.isEmpty, page.continuation != nil {
+                    snapshot.pendingUpdate = first
+                } else {
+                    snapshot = ListSnapshot(first: first, checkedAt: result.savedAt, preserving: intent == .refresh ? nil : snapshot)
+                    paginationError = nil
+                }
+            }
+            remember(snapshot, for: requestedFilter)
         } catch {
             guard canPublish() else { return }
             let message = NetworkErrorPresentation.message(for: error)
@@ -696,14 +777,13 @@ struct GoogleSignalView: View {
 
 private struct CompanyNewsTitle: View {
     let row: CompanyNewsRow
-    var isActive = true
-    var detail = false
+    let isActive: Bool
 
     var body: some View {
         if row.usesXBodyForTitle, row.xTranslationKey != nil {
-            CompanyNewsXText(row: row, isActive: isActive, asTitle: true, detail: detail)
+            CompanyNewsXText(row: row, isActive: isActive, detail: false)
         } else {
-            LocalTranslatedText(original: row.item.displayTitle, detail: detail, enabled: isActive)
+            LocalTranslatedText(original: row.displayTitle, enabled: isActive)
         }
     }
 }
@@ -711,12 +791,11 @@ private struct CompanyNewsTitle: View {
 private struct CompanyNewsXText: View {
     let row: CompanyNewsRow
     var isActive = true
-    var asTitle = false
     let detail: Bool
 
     var body: some View {
         if let tweetID = row.item.xTweetID, let key = row.xTranslationKey {
-            Content(item: row.item, tweetID: tweetID, isActive: isActive, asTitle: asTitle, detail: detail, key: key)
+            Content(row: row, tweetID: tweetID, isActive: isActive, detail: detail, key: key)
                 .id(key)
         } else {
             LocalTranslatedText(original: row.item.originalContent, serverChinese: row.item.contentZH, detail: detail, enabled: isActive)
@@ -727,37 +806,36 @@ private struct CompanyNewsXText: View {
         let item: CompanyNewsItem
         let tweetID: String
         let isActive: Bool
-        let asTitle: Bool
+        let original: String
         let detail: Bool
         @State private var translation: FeedTranslationCache.DisplayState
 
-        init(item: CompanyNewsItem, tweetID: String, isActive: Bool, asTitle: Bool, detail: Bool, key: String) {
-            self.item = item
+        init(row: CompanyNewsRow, tweetID: String, isActive: Bool, detail: Bool, key: String) {
+            item = row.item
             self.tweetID = tweetID
             self.isActive = isActive
-            self.asTitle = asTitle
+            original = detail ? row.item.originalContent : row.displayTitle
             self.detail = detail
             _translation = State(initialValue: FeedTranslationCache.shared.displayState(for: key))
         }
 
         var body: some View {
-            let original = asTitle ? item.displayTitle : item.originalContent
             let needsTranslation = LocalTranslatedText.sourceLanguage(item.originalContent) != nil
             let chinese = needsTranslation ? LocalTranslatedText.chineseText(item.contentZH) ?? translation.text : nil
-            let translated = chinese.map { asTitle ? compactTitle($0) : $0 }
+            let translated = chinese.map { detail ? $0 : compactTitle($0) }
+            let shouldTranslate = isActive && needsTranslation && chinese == nil
             VStack(alignment: .leading, spacing: 8) {
                 Text(translated ?? original)
                 if detail, let translated, translated != original {
-                    DisclosureGroup(asTitle ? "查看原标题" : "查看原文") { Text(original).textSelection(.enabled) }
+                    DisclosureGroup("查看原文") { Text(original).textSelection(.enabled) }
                         .font(.callout)
                 }
-                if isActive, needsTranslation, chinese == nil {
-                    XDeviceTranslation(tweetID: tweetID, original: item.originalContent,
-                                       showsControls: detail && !asTitle)
+                if shouldTranslate {
+                    XDeviceTranslation(tweetID: tweetID, original: item.originalContent, showsControls: detail)
                 }
             }
-            .task(id: isActive) {
-                guard isActive, needsTranslation, chinese == nil else { return }
+            .task(id: shouldTranslate) {
+                guard shouldTranslate else { return }
                 let client = APIClient(baseURL: ServerConfiguration.currentURL)
                 _ = try? await FeedTranslationCache.shared.translateXPost(
                     tweetID: tweetID, original: item.originalContent, using: client.fetchXTranslation
@@ -778,13 +856,18 @@ private struct CompanyNewsDetail: View {
     let companies: [CompanyNewsCompany]
     @State private var originalArticle: String?
     @State private var browser: InAppBrowserDestination?
+    @State private var showsXPost = false
     @Environment(\.dismissAppModal) private var dismissModal
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    CompanyNewsTitle(row: row, detail: true).font(.title2.bold())
-                    Text(item.displayAuthor).foregroundStyle(.secondary)
+                    if !row.usesXBodyForTitle {
+                        LocalTranslatedText(original: row.displayTitle, detail: true)
+                            .font(.title2.bold())
+                            .textSelection(.enabled)
+                    }
+                    Text(row.displayAuthor).foregroundStyle(.secondary)
                     HStack {
                         ForEach(companies) { company in
                             if let sentiment = item.companySentiment(for: company.id) {
@@ -808,9 +891,7 @@ private struct CompanyNewsDetail: View {
                             LocalTranslatedText(original: item.replyContent, detail: true).textSelection(.enabled)
                         }
                     }
-                    if let url = item.sourceWebURL {
-                        Button("阅读来源网页") { browser = InAppBrowserDestination(url: url) }
-                    }
+                    sourceButton
                 }.padding(20)
                     .padding(.bottom, 76)
             }
@@ -827,7 +908,87 @@ private struct CompanyNewsDetail: View {
         }
     }
 
+    @ViewBuilder private var sourceButton: some View {
+        if let tweetID = item.xTweetID, let postID = item.translationPostID, postID > 0 {
+            Button { showsXPost = true } label: {
+                Text("查看 X 原帖").frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .contextMenu {
+                if let url = item.sourceWebURL {
+                    Button("打开原始链接") { UIApplication.shared.open(url) }
+                }
+            }
+            .appSheet(isPresented: $showsXPost) {
+                CompanyNewsXPost(postID: postID, tweetID: tweetID, sourceURL: item.sourceWebURL) {
+                    showsXPost = false
+                }
+                .readingSheetPresentation()
+            }
+        } else if let url = item.sourceWebURL {
+            Button {
+                if item.source == "x" { UIApplication.shared.open(url) }
+                else { browser = InAppBrowserDestination(url: url) }
+            } label: {
+                Text(item.source == "x" ? "打开 X 原始链接" : "阅读来源网页")
+                    .frame(minHeight: 44).contentShape(Rectangle())
+            }
+        }
+    }
 }
+
+private struct CompanyNewsXPost: View {
+    let postID: Int
+    let tweetID: String
+    let sourceURL: URL?
+    let onClose: () -> Void
+    @State private var post: Post?
+    @State private var errorMessage: String?
+    @State private var attempt = 0
+
+    var body: some View {
+        if let post {
+            FeedPostSheetContent(post: post, model: nil, onClose: onClose, loadsStoredDetail: false)
+        } else {
+            ZStack {
+                if let errorMessage {
+                    ContentUnavailableView {
+                        Label("暂时无法打开原帖", systemImage: "doc.text")
+                    } description: {
+                        Text(errorMessage)
+                    } actions: {
+                        Button("重试") { attempt += 1 }
+                        if let sourceURL {
+                            Button("打开原始链接") { UIApplication.shared.open(sourceURL) }
+                        }
+                    }
+                } else {
+                    ProgressView("正在载入原帖")
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .floatingSheetClose("关闭原帖", action: onClose)
+            .task(id: attempt) {
+                errorMessage = nil
+                do {
+                    let loaded = try await APIClient(baseURL: ServerConfiguration.currentURL).fetchPost(id: postID)
+                    guard !Task.isCancelled else { return }
+                    guard loaded.id == postID, loaded.source == "x", loaded.xTweetID == tweetID else {
+                        errorMessage = "未找到与这条资讯匹配的 X 帖子。"
+                        return
+                    }
+                    post = loaded
+                } catch APIError.httpStatus(404), APIError.httpStatus(410) {
+                    guard !Task.isCancelled else { return }
+                    errorMessage = "这条帖子的站内记录已不可用。"
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    errorMessage = NetworkErrorPresentation.message(for: error)
+                }
+            }
+        }
+    }
+}
+
 struct GoogleSignalFilterButton: View {
     let sentiment: GoogleSignalSentimentFilter
     @Binding var showsFilters: Bool

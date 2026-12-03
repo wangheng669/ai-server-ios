@@ -195,8 +195,28 @@ final class NewsFeedViewModel: ObservableObject {
         didSet { UserDefaults.standard.set(source.rawValue, forKey: "feed.source") }
     }
 
-    private struct Snapshot { var posts: [Post]; var page: Int; var canLoadMore: Bool }
+    private struct XUpdate {
+        let firstPage: [Post]
+        let restart: Bool
+    }
+
+    private struct Snapshot {
+        var posts: [Post]
+        var page: Int
+        var canLoadMore: Bool
+        // Only populated while this feed is offscreen. Disk snapshots contain visible rows only.
+        var pending: [Post] = []
+        var xUpdate: XUpdate?
+    }
     private var cache: [FeedSource: Snapshot] = [:]
+    private var previousXFeeds: [(userID: String?, snapshot: Snapshot, anchor: Int?)] = []
+    private(set) var restoredXAnchor: Int?
+    private(set) var hasRestoredXUpdates = false
+    private var pendingXUpdate: XUpdate?
+    private static let pendingLimit = 100
+    var hasIncompleteXUpdateCount: Bool {
+        pendingXUpdate?.restart == true || pendingRealtimePosts.count == Self.pendingLimit
+    }
 
     private struct PreparedPage {
         let snapshot: Snapshot
@@ -221,7 +241,8 @@ final class NewsFeedViewModel: ObservableObject {
     private var xPresentationPublishTask: Task<Void, Never>?
     private var xTimelinePrefetchTask: Task<Void, Never>?
     private var xTimelinePrefetchIDs: [Int] = []
-    private var isCheckingXTimelineUpdates = false
+    private var checkingXGeneration: UUID?
+    private var arrivalsDuringLoad: [(post: Post, isNew: Bool)] = []
     private var page = 1
     private let defaultPageSize = 5
     private var realtimeClient: RealtimeFeedClient?
@@ -652,18 +673,34 @@ final class NewsFeedViewModel: ObservableObject {
         }
     }
 
-    func selectXUser(_ user: XFeedUser?) async {
-        guard source == .x, selectedXUserID != user?.id else { return }
-        pendingXPostUpdates.removeAll(keepingCapacity: true)
-        setXTimelineScrolling(false)
+    func takeRestoredXAnchor() -> Int? {
+        defer { restoredXAnchor = nil }
+        return restoredXAnchor
+    }
+
+    func selectXUser(_ user: XFeedUser?, leavingAnchor: Int? = nil) async {
+        guard !Task.isCancelled, source == .x, selectedXUserID != user?.id else { return }
+        let saved = previousXFeeds.firstIndex { $0.userID == user?.id }.map { previousXFeeds.remove(at: $0) }
+        leaveCurrentFeed()
+        if let snapshot = cache[.x], !snapshot.posts.isEmpty,
+           snapshot.posts.count + snapshot.pending.count <= 360 {
+            previousXFeeds.append((selectedXUserID, snapshot, leavingAnchor))
+            var count = previousXFeeds.reduce(0) { $0 + $1.snapshot.posts.count + $1.snapshot.pending.count }
+            while previousXFeeds.count > 5 || count > 360 {
+                let oldest = previousXFeeds.removeFirst()
+                count -= oldest.snapshot.posts.count + oldest.snapshot.pending.count
+            }
+        }
         selectedXUserID = user?.id
         selectedXAuthor = user?.screenName
-        posts = []
-        pendingRealtimePosts = []
-        page = 1
-        canLoadMore = true
-        cache[.x] = nil
-        await refresh()
+        restoredXAnchor = saved?.anchor
+        cache[.x] = saved?.snapshot
+        restoreFeed(saved?.snapshot)
+        if saved != nil {
+            await checkForXTimelineUpdates()
+        } else {
+            await refresh()
+        }
     }
 
     func prepareXueqiuForOpening() async {
@@ -1038,21 +1075,46 @@ final class NewsFeedViewModel: ObservableObject {
     }
     #endif
 
-    func select(_ next: FeedSource) {
-        guard next != source else { return }
+    private func leaveCurrentFeed() {
+        if cache[source] == nil, !posts.isEmpty, !pendingRealtimePosts.isEmpty {
+            cache[source] = Snapshot(posts: posts, page: page, canLoadMore: canLoadMore)
+        }
         if source == .x {
+            if !pendingXPostUpdates.isEmpty {
+                cache[.x]?.posts = posts.map { pendingXPostUpdates[$0.id] ?? $0 }
+            }
             pendingXPostUpdates.removeAll(keepingCapacity: true)
             cancelXTimelinePrefetch()
             setXTimelineScrolling(false)
         }
+        cache[source]?.pending = pendingRealtimePosts
+        cache[source]?.xUpdate = pendingXUpdate
+        arrivalsDuringLoad.removeAll()
         requestGeneration = UUID()
         firstPageTask?.cancel()
         firstPageTask = nil
         isLoading = false
         isLoadingMore = false
-        pendingRealtimePosts = []
         failedPage = nil
         errorMessage = nil
+    }
+
+    private func restoreFeed(_ saved: Snapshot?) {
+        posts = saved?.posts ?? []
+        page = saved?.page ?? 1
+        canLoadMore = saved?.canLoadMore ?? true
+        pendingRealtimePosts = saved?.pending ?? []
+        pendingXUpdate = saved?.xUpdate
+        hasRestoredXUpdates = source == .x && !pendingRealtimePosts.isEmpty
+        cache[source]?.pending = []
+        cache[source]?.xUpdate = nil
+        isSwitchingSource = cache[source] == nil
+        if let saved { pretranslateTimeline(saved.posts) }
+    }
+
+    func select(_ next: FeedSource) {
+        guard next != source else { return }
+        leaveCurrentFeed()
         source = next
 
         // Recheck a previously empty channel on its next visit.
@@ -1061,14 +1123,7 @@ final class NewsFeedViewModel: ObservableObject {
         if cache[next] == nil, let prepared, prepared.isFresh {
             cache[next] = prepared.snapshot
         }
-        let saved = cache[next] ?? prepared?.snapshot
-        posts = saved?.posts ?? []
-        page = saved?.page ?? 1
-        canLoadMore = saved?.canLoadMore ?? true
-        isSwitchingSource = cache[next] == nil
-        if let saved {
-            pretranslateTimeline(saved.posts)
-        }
+        restoreFeed(cache[next] ?? prepared?.snapshot)
         if prepared?.isFresh == true {
             preparedPages.removeValue(forKey: next)
             persistCurrentSnapshot()
@@ -1238,6 +1293,7 @@ final class NewsFeedViewModel: ObservableObject {
 
     private func startFirstPage(restoringSnapshot: Bool) async {
         guard !Task.isCancelled else { return }
+        arrivalsDuringLoad.removeAll()
         let generation = UUID()
         requestGeneration = generation
         firstPageTask?.cancel()
@@ -1264,6 +1320,7 @@ final class NewsFeedViewModel: ObservableObject {
             if requestGeneration == generation {
                 firstPageTask = nil
                 isLoading = false
+                arrivalsDuringLoad.removeAll()
             }
         }
         guard !Task.isCancelled, requestGeneration == generation else { return }
@@ -1298,14 +1355,29 @@ final class NewsFeedViewModel: ObservableObject {
             }
             await restoration
             guard !Task.isCancelled, requestGeneration == generation else { return }
-            let result = snapshot.posts
-            if requestedSource == .x, restoringSnapshot,
-               !Set(posts.map(\.id)).isDisjoint(with: result.map(\.id)) {
+            var result = snapshot.posts
+            let arrivals = Dictionary(uniqueKeysWithValues: arrivalsDuringLoad.map { ($0.post.id, $0) })
+            if requestedSource == .x, restoringSnapshot, !result.isEmpty,
+               let previousHead = posts.first(where: { arrivals[$0.id]?.isNew != true })?.id {
                 if preparedPages[requestedSource] != nil { preparedPages[requestedSource] = nil }
                 cache[requestedSource] = Snapshot(posts: posts, page: page, canLoadMore: canLoadMore)
                 isSwitchingSource = false
-                enqueueNewXTimelinePosts(result)
+                enqueueNewXTimelinePosts(result, previousHead: previousHead, previousPending: [])
                 return
+            }
+            // A refresh can finish after a live arrival, even after the reader has opened it.
+            if arrivalsDuringLoad.isEmpty {
+                pendingRealtimePosts = []
+            } else {
+                var visibleIDs = Set(result.map(\.id))
+                result = result.map { arrivals[$0.id]?.post ?? $0 }
+                let accepted = posts.compactMap { post -> Post? in
+                    guard let arrival = arrivals[post.id], arrival.isNew,
+                          visibleIDs.insert(post.id).inserted else { return nil }
+                    return arrival.post
+                }
+                result.insert(contentsOf: accepted, at: 0)
+                pendingRealtimePosts.removeAll { arrivals[$0.id] == nil || visibleIDs.contains($0.id) }
             }
             if requestedSource == .x {
                 pendingXPostUpdates.removeAll(keepingCapacity: true)
@@ -1314,11 +1386,12 @@ final class NewsFeedViewModel: ObservableObject {
                 schedulePresentationPrewarm(for: result)
             }
             posts = result
-            pendingRealtimePosts = []
+            pendingXUpdate = nil
+            hasRestoredXUpdates = false
             page = snapshot.page
             canLoadMore = snapshot.canLoadMore
             isSwitchingSource = false
-            cache[requestedSource] = snapshot
+            cache[requestedSource] = Snapshot(posts: posts, page: page, canLoadMore: canLoadMore)
             if preparedPages[requestedSource] != nil { preparedPages[requestedSource] = nil }
             persistCurrentSnapshot()
             if requestedSource != .x { schedulePresentationPrewarm(for: result) }
@@ -1334,6 +1407,8 @@ final class NewsFeedViewModel: ObservableObject {
             if let apiError = error as? APIError, case .sourceUnavailable = apiError {
                 posts = []
                 pendingRealtimePosts = []
+                pendingXUpdate = nil
+                hasRestoredXUpdates = false
                 canLoadMore = false
                 cache.removeValue(forKey: requestedSource)
                 if !sharesOpeningPage {
@@ -1346,6 +1421,7 @@ final class NewsFeedViewModel: ObservableObject {
     func loadMoreIfNeeded(current post: Post, thresholdPostID: Int? = nil) async {
         guard !Task.isCancelled,
               !isSwitchingSource,
+              pendingXUpdate?.restart != true,
               post.id == (thresholdPostID ?? posts.last?.id),
               failedPage != .firstPage,
               canLoadMore,
@@ -1369,8 +1445,9 @@ final class NewsFeedViewModel: ObservableObject {
                 xAuthor: requestedXUserID,
                 xueqiuFeedID: selectedXueqiuFeedID
             )
-            guard !Task.isCancelled, requestGeneration == generation else { return }
+            guard !Task.isCancelled, requestGeneration == generation, pendingXUpdate?.restart != true else { return }
             var ids = Set(posts.map(\.id))
+            ids.formUnion(pendingRealtimePosts.map(\.id))
             let added = result.filter { ids.insert($0.id).inserted }
             if requestedSource == .x { seedCachedXTranslations(for: added) }
             schedulePresentationPrewarm(for: added)
@@ -1527,16 +1604,18 @@ final class NewsFeedViewModel: ObservableObject {
     private func handleRealtime(_ event: RealtimeFeedClient.Event) {
         switch event {
         case .post(let post):
-            Task { @MainActor [weak self] in
-                self?.receiveRealtimePost(post)
-            }
+            receiveRealtimePost(post)
         case .taskCompleted(let name):
             guard task(name, updates: source) else { return }
             guard pendingRealtimePosts.isEmpty else { return }
-            if source == .x, !posts.isEmpty {
-                Task { await checkForXTimelineUpdates() }
-            } else {
-                Task { await refresh() }
+            let generation = requestGeneration
+            Task {
+                guard requestGeneration == generation, !isLoading, pendingRealtimePosts.isEmpty else { return }
+                if source == .x, !posts.isEmpty {
+                    await checkForXTimelineUpdates()
+                } else {
+                    await refresh()
+                }
             }
         case .deploymentStatus:
             break
@@ -1544,27 +1623,57 @@ final class NewsFeedViewModel: ObservableObject {
     }
 
     func checkForXTimelineUpdates() async {
-        guard source == .x, !isCheckingXTimelineUpdates, !isLoading else { return }
-        isCheckingXTimelineUpdates = true
-        defer { isCheckingXTimelineUpdates = false }
         let generation = requestGeneration
+        guard source == .x, checkingXGeneration != generation, !isLoading else { return }
+        checkingXGeneration = generation
+        defer { if checkingXGeneration == generation { checkingXGeneration = nil } }
+        let previousHead = posts.first?.id
+        let previousPending = Set(pendingRealtimePosts.map(\.id))
         guard let latest = try? await fetchPage(
             1, limit: pageSize(for: .x), source: .x, xAuthor: selectedXUserID, bypassCache: true
         ), !Task.isCancelled, requestGeneration == generation else { return }
-        enqueueNewXTimelinePosts(latest)
+        enqueueNewXTimelinePosts(latest, previousHead: previousHead, previousPending: previousPending)
     }
 
-    private func enqueueNewXTimelinePosts(_ latest: [Post]) {
-        var knownIDs = Set(posts.map(\.id) + pendingRealtimePosts.map(\.id))
-        let additions = latest.filter { knownIDs.insert($0.id).inserted }
+    private func enqueueNewXTimelinePosts(_ latest: [Post], previousHead: Int?, previousPending: Set<Int>) {
+        var ids = Set<Int>()
+        let firstPage = latest.filter { ids.insert($0.id).inserted }
+        guard let last = firstPage.last else { return }
+        let visible = Set(posts.map(\.id))
+        let pending = Dictionary(uniqueKeysWithValues: pendingRealtimePosts.map { ($0.id, $0) })
+        let additions = firstPage.filter { !visible.contains($0.id) }
         guard !additions.isEmpty else { return }
-        schedulePresentationPrewarm(for: additions)
-        pretranslateTimeline(additions)
-        pendingRealtimePosts.insert(contentsOf: additions, at: 0)
+
+        // Keep the server's order. A live post may already be waiting or even visible.
+        let restart = !visible.contains(last.id)
+        let sameBoundary = pendingXUpdate?.firstPage.last?.id == last.id
+        let waiting = pendingRealtimePosts.filter {
+            !ids.contains($0.id) && (!restart || sameBoundary || !previousPending.contains($0.id))
+        }
+        let accepted: [Post]
+        if restart {
+            let carried = sameBoundary ? Set(pendingXUpdate?.firstPage.map(\.id) ?? []) : []
+            let arrived = posts.prefix { $0.id != previousHead }
+            accepted = (Array(arrived) + posts.dropFirst(arrived.count).filter { carried.contains($0.id) })
+                .filter { !ids.contains($0.id) }
+        } else {
+            accepted = Array(posts.prefix { !ids.contains($0.id) })
+        }
+        pendingXUpdate = XUpdate(firstPage: Array(accepted.prefix(Self.pendingLimit)) + firstPage, restart: restart)
+        pendingRealtimePosts = Array((waiting + additions.map { pending[$0.id] ?? $0 }).prefix(Self.pendingLimit))
+        let unseen = additions.filter { pending[$0.id] == nil }
+        if !unseen.isEmpty {
+            schedulePresentationPrewarm(for: unseen)
+            pretranslateTimeline(unseen)
+        }
+    }
+
+    private func prependPending(_ additions: [Post]) {
+        pendingRealtimePosts = Array((additions + pendingRealtimePosts).prefix(Self.pendingLimit))
     }
 
     func receiveRealtimePost(_ post: Post) {
-        guard !isSwitchingSource, matchesCurrentSource(post) else { return }
+        guard !isSwitchingSource || isLoading, matchesCurrentSource(post) else { return }
         if source == .x, let selectedXAuthor {
             let handle = post.user?.userScreenName?
                 .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "@")))
@@ -1575,6 +1684,14 @@ final class NewsFeedViewModel: ObservableObject {
             guard post.source?.lowercased() == "rss:\(selectedXueqiuFeedID)" else { return }
         }
         let existingIndex = posts.firstIndex(where: { $0.id == post.id })
+        if isLoading {
+            if let index = arrivalsDuringLoad.firstIndex(where: { $0.post.id == post.id }) {
+                arrivalsDuringLoad[index].post = post
+            } else {
+                arrivalsDuringLoad.append((post, existingIndex == nil))
+                if arrivalsDuringLoad.count > Self.pendingLimit { arrivalsDuringLoad.removeFirst() }
+            }
+        }
         if source == .x, existingIndex != nil {
             pendingXPostUpdates[post.id] = post
             scheduleXPresentationPublish()
@@ -1588,7 +1705,7 @@ final class NewsFeedViewModel: ObservableObject {
             pendingRealtimePosts[index] = post
             return
         } else {
-            pendingRealtimePosts.insert(post, at: 0)
+            prependPending([post])
             return
         }
         cache[source] = .init(posts: posts, page: page, canLoadMore: canLoadMore)
@@ -1600,8 +1717,28 @@ final class NewsFeedViewModel: ObservableObject {
         let existingIDs = Set(posts.map(\.id))
         let additions = pendingRealtimePosts.filter { !existingIDs.contains($0.id) }
         if source == .x { seedCachedXTranslations(for: additions) }
-        posts.insert(contentsOf: additions, at: 0)
+        if let update = pendingXUpdate {
+            let pageIDs = Set(update.firstPage.map(\.id))
+            let current = Dictionary((posts + additions).map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+            var merged = additions.filter { !pageIDs.contains($0.id) }
+            merged += update.firstPage.map { current[$0.id] ?? $0 }
+            if update.restart {
+                if !isLoading { requestGeneration = UUID() }
+                isLoadingMore = false
+                page = 1
+                canLoadMore = true
+                failedPage = nil
+                errorMessage = nil
+            } else if let last = update.firstPage.last, let index = posts.firstIndex(where: { $0.id == last.id }) {
+                merged += posts.dropFirst(index + 1).filter { !pageIDs.contains($0.id) }
+            }
+            posts = merged
+            pendingXUpdate = nil
+        } else {
+            posts.insert(contentsOf: additions, at: 0)
+        }
         pendingRealtimePosts = []
+        hasRestoredXUpdates = false
         cache[source] = .init(posts: posts, page: page, canLoadMore: canLoadMore)
         persistCurrentSnapshot()
     }

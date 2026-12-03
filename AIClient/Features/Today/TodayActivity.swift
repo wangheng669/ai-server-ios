@@ -130,13 +130,13 @@ struct TodayActivityRows: View {
             .lineSpacing(3)
             .lineLimit(3)
         return VStack(alignment: .leading, spacing: 5) {
-            if let originalAuthor = item.post.xRepostedAuthorHandle {
-                Label("\(item.timeLabel) · \(item.post.authorName) 转发", systemImage: "arrow.2.squarepath")
+            if let repost = item.post.xRepostByline {
+                Label("\(item.timeLabel) · \(repost.reposter) 转发", systemImage: "arrow.2.squarepath")
                     .font(.subheadline.weight(.medium))
                     .monospacedDigit()
                     .foregroundStyle(TodayBriefStyle.accent)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("原帖 · @\(originalAuthor)")
+                    Text("原帖 · \(repost.originalHandle)")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                     summary

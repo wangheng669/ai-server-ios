@@ -160,8 +160,9 @@ struct NewsFeedView: View {
     @State private var searchedXAuthor: XAuthorDestination?
     @State private var selectedPost: Post?
     @State private var truthWebsiteURL: URL?
+    @State private var feedGallery: ImageGallerySelection?
     @State private var isFeedChromeHidden = false
-    @State private var isFeedAtTop = true
+    @State private var feedsAwayFromTop: Set<FeedSource> = []
     @State private var xTimelineScrollTarget: Int?
     @State private var sourceChromeStates: [FeedSource: Bool] = [:]
     @StateObject private var scrollPositionStore = FeedScrollPositionStore()
@@ -176,6 +177,7 @@ struct NewsFeedView: View {
     @FocusState private var feedEntitySearchIsFocused: Bool
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.rootTabIsActive) private var rootTabIsActive
+    @Environment(\.isInAppBrowserPresented) private var isInAppBrowserPresented
     @Environment(\.rootBottomChromeHeight) private var rootBottomChromeHeight
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let opensZhihuDetailPreview = ProcessInfo.processInfo.arguments.contains("--zhihu-detail-preview")
@@ -242,6 +244,7 @@ struct NewsFeedView: View {
             FeedPostSheetContent(post: post, model: model, onClose: { selectedPost = nil })
                 .readingSheetPresentation()
         }
+        .imageGallery(item: $feedGallery)
         .onChange(of: rootTabIsActive, initial: true) { _, isActive in
             if isActive && scenePhase == .active {
                 model.startRealtime()
@@ -270,13 +273,8 @@ struct NewsFeedView: View {
                 isFeedChromeHidden = false
             }
         }
-        .onChange(of: model.pendingRealtimePosts.count) { _, count in
-            guard count > 0, isFeedAtTop, !model.isXTimelineScrolling else { return }
-            withAnimation(.easeOut(duration: 0.2)) { model.acceptPendingRealtimePosts() }
-        }
-        .onChange(of: isFeedAtTop) { _, isAtTop in
-            guard isAtTop, !model.pendingRealtimePosts.isEmpty, !model.isXTimelineScrolling else { return }
-            withAnimation(.easeOut(duration: 0.2)) { model.acceptPendingRealtimePosts() }
+        .onChange(of: automaticUpdateSource, initial: true) { _, source in
+            if source == model.source { acceptUpdatesAtTop() }
         }
         .onChange(of: isFeedEntitySelectorExpanded) { _, expanded in
             if !expanded { feedEntitySearchIsFocused = false }
@@ -291,7 +289,12 @@ struct NewsFeedView: View {
         }
         .task(id: rootTabIsActive ? model.source : nil) {
             guard rootTabIsActive else { return }
-            await model.loadInitial()
+            if hasLoadedFeedOnce, model.source == .x, model.hasLoadedFirstPage(for: .x), !model.posts.isEmpty {
+                // A quick return can join this check. The model rejects responses for an old feed.
+                await Task { await model.checkForXTimelineUpdates() }.value
+            } else {
+                await model.loadInitial()
+            }
             guard !Task.isCancelled else { return }
             hasLoadedFeedOnce = true
             #if DEBUG
@@ -882,7 +885,12 @@ struct NewsFeedView: View {
                 let user = choice.flatMap { choice in
                     model.xFeedUsers.first { "x:\($0.id)" == choice.id }
                 }
-                Task { await model.selectXUser(user) }
+                Task {
+                    guard model.source == .x, model.selectedXUserID != user?.id else { return }
+                    let anchor = feedsAwayFromTop.contains(.x) ? scrollPositionStore.currentAnchor(for: .x) : nil
+                    scrollPositionStore.resetRows(for: .x)
+                    await model.selectXUser(user, leavingAnchor: anchor)
+                }
             } else if model.source == .xueqiu {
                 Task { await model.selectXueqiuFeed(choice?.feedID) }
             }
@@ -1048,6 +1056,11 @@ struct NewsFeedView: View {
         }
     }
 
+    private var isFeedVisible: Bool {
+        rootTabIsActive && selectedPost == nil && searchedXAuthor == nil
+            && truthWebsiteURL == nil && feedGallery == nil && !isInAppBrowserPresented
+    }
+
     private var content: some View {
         TabView(selection: Binding(
             get: { model.source },
@@ -1059,6 +1072,8 @@ struct NewsFeedView: View {
                 // is settling, which causes abrupt snapping and unreliable jumps when
                 // the user selects a source that is more than one page away.
                 sourcePage(source)
+                    .environment(\.feedVideosAreVisible, isFeedVisible && model.source == source)
+                    .environment(\.feedGallerySelection, $feedGallery)
                     .background(Color(uiColor: .systemBackground))
                     .tag(source)
             }
@@ -1224,8 +1239,43 @@ struct NewsFeedView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private func recordTop(_ atTop: Bool, for source: FeedSource) {
+        let wasAtTop = !feedsAwayFromTop.contains(source)
+        guard model.source == source, wasAtTop != atTop else { return }
+        if atTop { feedsAwayFromTop.remove(source) }
+        else { feedsAwayFromTop.insert(source) }
+    }
+
+    private var canAcceptAtTop: Bool {
+        isFeedVisible && scenePhase == .active && !feedsAwayFromTop.contains(model.source)
+            && !model.pendingRealtimePosts.isEmpty
+    }
+
+    private var automaticUpdateSource: FeedSource? {
+        canAcceptAtTop && !model.hasRestoredXUpdates ? model.source : nil
+    }
+
+    private func acceptUpdatesAtTop(afterScrolling: Bool = false) {
+        guard canAcceptAtTop, !model.isXTimelineScrolling,
+              !model.hasRestoredXUpdates || afterScrolling else { return }
+        withAnimation(.easeOut(duration: 0.2)) { model.acceptPendingRealtimePosts() }
+    }
+
+    private struct FeedRowPosition: Equatable {
+        let index: Int?
+        let atTop: Bool?
+
+        init(index: Int, frame: CGRect, hasHeader: Bool = false) {
+            self.index = frame.maxY > 0 ? index : nil
+            if index == 0 && !hasHeader { atTop = frame.minY >= -8 }
+            else if frame.minY <= 0, frame.maxY > 0 { atTop = false }
+            else { atTop = nil }
+        }
+    }
+
     private func xTimelineList(_ posts: [Post]) -> some View {
         let isActive = rootTabIsActive && model.source == .x
+        let author = model.selectedXUserID
         let lookahead = min(6, posts.count / 2)
         let paginationPostID = posts.dropLast(lookahead).last?.id
         let nextPage = isActive && model.canLoadMore && !model.isLoading && !model.isSwitchingSource
@@ -1249,6 +1299,16 @@ struct NewsFeedView: View {
                             }
                             .id(post.id)
                             .accessibilityIdentifier("feed-post-\(post.id)")
+                            .onGeometryChange(for: FeedRowPosition.self) { geometry in
+                                FeedRowPosition(index: index, frame: geometry.frame(in: .named("x-feed-viewport")))
+                            } action: { position in
+                                guard model.source == .x, model.selectedXUserID == author else { return }
+                                scrollPositionStore.recordRow(post.id, index: position.index, source: .x)
+                                if let atTop = position.atTop { recordTop(atTop, for: .x) }
+                            }
+                            .onDisappear {
+                                if model.selectedXUserID == author { scrollPositionStore.removeRow(post.id, source: .x) }
+                            }
                             .alignmentGuide(.listRowSeparatorLeading) { _ in NewsCardView.xHorizontalInset }
                             .alignmentGuide(.listRowSeparatorTrailing) { dimensions in
                                 dimensions.width - NewsCardView.xHorizontalInset
@@ -1271,6 +1331,7 @@ struct NewsFeedView: View {
                                       model.errorMessage == nil else { return }
                                 // Finish the page request even when a fast swipe recycles its anchor row.
                                 await Task {
+                                    guard model.source == .x, model.selectedXUserID == author else { return }
                                     await model.loadMoreIfNeeded(current: post, thresholdPostID: post.id)
                                 }.value
                             }
@@ -1289,6 +1350,7 @@ struct NewsFeedView: View {
                     }
                     Color.clear.frame(height: 55).listRowSeparator(.hidden)
                 }
+                .coordinateSpace(name: "x-feed-viewport")
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
                 .accessibilityIdentifier("feed-list-x")
@@ -1299,18 +1361,31 @@ struct NewsFeedView: View {
                 .modifier(FeedChromeScrollModifier(
                     isActive: isActive,
                     isHidden: $isFeedChromeHidden,
-                    isAtTop: $isFeedAtTop,
                     onScrollActivityChange: { isScrolling in
+                        guard rootTabIsActive, model.source == .x, model.selectedXUserID == author else { return }
+                        let wasScrolling = model.isXTimelineScrolling
                         model.setXTimelineScrolling(isScrolling)
-                        if !isScrolling, isFeedAtTop, !model.pendingRealtimePosts.isEmpty {
-                            withAnimation(.easeOut(duration: 0.2)) { model.acceptPendingRealtimePosts() }
-                        }
+                        if wasScrolling && !isScrolling { acceptUpdatesAtTop(afterScrolling: true) }
                     }
                 ))
+                .id(author)
+                .onChange(of: author) { _, _ in
+                    if model.restoredXAnchor == nil { feedsAwayFromTop.remove(.x) }
+                    else { feedsAwayFromTop.insert(.x) }
+                }
+                .task(id: author) {
+                    // Let the new List register its row IDs before restoring the previous author.
+                    await Task.yield()
+                    guard !Task.isCancelled, model.selectedXUserID == author,
+                          let target = model.takeRestoredXAnchor(), posts.contains(where: { $0.id == target }) else { return }
+                    proxy.scrollTo(target, anchor: .top)
+                }
                 .onChange(of: isActive) { _, active in
                     if !active { model.setXTimelineScrolling(false) }
                 }
-                .onDisappear { model.setXTimelineScrolling(false) }
+                .onDisappear {
+                    if model.selectedXUserID == author { model.setXTimelineScrolling(false) }
+                }
                 .onChange(of: xTimelineScrollTarget) { _, target in
                     guard let target else { return }
                     xTimelineScrollTarget = nil
@@ -1322,6 +1397,7 @@ struct NewsFeedView: View {
                 .overlay(alignment: .top) {
                     if isActive, !model.pendingRealtimePosts.isEmpty {
                         xNewPostsPill {
+                            guard model.source == .x, model.selectedXUserID == author else { return }
                             model.acceptPendingRealtimePosts()
                             // Let the List register the new first row before scrolling to it.
                             xTimelineScrollTarget = model.posts.first?.id
@@ -1343,6 +1419,9 @@ struct NewsFeedView: View {
             List {
                 if let truthWidth, let first = posts.first {
                     truthTimelineHeader(handle: first.authorHandle, width: truthWidth)
+                        .onGeometryChange(for: Bool.self) { geometry in
+                            geometry.frame(in: .named("feed-viewport-\(source.rawValue)")).minY >= -8
+                        } action: { recordTop($0, for: source) }
                 }
                 ForEach(posts.indexedRows(), id: \.post.id) { index, post in
                     Group {
@@ -1358,10 +1437,12 @@ struct NewsFeedView: View {
                         }
                     }
                         .id(post.id)
-                        .onGeometryChange(for: Int?.self) { geometry in
-                            geometry.frame(in: .named("feed-viewport-\(source.rawValue)")).maxY > 0 ? index : nil
-                        } action: { index in
-                            scrollPositionStore.recordRow(post.id, index: index, source: source)
+                        .onGeometryChange(for: FeedRowPosition.self) { geometry in
+                            let frame = geometry.frame(in: .named("feed-viewport-\(source.rawValue)"))
+                            return FeedRowPosition(index: index, frame: frame, hasHeader: truthWidth != nil)
+                        } action: { position in
+                            scrollPositionStore.recordRow(post.id, index: position.index, source: source)
+                            if let atTop = position.atTop { recordTop(atTop, for: source) }
                         }
                         .onDisappear { scrollPositionStore.removeRow(post.id, source: source) }
                         .listRowInsets(EdgeInsets())
@@ -1406,8 +1487,7 @@ struct NewsFeedView: View {
             .accessibilityIdentifier("feed-list-\(source.rawValue)")
             .modifier(FeedChromeScrollModifier(
                 isActive: isActive,
-                isHidden: $isFeedChromeHidden,
-                isAtTop: $isFeedAtTop
+                isHidden: $isFeedChromeHidden
             ))
         }
     }
@@ -1599,12 +1679,15 @@ struct NewsFeedView: View {
                     }
                     .background(SourceScrollOffsetPreserver(source: source, store: scrollPositionStore))
                     .frame(maxWidth: .infinity)
+                    .onGeometryChange(for: Bool.self) { geometry in
+                        geometry.frame(in: .named("feed-viewport-\(source.rawValue)")).minY >= -8
+                    } action: { recordTop($0, for: source) }
                 }
+                .coordinateSpace(name: "feed-viewport-\(source.rawValue)")
                 .accessibilityIdentifier("feed-list-\(source.rawValue)")
                 .modifier(FeedChromeScrollModifier(
                     isActive: rootTabIsActive && source == model.source,
-                    isHidden: $isFeedChromeHidden,
-                    isAtTop: $isFeedAtTop
+                    isHidden: $isFeedChromeHidden
                 ))
 
             }
@@ -1659,7 +1742,8 @@ struct NewsFeedView: View {
     }
 
     private func xNewPostsPill(action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        let title = model.hasIncompleteXUpdateCount ? "查看最新帖子" : "\(model.pendingRealtimePosts.count) 条新帖"
+        return Button(action: action) {
             HStack(spacing: 9) {
                 Image(systemName: "arrow.up")
                     .font(.system(size: 15, weight: .bold))
@@ -1669,7 +1753,7 @@ struct NewsFeedView: View {
                             .overlay(Circle().stroke(Color.blue, lineWidth: 2))
                     }
                 }
-                Text(model.pendingRealtimePosts.count == 1 ? "1 条新帖" : "\(model.pendingRealtimePosts.count) 条新帖")
+                Text(title)
                     .font(.system(size: 13, weight: .semibold))
             }
             .foregroundStyle(.white)
@@ -1680,7 +1764,7 @@ struct NewsFeedView: View {
             .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(model.pendingRealtimePosts.count) 条新帖子，点按回到顶部")
+        .accessibilityLabel("\(title)，点按回到顶部")
     }
 
     private func openPost(_ post: Post) {
@@ -2812,6 +2896,13 @@ private final class FeedScrollPositionStore: ObservableObject {
 
     func removeRow(_ id: Int, source: FeedSource) { rowsBelowTop[source]?[id] = nil }
 
+    func currentAnchor(for source: FeedSource) -> Int? { firstVisibleRow(for: source) ?? anchors[source] }
+
+    func resetRows(for source: FeedSource) {
+        rowsBelowTop[source] = nil
+        anchors[source] = nil
+    }
+
     func anchorToRestore(for source: FeedSource) -> Int? {
         // The mounted list can retain both its first row and its exact offset.
         guard let anchor = anchors[source], firstVisibleRow(for: source) != anchor else { return nil }
@@ -2936,7 +3027,6 @@ private extension UIView {
 private struct FeedChromeScrollModifier: ViewModifier {
     let isActive: Bool
     @Binding var isHidden: Bool
-    @Binding var isAtTop: Bool
     var onScrollActivityChange: ((Bool) -> Void)? = nil
     @State private var tracking = FeedScrollTracking()
 
@@ -2947,17 +3037,13 @@ private struct FeedChromeScrollModifier: ViewModifier {
                 .onScrollPhaseChange { _, phase in
                     guard isActive else { return }
                     tracking.isScrollActive = phase.isScrolling
-                    onScrollActivityChange?(phase.isScrolling)
+                    if phase == .interacting || !phase.isScrolling { onScrollActivityChange?(phase.isScrolling) }
                     if !phase.isScrolling { resetDirectionTracking() }
                 }
                 .onScrollGeometryChange(for: CGFloat.self) { geometry in
                     geometry.contentOffset.y + geometry.contentInsets.top
                 } action: { oldOffset, newOffset in
                     guard isActive else { return }
-                    let nextIsAtTop = newOffset <= 8
-                    if isAtTop != nextIsAtTop {
-                        isAtTop = nextIsAtTop
-                    }
                     handleOffsetChange(from: oldOffset, to: newOffset)
                 }
         } else {
@@ -2972,10 +3058,14 @@ private struct FeedChromeScrollModifier: ViewModifier {
                 guard abs(value.translation.height) > abs(value.translation.width) else { return }
                 let translation = value.translation.height
                 defer { tracking.lastGestureTranslation = translation }
-                guard let previous = tracking.lastGestureTranslation else { return }
+                guard let previous = tracking.lastGestureTranslation else {
+                    onScrollActivityChange?(true)
+                    return
+                }
                 handleDirectionalDelta(previous - translation)
             }
             .onEnded { _ in
+                if tracking.lastGestureTranslation != nil { onScrollActivityChange?(false) }
                 tracking.lastGestureTranslation = nil
                 resetDirectionTracking()
             }
@@ -3009,7 +3099,6 @@ private struct FeedChromeScrollModifier: ViewModifier {
 
         switch nextDirection {
         case .towardOlder where tracking.directionalTravel >= 28:
-            if isAtTop { isAtTop = false }
             setHidden(true)
             tracking.directionalTravel = 0
         case .towardNewer where tracking.directionalTravel >= 10:
