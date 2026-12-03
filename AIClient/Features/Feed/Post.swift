@@ -1095,7 +1095,7 @@ struct Post: Codable, Identifiable, Hashable {
     }
     var truthOriginalBody: String? { htmlText(content) ?? clean(text) ?? clean(summary) }
     var truthChineseContent: String? { htmlText(contentZH) }
-    var truthPublicationDate: Date? {
+    var articlePublicationDate: Date? {
         guard let articlePostAt else { return nil }
         let fractional = Date.ISO8601FormatStyle(timeZoneSeparator: .colon, includingFractionalSeconds: true)
         let standard = Date.ISO8601FormatStyle(timeZoneSeparator: .colon)

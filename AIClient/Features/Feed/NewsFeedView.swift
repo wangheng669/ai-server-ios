@@ -155,6 +155,16 @@ private struct FeedEntityChoice: Identifiable, Equatable {
 }
 
 struct NewsFeedView: View {
+    private struct XTopicRefreshKey: Equatable {
+        let author: String?
+        let newestPost: Int?
+    }
+
+    private struct XTimelineIdentity: Hashable {
+        let author: String?
+        let topic: Int?
+    }
+
     @StateObject private var model: NewsFeedViewModel
     @StateObject private var weiboFollowingModel = WeiboFollowingFeedModel()
     @State private var searchedXAuthor: XAuthorDestination?
@@ -173,6 +183,11 @@ struct NewsFeedView: View {
     @State private var isSourceSelectorExpanded = false
     @State private var isYouTubePersonSelectorExpanded = false
     @State private var isFeedEntitySelectorExpanded = false
+    @State private var isXTopicSelectorExpanded = false
+    @State private var hasOpenedXTopics = false
+    @State private var xTopics = XFeedTopicStore()
+    @State private var xExpandedTopicGroups: Set<Int> = []
+    @State private var xAllPostsReturnAnchor: Int?
     @State private var feedEntitySearch = ""
     @FocusState private var feedEntitySearchIsFocused: Bool
     @Environment(\.scenePhase) private var scenePhase
@@ -196,7 +211,8 @@ struct NewsFeedView: View {
             ZStack(alignment: .bottomTrailing) {
                 content
 
-                if isSourceSelectorExpanded || isYouTubePersonSelectorExpanded || isFeedEntitySelectorExpanded {
+                if isSourceSelectorExpanded || isYouTubePersonSelectorExpanded
+                    || isFeedEntitySelectorExpanded || isXTopicSelectorExpanded {
                     Color.black.opacity(0.045)
                         .ignoresSafeArea()
                         .contentShape(Rectangle())
@@ -210,6 +226,9 @@ struct NewsFeedView: View {
 
                 HStack(alignment: .bottom, spacing: 8) {
                     if !isSourceSelectorExpanded {
+                        if model.source == .x {
+                            xTopicSelector
+                        }
                         if model.source == .youtube {
                             youtubePersonSelector
                                 .transition(userSelectorTransition)
@@ -220,6 +239,13 @@ struct NewsFeedView: View {
                     }
                     sourceSelector
                 }
+                    .overlay(alignment: .bottomTrailing) {
+                        if isXTopicSelectorExpanded, model.source == .x {
+                            xTopicMenu
+                                .alignmentGuide(.bottom) { $0[.bottom] + 52 }
+                                .transition(.scale(scale: 0.94, anchor: .bottomTrailing).combined(with: .opacity))
+                        }
+                    }
                     .padding(.trailing, 8)
                     .padding(
                         .bottom,
@@ -279,6 +305,21 @@ struct NewsFeedView: View {
         .onChange(of: isFeedEntitySelectorExpanded) { _, expanded in
             if !expanded { feedEntitySearchIsFocused = false }
         }
+        .onChange(of: model.selectedXUserID) { _, _ in
+            xTopics.selection = nil
+            xAllPostsReturnAnchor = nil
+            xExpandedTopicGroups = []
+        }
+        .task(id: xTopicRefreshKey, priority: .utility) {
+            guard let request = xTopicRefreshKey else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(350))
+                while !Task.isCancelled {
+                    await refreshXTopics(author: request.author)
+                    try await Task.sleep(for: .seconds(90))
+                }
+            } catch {}
+        }
         .task(id: rootTabIsActive && model.source == .xueqiu) {
             guard rootTabIsActive, model.source == .xueqiu else { return }
             await model.loadXueqiuDirectory()
@@ -327,6 +368,83 @@ struct NewsFeedView: View {
         }
     }
 
+    private var visibleXTopic: XFeedTopic? {
+        xTopics.matches(author: model.selectedXUserID) ? xTopics.selectedTopic : nil
+    }
+
+    private var xTopicRefreshKey: XTopicRefreshKey? {
+        guard hasOpenedXTopics, rootTabIsActive, scenePhase == .active, model.source == .x else { return nil }
+        return XTopicRefreshKey(
+            author: model.selectedXUserID,
+            newestPost: model.pendingRealtimePosts.first?.id ?? model.posts.first?.id
+        )
+    }
+
+    private func refreshXTopics(author: String?, full: Bool = false) async {
+        await xTopics.refresh(author: author, full: full) { cursor, userID in
+            guard model.source == .x, model.selectedXUserID == author else { throw CancellationError() }
+            return try await model.fetchXTopicPage(after: cursor, userID: userID)
+        }
+    }
+
+    private var xTopicSelector: some View {
+        let activeTopic = visibleXTopic
+        return Button {
+            let willOpen = !isXTopicSelectorExpanded
+            closeSelectors()
+            if willOpen {
+                hasOpenedXTopics = true
+                withAnimation(reduceMotion ? nil : .smooth(duration: 0.20)) {
+                    isXTopicSelectorExpanded = true
+                }
+            }
+        } label: {
+            Label("话题", systemImage: "square.3.layers.3d")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(activeTopic != nil ? InvestmentDesign.accent : Color.primary)
+                .padding(.horizontal, 12)
+                .frame(height: 44)
+                .background(Color(uiColor: .systemBackground), in: Capsule())
+                .overlay {
+                    if activeTopic != nil || isXTopicSelectorExpanded {
+                        Capsule().fill(InvestmentDesign.accent.opacity(0.10)).allowsHitTesting(false)
+                    }
+                    Capsule().strokeBorder(InvestmentDesign.divider.opacity(0.9), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+                .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(activeTopic?.title ?? "全部帖子")
+        .accessibilityIdentifier("feed-x-topic-selector")
+    }
+
+    private var xTopicMenu: some View {
+        let author = model.selectedXUserID
+        let current = xTopics.matches(author: author)
+        return XFeedTopicMenu(
+            topics: current ? xTopics.topics : [],
+            selection: visibleXTopic?.id,
+            isReady: current && xTopics.isReady,
+            error: current ? xTopics.error : nil,
+            select: selectXTopic,
+            retry: { Task { await refreshXTopics(author: author, full: true) } }
+        )
+    }
+
+    private func selectXTopic(_ id: Int?) {
+        closeSelectors()
+        let previous = visibleXTopic?.id
+        guard previous != id else { return }
+        if previous == nil {
+            xAllPostsReturnAnchor = feedsAwayFromTop.contains(.x) ? scrollPositionStore.currentAnchor(for: .x) : nil
+        }
+        model.setXTimelineScrolling(false)
+        xExpandedTopicGroups = []
+        xTopics.selection = id
+    }
+
     private var sourceSelector: some View {
         VStack(alignment: .trailing, spacing: 8) {
             if isSourceSelectorExpanded {
@@ -339,6 +457,7 @@ struct NewsFeedView: View {
                 withAnimation(.smooth(duration: 0.22)) {
                     isYouTubePersonSelectorExpanded = false
                     isFeedEntitySelectorExpanded = false
+                    isXTopicSelectorExpanded = false
                     feedEntitySearch = ""
                     isSourceSelectorExpanded.toggle()
                 }
@@ -600,6 +719,7 @@ struct NewsFeedView: View {
             withAnimation(.smooth(duration: 0.22)) {
                 isSourceSelectorExpanded = false
                 isYouTubePersonSelectorExpanded = false
+                isXTopicSelectorExpanded = false
                 isFeedEntitySelectorExpanded.toggle()
                 if !isFeedEntitySelectorExpanded { feedEntitySearch = "" }
             }
@@ -992,12 +1112,14 @@ struct NewsFeedView: View {
 
     private func closeSelectors() {
         guard isSourceSelectorExpanded || isYouTubePersonSelectorExpanded
-                || isFeedEntitySelectorExpanded || !feedEntitySearch.isEmpty || feedEntitySearchIsFocused else { return }
+                || isFeedEntitySelectorExpanded || isXTopicSelectorExpanded
+                || !feedEntitySearch.isEmpty || feedEntitySearchIsFocused else { return }
         feedEntitySearchIsFocused = false
         withAnimation(.smooth(duration: 0.20)) {
             isSourceSelectorExpanded = false
             isYouTubePersonSelectorExpanded = false
             isFeedEntitySelectorExpanded = false
+            isXTopicSelectorExpanded = false
             feedEntitySearch = ""
         }
     }
@@ -1090,13 +1212,14 @@ struct NewsFeedView: View {
             let posts = model.posts(for: source)
             let hasSelectedFeed = (source == .rss && model.selectedRSSFeedID != nil)
                 || (source == .wechat && model.selectedWeChatFeedID != nil)
-            let showsFeedList = !posts.isEmpty || hasSelectedFeed
+            let xTopic = source == .x ? visibleXTopic : nil
+            let showsFeedList = !posts.isEmpty || hasSelectedFeed || xTopic != nil
             VStack(spacing: 0) {
                 if source == .flash { flashFeedHeader }
                 ZStack {
                     Group {
                         if source == .x {
-                            xTimelineList(posts)
+                            xTimelineList(posts, topic: xTopic)
                         } else if source == .truth {
                             GeometryReader { geometry in
                                 virtualizedFeedList(
@@ -1248,7 +1371,7 @@ struct NewsFeedView: View {
 
     private var canAcceptAtTop: Bool {
         isFeedVisible && scenePhase == .active && !feedsAwayFromTop.contains(model.source)
-            && !model.pendingRealtimePosts.isEmpty
+            && !model.pendingRealtimePosts.isEmpty && (model.source != .x || visibleXTopic == nil)
     }
 
     private var automaticUpdateSource: FeedSource? {
@@ -1273,12 +1396,21 @@ struct NewsFeedView: View {
         }
     }
 
-    private func xTimelineList(_ posts: [Post]) -> some View {
+    private func xTimelineList(_ unfilteredPosts: [Post], topic: XFeedTopic?) -> some View {
         let isActive = rootTabIsActive && model.source == .x
         let author = model.selectedXUserID
+        let isFiltered = topic != nil
+        let identity = XTimelineIdentity(author: author, topic: topic?.id)
+        let relatedCounts = Dictionary(uniqueKeysWithValues: (topic?.groups ?? []).compactMap { group in
+            group.count > 1 ? group.first.map { ($0.id, group.count - 1) } : nil
+        })
+        let posts = topic?.groups.flatMap { group -> [Post] in
+            guard let first = group.first else { return [] }
+            return xExpandedTopicGroups.contains(first.id) ? group : [first]
+        } ?? unfilteredPosts
         let lookahead = min(6, posts.count / 2)
         let paginationPostID = posts.dropLast(lookahead).last?.id
-        let nextPage = isActive && model.canLoadMore && !model.isLoading && !model.isSwitchingSource
+        let nextPage = !isFiltered && isActive && model.canLoadMore && !model.isLoading && !model.isSwitchingSource
             ? model.xTimelineNextPage
             : nil
         return GeometryReader { geometry in
@@ -1288,10 +1420,7 @@ struct NewsFeedView: View {
                     ForEach(posts.indexedRows(), id: \.post.id) { index, post in
                         let isPaginationRow = post.id == paginationPostID || index == posts.count - 1
                         let displayed = model.postForDisplay(post)
-                        NewsCardView(post: displayed, onOpen: {
-                            openPost(model.postForDisplay(post, includePending: true))
-                        }, xTimelineWidth: cardWidth)
-                            .equatable()
+                        xTimelineCard(post: post, displayed: displayed, width: cardWidth, relatedCount: relatedCounts[post.id])
                             .background {
                                 if isActive {
                                     XFeedDeviceTranslations(model: model, post: post, displayed: displayed)
@@ -1302,12 +1431,14 @@ struct NewsFeedView: View {
                             .onGeometryChange(for: FeedRowPosition.self) { geometry in
                                 FeedRowPosition(index: index, frame: geometry.frame(in: .named("x-feed-viewport")))
                             } action: { position in
-                                guard model.source == .x, model.selectedXUserID == author else { return }
+                                guard !isFiltered, model.source == .x, model.selectedXUserID == author else { return }
                                 scrollPositionStore.recordRow(post.id, index: position.index, source: .x)
                                 if let atTop = position.atTop { recordTop(atTop, for: .x) }
                             }
                             .onDisappear {
-                                if model.selectedXUserID == author { scrollPositionStore.removeRow(post.id, source: .x) }
+                                if !isFiltered, model.selectedXUserID == author {
+                                    scrollPositionStore.removeRow(post.id, source: .x)
+                                }
                             }
                             .alignmentGuide(.listRowSeparatorLeading) { _ in NewsCardView.xHorizontalInset }
                             .alignmentGuide(.listRowSeparatorTrailing) { dimensions in
@@ -1336,12 +1467,12 @@ struct NewsFeedView: View {
                                 }.value
                             }
                     }
-                    if isActive, model.isLoadingMore {
+                    if !isFiltered, isActive, model.isLoadingMore {
                         ProgressView()
                             .frame(maxWidth: .infinity)
                             .listRowSeparator(.hidden)
                     }
-                    if isActive, model.errorMessage != nil {
+                    if !isFiltered, isActive, model.errorMessage != nil {
                         Button("加载失败，点按重试") {
                             Task { await model.retryFailedPage() }
                         }
@@ -1356,7 +1487,8 @@ struct NewsFeedView: View {
                 .accessibilityIdentifier("feed-list-x")
                 .refreshable {
                     guard isActive else { return }
-                    await model.refresh()
+                    if isFiltered { await refreshXTopics(author: author, full: true) }
+                    else { await model.refresh() }
                 }
                 .modifier(FeedChromeScrollModifier(
                     isActive: isActive,
@@ -1368,16 +1500,17 @@ struct NewsFeedView: View {
                         if wasScrolling && !isScrolling { acceptUpdatesAtTop(afterScrolling: true) }
                     }
                 ))
-                .id(author)
+                .id(identity)
                 .onChange(of: author) { _, _ in
                     if model.restoredXAnchor == nil { feedsAwayFromTop.remove(.x) }
                     else { feedsAwayFromTop.insert(.x) }
                 }
-                .task(id: author) {
-                    // Let the new List register its row IDs before restoring the previous author.
+                .task(id: identity) {
                     await Task.yield()
-                    guard !Task.isCancelled, model.selectedXUserID == author,
-                          let target = model.takeRestoredXAnchor(), posts.contains(where: { $0.id == target }) else { return }
+                    guard !Task.isCancelled, !isFiltered, model.selectedXUserID == author else { return }
+                    let target = xAllPostsReturnAnchor ?? model.takeRestoredXAnchor()
+                    xAllPostsReturnAnchor = nil
+                    guard let target, posts.contains(where: { $0.id == target }) else { return }
                     proxy.scrollTo(target, anchor: .top)
                 }
                 .onChange(of: isActive) { _, active in
@@ -1389,13 +1522,13 @@ struct NewsFeedView: View {
                 .onChange(of: xTimelineScrollTarget) { _, target in
                     guard let target else { return }
                     xTimelineScrollTarget = nil
-                    guard isActive, posts.first?.id == target else { return }
+                    guard !isFiltered, isActive, posts.first?.id == target else { return }
                     withAnimation(reduceMotion ? nil : .snappy(duration: 0.35)) {
                         proxy.scrollTo(target, anchor: .top)
                     }
                 }
                 .overlay(alignment: .top) {
-                    if isActive, !model.pendingRealtimePosts.isEmpty {
+                    if !isFiltered, isActive, !model.pendingRealtimePosts.isEmpty {
                         xNewPostsPill {
                             guard model.source == .x, model.selectedXUserID == author else { return }
                             model.acceptPendingRealtimePosts()
@@ -1407,6 +1540,35 @@ struct NewsFeedView: View {
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func xTimelineCard(post: Post, displayed: Post, width: CGFloat, relatedCount: Int?) -> some View {
+        let card = NewsCardView(post: displayed, onOpen: {
+            openPost(model.postForDisplay(post, includePending: true))
+        }, xTimelineWidth: width).equatable()
+        if let relatedCount {
+            VStack(alignment: .leading, spacing: 0) {
+                card
+                Button {
+                    if xExpandedTopicGroups.contains(post.id) { xExpandedTopicGroups.remove(post.id) }
+                    else { xExpandedTopicGroups.insert(post.id) }
+                } label: {
+                    Label(
+                        xExpandedTopicGroups.contains(post.id) ? "收起相关帖" : "另有 \(relatedCount) 条相关帖",
+                        systemImage: xExpandedTopicGroups.contains(post.id) ? "chevron.up" : "chevron.down"
+                    )
+                    .font(.footnote)
+                    .foregroundStyle(InvestmentDesign.accent)
+                    .frame(minHeight: 36)
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, NewsCardView.xHorizontalInset)
+                .padding(.bottom, 4)
+            }
+        } else {
+            card
         }
     }
 
@@ -1428,8 +1590,8 @@ struct NewsFeedView: View {
                         if let truthWidth {
                             truthTimelineCell(
                                 post: post,
-                                date: post.truthPublicationDate,
-                                previousDate: index > 0 ? posts[index - 1].truthPublicationDate : nil,
+                                date: post.articlePublicationDate,
+                                previousDate: index > 0 ? posts[index - 1].articlePublicationDate : nil,
                                 width: truthWidth
                             )
                         } else {

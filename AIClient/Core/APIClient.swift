@@ -285,6 +285,14 @@ struct APIClient {
 
     static let weChatFeedIDs = [57, 2373, 19]
 
+    func fetchXTopicPage(after cursor: Int?, userID: String?) async throws -> XTopicPage {
+        var query = Self.regularPostQueryItems(page: 1, limit: 100, source: .x, xUserID: userID)
+        query.append(.init(name: "use_cursor", value: "1"))
+        if let cursor { query.append(.init(name: "cursor", value: String(cursor))) }
+        let url = baseURL.appending(path: "api/ios/v1/post/list").appending(queryItems: query)
+        return try await get(url, cachePolicy: .reloadIgnoringLocalCacheData)
+    }
+
     private func fetchRegularPosts(
         page: Int,
         limit: Int,

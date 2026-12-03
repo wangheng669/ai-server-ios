@@ -1635,6 +1635,10 @@ final class NewsFeedViewModel: ObservableObject {
         enqueueNewXTimelinePosts(latest, previousHead: previousHead, previousPending: previousPending)
     }
 
+    func fetchXTopicPage(after cursor: Int?, userID: String?) async throws -> XTopicPage {
+        try await APIClient(baseURL: serverURL).fetchXTopicPage(after: cursor, userID: userID)
+    }
+
     private func enqueueNewXTimelinePosts(_ latest: [Post], previousHead: Int?, previousPending: Set<Int>) {
         var ids = Set<Int>()
         let firstPage = latest.filter { ids.insert($0.id).inserted }
