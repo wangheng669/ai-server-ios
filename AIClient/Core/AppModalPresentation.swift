@@ -6,6 +6,10 @@ enum AppModalMotion {
     static var animation: Animation { .easeOut(duration: UIAccessibility.isReduceMotionEnabled ? 0.12 : duration) }
 }
 
+enum AppModalTransition {
+    case slide, fade
+}
+
 extension EnvironmentValues {
     @Entry var dismissAppModal: (() -> Void)?
 }
@@ -31,10 +35,11 @@ extension View {
 
     func appFullScreenCover<Item: Identifiable, Sheet: View>(
         item: Binding<Item?>,
+        transition: AppModalTransition = .slide,
         onDismiss: (() -> Void)? = nil,
         @ViewBuilder content: @escaping (Item) -> Sheet
     ) -> some View {
-        appModal(item: item, fullscreen: true, onDismiss: onDismiss, content: content)
+        appModal(item: item, fullscreen: true, transition: transition, onDismiss: onDismiss, content: content)
     }
 
     func appFullScreenCover<Sheet: View>(
@@ -49,11 +54,13 @@ extension View {
         item: Binding<Item?>,
         fullscreen: Bool,
         abovePresentedContent: Bool = false,
+        transition: AppModalTransition = .slide,
         onDismiss: (() -> Void)? = nil,
         @ViewBuilder content: @escaping (Item) -> Sheet
     ) -> some View {
         modifier(AppModalModifier(selection: item, dismissedSelection: nil, fullscreen: fullscreen,
                                   abovePresentedContent: abovePresentedContent,
+                                  transition: transition,
                                   onDismiss: onDismiss, identity: { $0.map { AnyHashable($0.id) } }) {
             $0.map(content)
         })
@@ -81,6 +88,7 @@ private struct AppModalModifier<Selection, Sheet: View>: ViewModifier {
     let dismissedSelection: Selection
     let fullscreen: Bool
     var abovePresentedContent = false
+    var transition: AppModalTransition = .slide
     var initialContentHeight: CGFloat? = nil
     let onDismiss: (() -> Void)?
     let identity: (Selection) -> AnyHashable?
@@ -95,6 +103,7 @@ private struct AppModalModifier<Selection, Sheet: View>: ViewModifier {
             },
             fullscreen: fullscreen,
             abovePresentedContent: abovePresentedContent,
+            transition: transition,
             initialContentHeight: initialContentHeight,
             content: presentation(selection),
             onDismiss: { closedIdentity, clearsSelection in
@@ -110,6 +119,7 @@ private struct AppModalPresenter<Sheet: View>: UIViewControllerRepresentable {
     let isCurrentSelection: () -> Bool
     let fullscreen: Bool
     let abovePresentedContent: Bool
+    let transition: AppModalTransition
     let initialContentHeight: CGFloat?
     let content: Sheet?
     let onDismiss: (AnyHashable, Bool) -> Void
@@ -127,6 +137,7 @@ private struct AppModalPresenter<Sheet: View>: UIViewControllerRepresentable {
         let coordinator = context.coordinator
         coordinator.fullscreen = fullscreen
         coordinator.abovePresentedContent = abovePresentedContent
+        coordinator.transition = transition
         coordinator.initialContentHeight = initialContentHeight
         if let content, let identity {
             coordinator.content = PresentedContent(
@@ -237,6 +248,7 @@ private struct AppModalPresenter<Sheet: View>: UIViewControllerRepresentable {
         var content: PresentedContent?
         var fullscreen = false
         var abovePresentedContent = false
+        var transition: AppModalTransition = .slide
         var initialContentHeight: CGFloat?
         private var options = AppModalOptions()
         private var allowsCompactReading: Bool?
@@ -471,18 +483,24 @@ private struct AppModalPresenter<Sheet: View>: UIViewControllerRepresentable {
         }
 
         func animationController(forPresented presented: UIViewController, presenting: UIViewController, source: UIViewController) -> UIViewControllerAnimatedTransitioning? {
-            AppModalAnimator(presenting: true)
+            AppModalAnimator(presenting: true, transition: transition)
         }
         func animationController(forDismissed dismissed: UIViewController) -> UIViewControllerAnimatedTransitioning? {
-            AppModalAnimator(presenting: false)
+            AppModalAnimator(presenting: false, transition: transition)
         }
     }
 }
 
 private final class AppModalAnimator: NSObject, UIViewControllerAnimatedTransitioning {
-    let presenting: Bool
+    private let presenting: Bool
+    private let transition: AppModalTransition
     private var animator: UIViewPropertyAnimator?
-    init(presenting: Bool) { self.presenting = presenting }
+
+    init(presenting: Bool, transition: AppModalTransition) {
+        self.presenting = presenting
+        self.transition = transition
+    }
+
     func transitionDuration(using context: UIViewControllerContextTransitioning?) -> TimeInterval {
         UIAccessibility.isReduceMotionEnabled ? 0.12 : AppModalMotion.duration
     }
@@ -503,13 +521,13 @@ private final class AppModalAnimator: NSObject, UIViewControllerAnimatedTransiti
             if let controller = context.viewController(forKey: .to) { view.frame = context.finalFrame(for: controller) }
             context.containerView.addSubview(view)
         }
-        let reducedMotion = UIAccessibility.isReduceMotionEnabled
+        let usesFade = transition == .fade || UIAccessibility.isReduceMotionEnabled
         let offset = CGAffineTransform(translationX: 0, y: view.bounds.height)
         if presenting {
-            if reducedMotion { view.alpha = 0 } else { view.transform = offset }
+            if usesFade { view.alpha = 0 } else { view.transform = offset }
         }
         let animator = UIViewPropertyAnimator(duration: transitionDuration(using: context), curve: .easeOut) {
-            if reducedMotion { view.alpha = self.presenting ? 1 : 0 }
+            if usesFade { view.alpha = self.presenting ? 1 : 0 }
             else { view.transform = self.presenting ? .identity : offset }
         }
         animator.addCompletion { _ in
