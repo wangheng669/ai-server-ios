@@ -64,11 +64,10 @@ struct CompanyNewsPicker: View {
                 .accessibilityAddTraits(.isHeader)
 
             if let companies, !companies.isEmpty {
-                ViewThatFits(in: .vertical) {
-                    options(companies).fixedSize(horizontal: false, vertical: true)
-                    ScrollView { options(companies) }
+                ScrollView {
+                    options(companies)
                 }
-                .frame(maxHeight: 276)
+                .frame(height: CGFloat(min(companies.count, 6) * 46 - 2))
             } else if let error {
                 Button(action: retry) {
                     Label(error + "，点按重试", systemImage: "arrow.clockwise")
