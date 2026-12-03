@@ -1314,7 +1314,7 @@ struct PostDetailView: View {
                         .font(.callout.weight(.medium))
                     }
 
-                    if let time = post.truthPublicationDate.map({
+                    if let time = post.articlePublicationDate.map({
                         $0.formatted(.dateTime.year().month().day().hour().minute().locale(Locale(identifier: "zh_CN")))
                     }) ?? post.formattedTime {
                         Text(time)
