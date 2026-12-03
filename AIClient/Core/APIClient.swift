@@ -285,12 +285,19 @@ struct APIClient {
 
     static let weChatFeedIDs = [57, 2373, 19]
 
-    func fetchXTopicPage(after cursor: Int?, userID: String?) async throws -> XTopicPage {
-        var query = Self.regularPostQueryItems(page: 1, limit: 100, source: .x, xUserID: userID)
-        query.append(.init(name: "use_cursor", value: "1"))
-        if let cursor { query.append(.init(name: "cursor", value: String(cursor))) }
-        let url = baseURL.appending(path: "api/ios/v1/post/list").appending(queryItems: query)
-        return try await get(url, cachePolicy: .reloadIgnoringLocalCacheData)
+    func fetchXTopics(userID: String?) async throws -> XFeedTopicCatalog {
+        var url = baseURL.appending(path: "api/ios/v1/x/topics")
+        if let userID {
+            url = url.appending(queryItems: [.init(name: "x_user_id", value: userID)])
+        }
+        return try await get(url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+    }
+
+    func fetchXTopicPosts(topicID: Int, userID: String?) async throws -> XFeedTopicPosts {
+        var query = [URLQueryItem(name: "topic_id", value: String(topicID))]
+        if let userID { query.append(.init(name: "x_user_id", value: userID)) }
+        let url = baseURL.appending(path: "api/ios/v1/x/topics/posts").appending(queryItems: query)
+        return try await get(url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
     }
 
     private func fetchRegularPosts(

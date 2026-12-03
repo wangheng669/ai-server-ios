@@ -184,7 +184,6 @@ struct NewsFeedView: View {
     @State private var isYouTubePersonSelectorExpanded = false
     @State private var isFeedEntitySelectorExpanded = false
     @State private var isXTopicSelectorExpanded = false
-    @State private var hasOpenedXTopics = false
     @State private var xTopics = XFeedTopicStore()
     @State private var xExpandedTopicGroups: Set<Int> = []
     @State private var xAllPostsReturnAnchor: Int?
@@ -302,7 +301,7 @@ struct NewsFeedView: View {
             if !expanded { feedEntitySearchIsFocused = false }
         }
         .onChange(of: model.selectedXUserID) { _, _ in
-            xTopics.selection = nil
+            xTopics.select(nil)
             xAllPostsReturnAnchor = nil
             xExpandedTopicGroups = []
         }
@@ -312,9 +311,16 @@ struct NewsFeedView: View {
                 try await Task.sleep(for: .milliseconds(350))
                 while !Task.isCancelled {
                     await refreshXTopics(author: request.author)
-                    try await Task.sleep(for: .seconds(90))
+                    if let topic = visibleXTopic, xTopics.groups != nil || xTopics.postsError != nil {
+                        await loadXTopicPosts(topic.id, author: request.author)
+                    }
+                    try await Task.sleep(for: .seconds(60))
                 }
             } catch {}
+        }
+        .task(id: xTopicSelectionKey, priority: .userInitiated) {
+            guard let request = xTopicSelectionKey, let topicID = request.topic else { return }
+            await loadXTopicPosts(topicID, author: request.author)
         }
         .task(id: rootTabIsActive && model.source == .xueqiu) {
             guard rootTabIsActive, model.source == .xueqiu else { return }
@@ -369,17 +375,29 @@ struct NewsFeedView: View {
     }
 
     private var xTopicRefreshKey: XTopicRefreshKey? {
-        guard hasOpenedXTopics, rootTabIsActive, scenePhase == .active, model.source == .x else { return nil }
+        guard rootTabIsActive, scenePhase == .active, model.source == .x else { return nil }
         return XTopicRefreshKey(
             author: model.selectedXUserID,
             newestPost: model.pendingRealtimePosts.first?.id ?? model.posts.first?.id
         )
     }
 
-    private func refreshXTopics(author: String?, full: Bool = false) async {
-        await xTopics.refresh(author: author, full: full) { cursor, userID in
-            guard model.source == .x, model.selectedXUserID == author else { throw CancellationError() }
-            return try await model.fetchXTopicPage(after: cursor, userID: userID)
+    private var xTopicSelectionKey: XTimelineIdentity? {
+        guard let scope = xTopicRefreshKey, let topic = visibleXTopic else { return nil }
+        return XTimelineIdentity(author: scope.author, topic: topic.id)
+    }
+
+    private func refreshXTopics(author: String?) async {
+        guard model.source == .x, model.selectedXUserID == author else { return }
+        await xTopics.refresh(author: author) {
+            try await model.fetchXTopics(userID: author)
+        }
+    }
+
+    private func loadXTopicPosts(_ topicID: Int, author: String?) async {
+        guard model.source == .x, model.selectedXUserID == author else { return }
+        await xTopics.loadPosts(author: author, topicID: topicID) {
+            try await model.fetchXTopicPosts(topicID: topicID, userID: author)
         }
     }
 
@@ -389,7 +407,6 @@ struct NewsFeedView: View {
             let willOpen = !isXTopicSelectorExpanded
             closeSelectors()
             if willOpen {
-                hasOpenedXTopics = true
                 withAnimation(reduceMotion ? nil : .smooth(duration: 0.20)) {
                     isXTopicSelectorExpanded = true
                 }
@@ -425,20 +442,20 @@ struct NewsFeedView: View {
             isReady: current && xTopics.isReady,
             error: current ? xTopics.error : nil,
             select: selectXTopic,
-            retry: { Task { await refreshXTopics(author: author, full: true) } }
+            retry: { Task { await refreshXTopics(author: author) } }
         )
     }
 
-    private func selectXTopic(_ id: Int?) {
+    private func selectXTopic(_ topic: XFeedTopic?) {
         closeSelectors()
         let previous = visibleXTopic?.id
-        guard previous != id else { return }
+        guard previous != topic?.id else { return }
         if previous == nil {
             xAllPostsReturnAnchor = feedsAwayFromTop.contains(.x) ? scrollPositionStore.currentAnchor(for: .x) : nil
         }
         model.setXTimelineScrolling(false)
         xExpandedTopicGroups = []
-        xTopics.selection = id
+        xTopics.select(topic)
     }
 
     private var sourceSelector: some View {
@@ -1397,13 +1414,14 @@ struct NewsFeedView: View {
         let author = model.selectedXUserID
         let isFiltered = topic != nil
         let identity = XTimelineIdentity(author: author, topic: topic?.id)
-        let relatedCounts = Dictionary(uniqueKeysWithValues: (topic?.groups ?? []).compactMap { group in
+        let groups = isFiltered ? xTopics.groups ?? [] : []
+        let relatedCounts = Dictionary(uniqueKeysWithValues: groups.compactMap { group in
             group.count > 1 ? group.first.map { ($0.id, group.count - 1) } : nil
         })
-        let posts = topic?.groups.flatMap { group -> [Post] in
+        let posts = isFiltered ? groups.flatMap { group -> [Post] in
             guard let first = group.first else { return [] }
             return xExpandedTopicGroups.contains(first.id) ? group : [first]
-        } ?? unfilteredPosts
+        } : unfilteredPosts
         let lookahead = min(6, posts.count / 2)
         let paginationPostID = posts.dropLast(lookahead).last?.id
         let nextPage = !isFiltered && isActive && model.canLoadMore && !model.isLoading && !model.isSwitchingSource
@@ -1413,6 +1431,24 @@ struct NewsFeedView: View {
             let cardWidth = max(1, geometry.size.width - NewsCardView.xHorizontalInset * 2)
             ScrollViewReader { proxy in
                 List {
+                    if let topic, let error = xTopics.postsError {
+                        Button(error + "，点按重试") {
+                            Task { await loadXTopicPosts(topic.id, author: author) }
+                        }
+                        .listRowSeparator(.hidden)
+                    } else if isFiltered, groups.isEmpty {
+                        if xTopics.groups == nil {
+                            ProgressView()
+                                .frame(maxWidth: .infinity)
+                                .accessibilityLabel("正在载入话题帖子")
+                                .listRowSeparator(.hidden)
+                        } else {
+                            Text("该话题暂无帖子")
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity)
+                                .listRowSeparator(.hidden)
+                        }
+                    }
                     ForEach(posts.indexedRows(), id: \.post.id) { index, post in
                         let isPaginationRow = post.id == paginationPostID || index == posts.count - 1
                         let displayed = model.postForDisplay(post)
@@ -1483,7 +1519,7 @@ struct NewsFeedView: View {
                 .accessibilityIdentifier("feed-list-x")
                 .refreshable {
                     guard isActive else { return }
-                    if isFiltered { await refreshXTopics(author: author, full: true) }
+                    if let topic { await loadXTopicPosts(topic.id, author: author) }
                     else { await model.refresh() }
                 }
                 .modifier(FeedChromeScrollModifier(

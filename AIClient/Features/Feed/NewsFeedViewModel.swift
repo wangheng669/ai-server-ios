@@ -1635,8 +1635,12 @@ final class NewsFeedViewModel: ObservableObject {
         enqueueNewXTimelinePosts(latest, previousHead: previousHead, previousPending: previousPending)
     }
 
-    func fetchXTopicPage(after cursor: Int?, userID: String?) async throws -> XTopicPage {
-        try await APIClient(baseURL: serverURL).fetchXTopicPage(after: cursor, userID: userID)
+    func fetchXTopics(userID: String?) async throws -> XFeedTopicCatalog {
+        try await APIClient(baseURL: serverURL).fetchXTopics(userID: userID)
+    }
+
+    func fetchXTopicPosts(topicID: Int, userID: String?) async throws -> XFeedTopicPosts {
+        try await APIClient(baseURL: serverURL).fetchXTopicPosts(topicID: topicID, userID: userID)
     }
 
     private func enqueueNewXTimelinePosts(_ latest: [Post], previousHead: Int?, previousPending: Set<Int>) {
