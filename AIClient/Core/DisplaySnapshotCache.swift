@@ -92,15 +92,17 @@ actor DisplaySnapshotCache {
 }
 
 /// Start the authoritative request while restoring the last validated response for this URL.
+/// Supply the displayed bytes and value for the same URL to reuse them on an unchanged response.
 func loadDisplayPage<Value>(
     request: URLRequest, session: URLSession,
     cache: DisplaySnapshotCache = .pages, unchangedWriteInterval: TimeInterval = 0,
+    current: (data: Data, value: Value)? = nil,
     onCached: (@MainActor (Value) -> Void)?,
     decode: (Data) throws -> Value
 ) async throws -> Value {
     guard let key = request.url?.absoluteString else { throw URLError(.badURL) }
     async let response = session.data(for: request)
-    let cached = await cache.load(Data.self, key: key, maximumAge: 7 * 86400)
+    let cached = current == nil ? await cache.load(Data.self, key: key, maximumAge: 7 * 86400) : nil
     try Task.checkCancellation()
     let restored = onCached == nil ? nil : cached.flatMap { try? decode($0.value) }
     if let restored, let onCached {
@@ -112,10 +114,10 @@ func loadDisplayPage<Value>(
     guard let http = metadata as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
         throw URLError(.badServerResponse)
     }
-    let unchanged = cached?.value == data
+    let unchanged = (current?.data ?? cached?.value) == data
     let page: Value
-    if let restored, unchanged {
-        page = restored
+    if unchanged, let existing = current?.value ?? restored {
+        page = existing
     } else {
         page = try decode(data)
     }

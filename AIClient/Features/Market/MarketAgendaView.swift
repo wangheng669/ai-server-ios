@@ -39,10 +39,26 @@ private struct AgendaEvent: Decodable, Identifiable {
 private struct AgendaSnapshot: Decodable {
     let reviewedOn: String
     let reportsUnavailable: Bool?
-    let events: [AgendaEvent]
+    var events: [AgendaEvent]
 }
 
-private struct AgendaResponse: Decodable { let data: AgendaSnapshot }
+private struct AgendaResponse: Decodable {
+    let data: AgendaSnapshot
+
+    @concurrent
+    static func fetch(from start: String, through end: String) async throws -> AgendaSnapshot {
+        let url = ServerConfiguration.currentURL.appending(path: "api/ios/v1/market/agenda")
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { throw URLError(.badURL) }
+        components.queryItems = [URLQueryItem(name: "from", value: start), URLQueryItem(name: "to", value: end)]
+        guard let endpoint = components.url else { throw URLError(.badURL) }
+        let (data, response) = try await URLSession.shared.data(for: URLRequest(url: endpoint, timeoutInterval: 10))
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        try Task.checkCancellation()
+        var snapshot = try JSONDecoder().decode(Self.self, from: data).data
+        snapshot.events.sort { ($0.date, $0.time ?? "99:99", $0.title) < ($1.date, $1.time ?? "99:99", $1.title) }
+        return snapshot
+    }
+}
 
 private enum AgendaPalette {
     static let ink = Color(red: 0.09, green: 0.17, blue: 0.14)
@@ -66,24 +82,31 @@ struct MarketAgendaView: View {
     @State private var range: RangeChoice = .week
     @State private var filter = "全部"
     @State private var category = "全部类别"
-    @State private var loadedQuery = ""
-    @State private var snapshot: AgendaSnapshot?
-    @State private var failed = false
-    @State private var requestID = UUID()
-    @State private var monthRequestID = UUID()
-    @State private var monthState: (request: MonthRequest, result: MonthResult)?
+    @State private var loadedRanges: [LoadedRange] = []
+    @State private var pending: (range: AgendaRange, task: Task<Void, Never>)?
+    @State private var failedRange: AgendaRange?
     @State private var expanded: Set<String> = []
 
     private enum RangeChoice: String, CaseIterable {
         case day = "当天", week = "未来 7 天", upcoming = "未来 30 天"
     }
-    private struct MonthRequest: Equatable {
-        let month: Date
-        let id: UUID
+    private struct AgendaRange: Equatable {
+        let from: Date
+        let to: Date
+
+        func covers(_ other: Self) -> Bool {
+            // Earnings are ordered by date and capped. A later start can yield additional reports.
+            from == other.from && to >= other.to
+        }
     }
-    private enum MonthResult {
-        case loaded([AgendaEvent])
-        case failed
+    private struct Selection: Equatable {
+        let range: AgendaRange
+        let showsMonth: Bool
+    }
+    private struct LoadedRange {
+        let range: AgendaRange
+        let snapshot: AgendaSnapshot
+        let fetchedAt: Date
     }
     private static let calendar: Calendar = {
         var value = Calendar(identifier: .gregorian)
@@ -105,19 +128,22 @@ struct MarketAgendaView: View {
         let days = range == .day ? 0 : range == .week ? 6 : 29
         return Self.calendar.date(byAdding: .day, value: days, to: displayedStart) ?? displayedStart
     }
-    private var query: (from: Date, to: Date) {
+    private var query: AgendaRange {
         if range == .day {
             let selectedMonth = Self.startOfMonth(displayedStart)
-            return (selectedMonth, Self.calendarEnd(of: selectedMonth))
+            return AgendaRange(from: selectedMonth, to: Self.calendarEnd(of: selectedMonth))
         }
         let thisMonth = Self.startOfMonth(today)
-        return (thisMonth, max(displayedEnd, Self.calendarEnd(of: thisMonth)))
+        return AgendaRange(from: thisMonth, to: max(displayedEnd, Self.calendarEnd(of: thisMonth)))
     }
-    private var queryKey: String { "\(key(query.from))/\(key(query.to))/\(requestID)" }
+    private var monthRange: AgendaRange { AgendaRange(from: month, to: Self.calendarEnd(of: month)) }
+
+    private func loaded(_ range: AgendaRange) -> LoadedRange? {
+        loadedRanges.first { $0.range.covers(range) }
+    }
     private static let markets = ["全部", "中国", "美国", "香港"]
     private static let categories = ["全部类别", "政策", "数据", "会议", "财报"]
-    private var visible: [AgendaEvent] {
-        let all = loadedQuery == queryKey ? snapshot?.events ?? [] : []
+    private func visible(_ all: [AgendaEvent]) -> [AgendaEvent] {
         let markets = ["中国": "CN", "美国": "US", "香港": "HK"]
         let kinds = ["政策": "policy", "数据": "data", "会议": "meeting", "财报": "earnings"]
         let first = key(displayedStart), last = key(displayedEnd)
@@ -125,11 +151,7 @@ struct MarketAgendaView: View {
             (markets[filter].map { $0 == event.region } ?? true)
                 && (kinds[category].map { $0 == event.kind } ?? true)
                 && event.overlaps(first, last)
-        }.sorted { ($0.date, $0.time ?? "99:99", $0.title) < ($1.date, $1.time ?? "99:99", $1.title) }
-    }
-    private var monthRequest: MonthRequest { MonthRequest(month: month, id: monthRequestID) }
-    private var monthResult: MonthResult? {
-        monthState.flatMap { $0.request == monthRequest ? $0.result : nil }
+        }
     }
     private func grouped(_ events: [AgendaEvent]) -> [(date: String, events: [AgendaEvent])] {
         let start = key(displayedStart)
@@ -158,8 +180,10 @@ struct MarketAgendaView: View {
     }
 
     var body: some View {
+        let selection = Selection(range: showsMonth ? monthRange : query, showsMonth: showsMonth)
+        let snapshot = loaded(query)?.snapshot
         ScrollView {
-            let events = visible
+            let events = visible(snapshot?.events ?? [])
             let windows = events.filter { $0.status == "estimated" }
             let days = grouped(events.filter { $0.status != "estimated" })
 
@@ -168,10 +192,10 @@ struct MarketAgendaView: View {
                 rangePicker
                 filters
 
-                if failed {
+                if failedRange?.covers(query) == true {
                     Text("日历暂时无法更新").font(.footnote).foregroundStyle(AgendaPalette.muted)
-                    Button("重试") { requestID = UUID() }
-                } else if loadedQuery != queryKey {
+                    Button("重试") { load(query) }
+                } else if snapshot == nil {
                     ProgressView("载入日历中…")
                 } else if events.isEmpty {
                     ContentUnavailableView("没有收录的日程", systemImage: "calendar", description: Text("可切换日期或市场；未收录不代表没有事件。"))
@@ -189,10 +213,10 @@ struct MarketAgendaView: View {
                     }
                 }
 
-                if snapshot?.reportsUnavailable == true, loadedQuery == queryKey {
+                if snapshot?.reportsUnavailable == true {
                     Label("财报来源暂不可用", systemImage: "info.circle").font(.caption).foregroundStyle(AgendaPalette.muted)
                 }
-                if let snapshot, loadedQuery == queryKey {
+                if let snapshot {
                     Text("核对日期：\(snapshot.reviewedOn) · 观察窗口不是官方预告")
                         .font(.caption).foregroundStyle(AgendaPalette.muted)
                         .padding(.top, 3)
@@ -219,15 +243,17 @@ struct MarketAgendaView: View {
                 .padding(.top, 12)
                 ScrollView {
                     VStack(spacing: 10) {
-                        monthGrid
-                        switch monthResult {
-                        case nil:
-                            ProgressView("正在载入月历")
-                        case .failed:
-                            Button("月历日程载入失败，重试") { monthRequestID = UUID() }
+                        let monthSnapshot = loaded(monthRange)?.snapshot
+                        monthGrid(monthSnapshot?.events ?? [])
+                        if failedRange?.covers(monthRange) == true {
+                            Button("月历日程载入失败，重试") { load(monthRange) }
                                 .frame(minHeight: 44)
-                        case .loaded:
-                            EmptyView()
+                        } else if monthSnapshot == nil {
+                            ProgressView("正在载入月历")
+                        }
+                        if monthSnapshot?.reportsUnavailable == true {
+                            Label("财报来源暂不可用", systemImage: "info.circle")
+                                .font(.caption).foregroundStyle(AgendaPalette.muted)
                         }
                     }
                     .padding(.horizontal, 20)
@@ -239,9 +265,12 @@ struct MarketAgendaView: View {
             .foregroundStyle(AgendaPalette.ink)
             .tint(AgendaPalette.green)
             .environment(\.colorScheme, .light)
-            .task(id: monthRequest) { await loadMonth() }
         }
-        .task(id: queryKey) { await load() }
+        .onChange(of: selection, initial: true) { _, current in load(current.range) }
+        .onDisappear {
+            pending?.task.cancel()
+            pending = nil
+        }
     }
 
     private var navigationBar: some View {
@@ -406,15 +435,17 @@ struct MarketAgendaView: View {
         guard let next = Self.calendar.date(byAdding: .month, value: offset, to: month) else { return }
         month = next
     }
-    private var monthGrid: some View {
+    private func monthGrid(_ monthEvents: [AgendaEvent]) -> some View {
         let c = Self.calendar
         let blanks = (c.component(.weekday, from: month) + 5) % 7
         let days = c.range(of: .day, in: .month, for: month)?.count ?? 0
-        let monthEvents: [AgendaEvent]
-        if case let .loaded(events) = monthResult {
-            monthEvents = events
-        } else {
-            monthEvents = []
+        let first = key(month), last = key(Self.calendarEnd(of: month))
+        let markedDays = monthEvents.reduce(into: Set<Int>()) { marks, event in
+            guard event.overlaps(first, last) else { return }
+            let start = max(first, event.date), end = min(last, event.endDate ?? event.date)
+            if let firstDay = Int(start.suffix(2)), let lastDay = Int(end.suffix(2)), firstDay <= lastDay {
+                marks.formUnion(firstDay...lastDay)
+            }
         }
         return VStack(spacing: 8) {
             HStack {
@@ -433,8 +464,7 @@ struct MarketAgendaView: View {
                 ForEach(0..<days, id: \.self) { index in
                     if let date = c.date(byAdding: .day, value: index, to: month) {
                         let active = selected == date || (range != .day && date == today)
-                        let day = key(date)
-                        let dot = monthEvents.contains { $0.overlaps(day, day) }
+                        let dot = markedDays.contains(index + 1)
                         Button {
                             selected = date
                             range = .day
@@ -512,44 +542,27 @@ struct MarketAgendaView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @MainActor private func load() async {
-        let target = query
-        let loadID = queryKey
-        failed = false
-        do {
-            let value = try await fetchAgenda(from: target.from, through: target.to)
-            guard !Task.isCancelled, loadID == queryKey else { return }
-            snapshot = value
-            loadedQuery = loadID
-        } catch {
-            if !Task.isCancelled, loadID == queryKey { failed = true }
-        }
-    }
+    @MainActor private func load(_ range: AgendaRange) {
+        if pending?.range.covers(range) == true { return }
+        pending?.task.cancel()
+        pending = nil
+        failedRange = nil
+        // The agenda endpoint advertises a five-minute cache lifetime.
+        if let cached = loaded(range), Date().timeIntervalSince(cached.fetchedAt) < 300 { return }
 
-    @MainActor private func loadMonth() async {
-        let request = monthRequest
-        let end = Self.calendarEnd(of: request.month)
-        let target = query
-        if loadedQuery == queryKey, let snapshot, request.month >= target.from, end <= target.to {
-            monthState = (request, .loaded(snapshot.events))
-            return
+        let task = Task { @MainActor in
+            do {
+                let snapshot = try await AgendaResponse.fetch(from: key(range.from), through: key(range.to))
+                guard !Task.isCancelled else { return }
+                loadedRanges.removeAll { range.covers($0.range) }
+                loadedRanges.insert(LoadedRange(range: range, snapshot: snapshot, fetchedAt: Date()), at: 0)
+                if loadedRanges.count > 6 { loadedRanges.removeLast() }
+            } catch {
+                guard !Task.isCancelled else { return }
+                failedRange = range
+            }
+            pending = nil
         }
-        do {
-            let value = try await fetchAgenda(from: request.month, through: end)
-            guard !Task.isCancelled, request == monthRequest else { return }
-            monthState = (request, .loaded(value.events))
-        } catch {
-            if !Task.isCancelled, request == monthRequest { monthState = (request, .failed) }
-        }
-    }
-
-    private func fetchAgenda(from start: Date, through end: Date) async throws -> AgendaSnapshot {
-        let url = ServerConfiguration.currentURL.appending(path: "api/ios/v1/market/agenda")
-        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { throw URLError(.badURL) }
-        components.queryItems = [URLQueryItem(name: "from", value: key(start)), URLQueryItem(name: "to", value: key(end))]
-        guard let endpoint = components.url else { throw URLError(.badURL) }
-        let (data, response) = try await URLSession.shared.data(for: URLRequest(url: endpoint, timeoutInterval: 10))
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-        return try JSONDecoder().decode(AgendaResponse.self, from: data).data
+        pending = (range, task)
     }
 }

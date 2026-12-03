@@ -687,19 +687,23 @@ private struct ServerArticleText {
         try Task.checkCancellation()
         let translatedTitle = payload.titleZH.trimmingCharacters(in: .whitespacesAndNewlines)
         let translatedText = payload.textContentZH.trimmingCharacters(in: .whitespacesAndNewlines)
-        let text: String
-        if translatedText.isEmpty {
-            let original = payload.textContent.trimmingCharacters(in: .whitespacesAndNewlines)
-            text = original.isEmpty ? payload.excerpt : original
-        } else {
-            text = translatedText
-        }
+        let original = payload.textContent.trimmingCharacters(in: .whitespacesAndNewlines)
         let site = payload.siteName.isEmpty ? (url.host ?? "网页") : payload.siteName
+        var sourceInfo = [site, payload.byline]
+        let text: String
+        if !translatedText.isEmpty {
+            text = translatedText
+        } else if !original.isEmpty {
+            text = original
+        } else {
+            text = payload.excerpt.trimmingCharacters(in: .whitespacesAndNewlines)
+            sourceInfo.append(text.isEmpty ? "未提取到网页文本" : "网页摘要")
+        }
         let html = payload.contentZH.isEmpty ? payload.content : payload.contentZH
         return Self(
             title: translatedTitle.isEmpty ? payload.title : translatedTitle,
             text: text,
-            sourceLine: [site, payload.byline].filter { !$0.isEmpty }.joined(separator: " · "),
+            sourceLine: sourceInfo.filter { !$0.isEmpty }.joined(separator: " · "),
             imageURLs: imageURLs(in: html, relativeTo: url)
         )
     }
