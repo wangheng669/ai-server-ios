@@ -81,6 +81,7 @@ struct PostDetailView: View {
     private let xImagePreviews: [String: URL]
     @State private var xLiveDetail: XTweetDetailItem?
     @State private var xLiveTranslation: (input: XTranslationInput, text: String)?
+    @State private var xQuoteTranslation: (input: XTranslationInput, text: String)?
     @State private var xLiveReplyContext: XReplyContext?
     @State private var isLoadingXReplyContext = false
     @State private var isLoadingXFullText: Bool
@@ -225,7 +226,9 @@ struct PostDetailView: View {
             }
         }
         .task(id: xDetailTranslationInput) { [input = xDetailTranslationInput] in
-            await loadXDetailTranslation(input)
+            if let input, let text = await loadXDetailTranslation(input) {
+                xLiveTranslation = (input, text)
+            }
         }
         .task(id: newYorkTimesLoadAttempt) {
             guard post.isNewYorkTimes else { return }
@@ -2079,6 +2082,7 @@ struct PostDetailView: View {
                         }
 
                         if let quote {
+                            let input = xQuoteTranslationInput(for: quote)
                             let destination = xQuoteDestination(quote, displayedMedia: media.quotedMedia)
                             XFeedQuotedPostCard(
                                 quote: quote,
@@ -2091,6 +2095,16 @@ struct PostDetailView: View {
                             )
                                 .padding(.top, 16)
                                 .accessibilityIdentifier("x-quoted-post")
+                                .task(id: input) {
+                                    if let input, let text = await loadXDetailTranslation(input) {
+                                        xQuoteTranslation = (input, text)
+                                    }
+                                }
+                            if let input {
+                                XDeviceTranslation(tweetID: input.tweetID, original: input.original, showsControls: true) { text in
+                                    xQuoteTranslation = (input, text)
+                                }
+                            }
                         }
 
                         if let link = post.externalURL,
@@ -2492,10 +2506,24 @@ struct PostDetailView: View {
 
     private var xDetailQuote: XQuotedPost? {
         let stored = post.xQuotedPost
-        guard let live = xLiveDetail?.quotedTweet, let id = live.id, id != post.xTweetID else {
-            return stored
+        var quote = stored
+        if let live = xLiveDetail?.quotedTweet, let id = live.id, id != post.xTweetID {
+            quote = stored?.mergingLiveDetail(live) ?? live
         }
-        return stored?.mergingLiveDetail(live) ?? live
+        if let translated = xQuoteTranslation, quote?.id == translated.input.tweetID,
+           quote?.originalText == translated.input.original, LocalTranslatedText.chineseText(quote?.textZH) == nil {
+            quote?.textZH = translated.text
+        }
+        return quote
+    }
+
+    private func xQuoteTranslationInput(for quote: XQuotedPost) -> XTranslationInput? {
+        guard !showsXTranslationsOnly, let id = quote.id, !id.isEmpty, let original = quote.originalText,
+              LocalTranslatedText.chineseText(quote.textZH) == nil,
+              LocalTranslatedText.chineseText(original) == nil,
+              LocalTranslatedText.languageSample(original).unicodeScalars.contains(where: CharacterSet.letters.contains)
+        else { return nil }
+        return XTranslationInput(tweetID: id, original: original)
     }
 
     private func xDetailMedia(quote: XQuotedPost?) -> XPostMediaPresentation {
@@ -2851,15 +2879,14 @@ struct PostDetailView: View {
     }
 
     @MainActor
-    private func loadXDetailTranslation(_ input: XTranslationInput?) async {
-        guard !post.isSynthetic, let input else { return }
+    private func loadXDetailTranslation(_ input: XTranslationInput) async -> String? {
+        guard !post.isSynthetic else { return nil }
         let client = APIClient(baseURL: ServerConfiguration.currentURL)
-        if let text = try? await FeedTranslationCache.shared.translateXPost(
+        let text = try? await FeedTranslationCache.shared.translateXPost(
             tweetID: input.tweetID, original: input.original, sourceLanguage: input.sourceLanguage,
             replyContext: input.replyContext, using: client.fetchXTranslation
-        ), !Task.isCancelled {
-            xLiveTranslation = (input, text)
-        }
+        )
+        return Task.isCancelled ? nil : text
     }
 
     @MainActor
