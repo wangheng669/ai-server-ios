@@ -681,7 +681,7 @@ private struct NotificationPauseFeedbackView: View {
 }
 
 private enum EditorialTab: Hashable {
-    case world, signal, observation, investment, learning
+    case world, observation, investment, learning
 }
 
 private enum EditorialPreview {
@@ -693,7 +693,6 @@ private enum EditorialPreview {
         #if DEBUG
         if arguments.contains("--today-world-preview") { return .world }
         if arguments.contains("--feed-preview") { return .observation }
-        if arguments.contains("--google-signal-preview") { return .signal }
         if !arguments.isDisjoint(with: [
             "--people-preview", "--person-detail-preview", "--article-detail-preview"
         ]) { return .learning }
@@ -795,7 +794,6 @@ private final class EditorialPageStores {
             work.append { await self.market.preloadListCharts(symbols: ResearchHomeContent.chartSymbols) }
         }
         if tab == .world {
-            work.append { await GoogleSignalService().prepareFirstPage() }
             work.append { await self.feed.prepareAdjacentSources() }
         }
         if tab != .learning {
@@ -815,17 +813,13 @@ private final class EditorialPageStores {
 
 private struct EditorialRootView: View {
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var personPushNavigation = PersonPushNavigationStore.shared
     @State private var pageStores = EditorialPageStores()
     @State private var selectedTab = EditorialPreview.initialTab
     @State private var presentedKnowledgeSection = LearningView.initialSection.map(KnowledgeSectionPresentation.init)
     @State private var notificationPresentationAnchor: UIView?
     @State private var presentedNotificationDetails: PushNotificationDestination?
-    @State private var lastDynamicTab: EditorialTab = .observation
     @State private var presentedExternalLink = EditorialPreview.externalLink
-    @State private var signalSentiment: GoogleSignalSentimentFilter = .all
-    @State private var showsSignalFilters = false
     @State private var visitedTabs: Set<EditorialTab> = []
     @State private var rootBottomChromeHeight: CGFloat = 0
 
@@ -845,9 +839,6 @@ private struct EditorialRootView: View {
                 TodayWorldView(
                     store: pageStores.today, marketStore: pageStores.market, feedModel: pageStores.loadedFeed
                 )
-            }
-            tabContent(.signal) {
-                GoogleSignalView(sentiment: signalSentiment)
             }
             tabContent(.observation) {
                 NewsFeedView(model: pageStores.feed)
@@ -900,22 +891,7 @@ private struct EditorialRootView: View {
                 .padding(.bottom, 8)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                if selectedTab == .signal {
-                    GoogleSignalFilterButton(
-                        sentiment: signalSentiment,
-                        showsFilters: $showsSignalFilters
-                    )
-                    .padding(.bottom, 8)
-                }
-
-                // Root navigation stays visible regardless of page scrolling or detail state.
-                // The inset reserves content space and follows the keyboard safe area.
-                RootNavigationBar(
-                    selection: $selectedTab,
-                    dynamicTarget: lastDynamicTab
-                )
-            }
+            RootNavigationBar(selection: $selectedTab)
             .background {
                 GeometryReader { proxy in
                     Color.clear.preference(
@@ -929,19 +905,6 @@ private struct EditorialRootView: View {
         .onPreferenceChange(RootBottomChromeHeightPreferenceKey.self) { height in
             rootBottomChromeHeight = height
         }
-        .overlay {
-            if selectedTab == .signal, showsSignalFilters {
-                GoogleSignalFilterOverlay(
-                    sentiment: $signalSentiment,
-                    isPresented: $showsSignalFilters,
-                    bottomBarHeight: rootBottomChromeHeight
-                )
-            }
-        }
-        .animation(
-            reduceMotion ? nil : AppModalMotion.animation,
-            value: showsSignalFilters
-        )
         .task(id: canPrefetchBackground, priority: .utility) {
             guard canPrefetchBackground else { return }
             do { try await Task.sleep(for: .seconds(1)) }
@@ -966,7 +929,6 @@ private struct EditorialRootView: View {
             }
             guard !Task.isCancelled, personPushNavigation.request(for: scene, phase: scenePhase)?.id == request.id else { return }
             presentedExternalLink = nil
-            showsSignalFilters = false
             switch request.destination {
             case .bookshelf:
                 presentedNotificationDetails = nil
@@ -982,15 +944,6 @@ private struct EditorialRootView: View {
         }
         .onChange(of: selectedTab, initial: true) { _, tab in
             visitedTabs.insert(tab)
-            if tab != .signal {
-                showsSignalFilters = false
-            }
-            switch tab {
-            case .signal, .observation:
-                lastDynamicTab = tab
-            case .investment, .world, .learning:
-                break
-            }
         }
     }
 
@@ -1063,7 +1016,6 @@ private struct EditorialDeploymentOverlay: View {
 
 private struct RootNavigationBar: View {
     @Binding var selection: EditorialTab
-    let dynamicTarget: EditorialTab
     @ScaledMetric(relativeTo: .footnote) private var barWidth: CGFloat = 344
     @ScaledMetric(relativeTo: .footnote) private var iconSize: CGFloat = 19
 
@@ -1072,7 +1024,7 @@ private struct RootNavigationBar: View {
     var body: some View {
         HStack(spacing: 2) {
             item(.world, title: "今日", icon: "newspaper")
-            intelligenceItem
+            item(.observation, title: "动态", icon: "list.bullet")
             item(.investment, title: "研究", icon: "chart.bar")
             item(.learning, title: "知识", icon: "book")
         }
@@ -1088,43 +1040,6 @@ private struct RootNavigationBar: View {
         .padding(.horizontal, 16)
         .padding(.top, 6)
         .padding(.bottom, 8)
-    }
-
-    private var intelligenceItem: some View {
-        let isSelected = selection == .observation || selection == .signal
-        let currentTab = isSelected ? selection : dynamicTarget
-        let currentTitle = currentTab == .signal ? "信号" : "动态"
-
-        return Menu {
-            Picker("情报视图", selection: Binding(
-                get: { currentTab },
-                set: { selection = $0 }
-            )) {
-                Label("动态", systemImage: "list.bullet.rectangle")
-                    .tag(EditorialTab.observation)
-                Label("信号", systemImage: "waveform.path.ecg")
-                    .tag(EditorialTab.signal)
-            }
-        } label: {
-            itemLabel(title: "情报", icon: "doc.on.doc", isSelected: isSelected)
-        } primaryAction: {
-            let destination: EditorialTab
-            switch selection {
-            case .observation:
-                destination = .signal
-            case .signal:
-                destination = .observation
-            default:
-                destination = dynamicTarget
-            }
-            selection = destination
-        }
-        .menuOrder(.fixed)
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("root-tab-情报")
-        .accessibilityLabel("情报，当前\(currentTitle)")
-        .accessibilityHint(isSelected ? "轻点切换动态和信号，长按选择" : "轻点打开，长按选择动态或信号")
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func item(

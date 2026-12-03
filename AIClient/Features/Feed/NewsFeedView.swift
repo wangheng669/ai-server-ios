@@ -155,6 +155,10 @@ private struct FeedEntityChoice: Identifiable, Equatable {
 }
 
 struct NewsFeedView: View {
+    private enum XSelector {
+        case company, topic
+    }
+
     private struct XTopicRefreshKey: Equatable {
         let author: String?
         let newestPost: Int?
@@ -168,6 +172,10 @@ struct NewsFeedView: View {
     @StateObject private var model: NewsFeedViewModel
     @StateObject private var weiboFollowingModel = WeiboFollowingFeedModel()
     @State private var searchedXAuthor: XAuthorDestination?
+    @State private var companyNewsDestination: CompanyNewsCompany?
+    @State private var companyCatalog: [CompanyNewsCompany]?
+    @State private var companyCatalogError: String?
+    @State private var companyCatalogRetry = 0
     @State private var selectedPost: Post?
     @State private var truthWebsiteURL: URL?
     @State private var feedGallery: ImageGallerySelection?
@@ -183,7 +191,7 @@ struct NewsFeedView: View {
     @State private var isSourceSelectorExpanded = false
     @State private var isYouTubePersonSelectorExpanded = false
     @State private var isFeedEntitySelectorExpanded = false
-    @State private var isXTopicSelectorExpanded = false
+    @State private var xSelector: XSelector?
     @State private var xTopics = XFeedTopicStore()
     @State private var xExpandedTopicGroups: Set<Int> = []
     @State private var xAllPostsReturnAnchor: Int?
@@ -212,7 +220,7 @@ struct NewsFeedView: View {
                 content
 
                 if isSourceSelectorExpanded || isYouTubePersonSelectorExpanded
-                    || isFeedEntitySelectorExpanded || isXTopicSelectorExpanded {
+                    || isFeedEntitySelectorExpanded || xSelector != nil {
                     Color.black.opacity(0.045)
                         .ignoresSafeArea()
                         .contentShape(Rectangle())
@@ -227,6 +235,7 @@ struct NewsFeedView: View {
                 HStack(alignment: .bottom, spacing: 8) {
                     if !isSourceSelectorExpanded {
                         if model.source == .x {
+                            xCompanySelector
                             xTopicSelector
                         }
                         if model.source == .youtube {
@@ -242,16 +251,32 @@ struct NewsFeedView: View {
                 .padding(.trailing, 8)
                 .padding(.bottom, controlsBottom)
 
-                if isXTopicSelectorExpanded, model.source == .x {
-                    xTopicMenu
-                        .padding(.trailing, 8)
-                        .padding(.bottom, controlsBottom + 52)
-                        .transition(.scale(scale: 0.94, anchor: .bottomTrailing).combined(with: .opacity))
+                if let xSelector, model.source == .x {
+                    Group {
+                        switch xSelector {
+                        case .company:
+                            CompanyNewsPicker(
+                                companies: companyCatalog,
+                                error: companyCatalogError,
+                                select: selectCompany,
+                                retry: retryCompanyCatalog
+                            )
+                            .padding(.trailing, 126)
+                        case .topic:
+                            xTopicMenu.padding(.trailing, 8)
+                        }
+                    }
+                    .padding(.bottom, controlsBottom + 52)
+                    .transition(.scale(scale: 0.94, anchor: .bottomTrailing).combined(with: .opacity))
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(uiColor: .systemBackground))
             .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(item: $companyNewsDestination) { company in
+                CompanyNewsView(company: company, companies: companyCatalog ?? [])
+                    .id(company.id)
+            }
             .navigationDestination(item: $truthWebsiteURL) { url in
                 EmbeddedWebPage(url: url, source: .truth)
             }
@@ -304,6 +329,10 @@ struct NewsFeedView: View {
             xTopics.select(nil)
             xAllPostsReturnAnchor = nil
             xExpandedTopicGroups = []
+        }
+        .task(id: rootTabIsActive && model.source == .x ? companyCatalogRetry : nil, priority: .utility) {
+            guard rootTabIsActive, model.source == .x else { return }
+            await loadCompanyCatalog()
         }
         .task(id: xTopicRefreshKey, priority: .utility) {
             guard let request = xTopicRefreshKey else { return }
@@ -395,36 +424,104 @@ struct NewsFeedView: View {
         }
     }
 
+    private var xCompanySelector: some View {
+        Button {
+            toggleXSelector(.company)
+        } label: {
+            xSelectorPill("公司", icon: "building.2", isActive: xSelector == .company)
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(xSelector == .company ? "已展开" : "已收起")
+        .accessibilityIdentifier("feed-x-company-selector")
+    }
+
     private var xTopicSelector: some View {
         let activeTopic = visibleXTopic
-        return Button {
-            let willOpen = !isXTopicSelectorExpanded
-            closeSelectors()
-            if willOpen {
-                withAnimation(reduceMotion ? nil : .smooth(duration: 0.20)) {
-                    isXTopicSelectorExpanded = true
+        return Menu {
+            Section("选择公司") {
+                if let companyCatalog, !companyCatalog.isEmpty {
+                    ForEach(companyCatalog) { company in
+                        Button {
+                            selectCompany(company)
+                        } label: {
+                            Label {
+                                Text(company.name)
+                            } icon: {
+                                CompanyNewsLogo(company: company, size: 20)
+                            }
+                        }
+                    }
+                } else if let companyCatalogError {
+                    Button(companyCatalogError + "，点按重试", action: retryCompanyCatalog)
+                } else {
+                    Text(companyCatalog == nil ? "正在读取公司" : "暂无公司")
                 }
             }
         } label: {
-            Label("话题", systemImage: "square.3.layers.3d")
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(activeTopic != nil ? InvestmentDesign.accent : Color.primary)
-                .padding(.horizontal, 12)
-                .frame(height: 44)
-                .background(Color(uiColor: .systemBackground), in: Capsule())
-                .overlay {
-                    if activeTopic != nil || isXTopicSelectorExpanded {
-                        Capsule().fill(InvestmentDesign.accent.opacity(0.10)).allowsHitTesting(false)
-                    }
-                    Capsule().strokeBorder(InvestmentDesign.divider.opacity(0.9), lineWidth: 0.5)
-                        .allowsHitTesting(false)
-                }
-                .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
-                .contentShape(Capsule())
+            xSelectorPill("话题", icon: "square.3.layers.3d", isActive: activeTopic != nil || xSelector == .topic)
+        } primaryAction: {
+            toggleXSelector(.topic)
         }
+        .menuOrder(.fixed)
+        .menuIndicator(.hidden)
         .buttonStyle(.plain)
         .accessibilityValue(activeTopic?.title ?? "全部帖子")
+        .accessibilityHint("轻点查看话题，长按选择公司")
         .accessibilityIdentifier("feed-x-topic-selector")
+    }
+
+    private func toggleXSelector(_ selector: XSelector) {
+        let willOpen = xSelector != selector
+        closeSelectors()
+        if willOpen {
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.20)) {
+                xSelector = selector
+            }
+        }
+    }
+
+    private func xSelectorPill(_ title: String, icon: String, isActive: Bool) -> some View {
+        Label(title, systemImage: icon)
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(isActive ? InvestmentDesign.accent : Color.primary)
+            .padding(.horizontal, 12)
+            .frame(height: 44)
+            .background(Color(uiColor: .systemBackground), in: Capsule())
+            .overlay {
+                if isActive {
+                    Capsule().fill(InvestmentDesign.accent.opacity(0.10)).allowsHitTesting(false)
+                }
+                Capsule().strokeBorder(InvestmentDesign.divider.opacity(0.9), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+            .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
+            .contentShape(Capsule())
+    }
+
+    private func selectCompany(_ company: CompanyNewsCompany) {
+        closeSelectors()
+        companyNewsDestination = company
+    }
+
+    private func retryCompanyCatalog() {
+        companyCatalogError = nil
+        companyCatalogRetry += 1
+    }
+
+    private func loadCompanyCatalog() async {
+        let service = CompanyNewsService()
+        if companyCatalog == nil, let saved = await service.savedCompanies(), !Task.isCancelled {
+            companyCatalog = saved
+        }
+        do {
+            let catalog = try await service.fetchCompanies()
+            guard !Task.isCancelled else { return }
+            companyCatalog = catalog
+            companyCatalogError = nil
+        } catch {
+            guard !Task.isCancelled else { return }
+            companyCatalogError = "公司读取失败"
+        }
     }
 
     private var xTopicMenu: some View {
@@ -465,7 +562,7 @@ struct NewsFeedView: View {
                 withAnimation(.smooth(duration: 0.22)) {
                     isYouTubePersonSelectorExpanded = false
                     isFeedEntitySelectorExpanded = false
-                    isXTopicSelectorExpanded = false
+                    xSelector = nil
                     feedEntitySearch = ""
                     isSourceSelectorExpanded.toggle()
                 }
@@ -727,7 +824,7 @@ struct NewsFeedView: View {
             withAnimation(.smooth(duration: 0.22)) {
                 isSourceSelectorExpanded = false
                 isYouTubePersonSelectorExpanded = false
-                isXTopicSelectorExpanded = false
+                xSelector = nil
                 isFeedEntitySelectorExpanded.toggle()
                 if !isFeedEntitySelectorExpanded { feedEntitySearch = "" }
             }
@@ -1120,14 +1217,14 @@ struct NewsFeedView: View {
 
     private func closeSelectors() {
         guard isSourceSelectorExpanded || isYouTubePersonSelectorExpanded
-                || isFeedEntitySelectorExpanded || isXTopicSelectorExpanded
+                || isFeedEntitySelectorExpanded || xSelector != nil
                 || !feedEntitySearch.isEmpty || feedEntitySearchIsFocused else { return }
         feedEntitySearchIsFocused = false
         withAnimation(.smooth(duration: 0.20)) {
             isSourceSelectorExpanded = false
             isYouTubePersonSelectorExpanded = false
             isFeedEntitySelectorExpanded = false
-            isXTopicSelectorExpanded = false
+            xSelector = nil
             feedEntitySearch = ""
         }
     }
@@ -1188,7 +1285,7 @@ struct NewsFeedView: View {
 
     private var isFeedVisible: Bool {
         rootTabIsActive && selectedPost == nil && searchedXAuthor == nil
-            && truthWebsiteURL == nil && feedGallery == nil && !isInAppBrowserPresented
+            && truthWebsiteURL == nil && companyNewsDestination == nil && feedGallery == nil && !isInAppBrowserPresented
     }
 
     private var content: some View {
