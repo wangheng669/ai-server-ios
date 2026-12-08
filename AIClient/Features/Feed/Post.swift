@@ -2831,18 +2831,13 @@ enum MediaURL {
         return resolved(direct.absoluteString, proxy: "media-proxy")
     }
 
+    static func proxiedVideoSource(for url: URL) -> URL? {
+        guard url.path.hasSuffix("/media-proxy") else { return nil }
+        return queryURL(in: url, name: "url")
+    }
+
     static func videoThumbnail(for videoURL: URL, at seconds: Double = 0) -> URL? {
-        let originalURL: URL
-        if videoURL.path.hasSuffix("/media-proxy"),
-           let proxiedURL = URLComponents(url: videoURL, resolvingAgainstBaseURL: false)?
-            .queryItems?
-            .first(where: { $0.name == "url" })?
-            .value,
-           let resolvedURL = URL(string: proxiedURL) {
-            originalURL = resolvedURL
-        } else {
-            originalURL = videoURL
-        }
+        let originalURL = proxiedVideoSource(for: videoURL) ?? videoURL
 
         var components = URLComponents(
             url: ServerConfiguration.currentURL.appending(path: "api/ios/v1/video-thumbnail"),

@@ -2849,6 +2849,11 @@ struct XVideoPlayerView: View {
         let attempt: Int
     }
 
+    private struct CaptionRequest: Equatable {
+        let url: URL
+        let revision: Int
+    }
+
     private static let videoFrameCache = NSCache<NSURL, UIImage>()
 
     @State private var player: AVPlayer?
@@ -2863,6 +2868,9 @@ struct XVideoPlayerView: View {
     @State private var isMuted = true
     @State private var isFullscreenPresented = false
     @State private var showsFullscreenControls = true
+    @State private var showsCaptions = false
+    @State private var captions = XVideoCaptions()
+    @State private var captionRevision = 0
     @State private var playbackStartupTask: Task<Void, Never>?
     @State private var observationSessionID: String?
     @State private var observationStartedAt: Date?
@@ -2879,6 +2887,11 @@ struct XVideoPlayerView: View {
     private let observationSurface: String
 
     private var isPlaybackActive: Bool { isFullscreenPresented || feedVideosAreVisible }
+
+    private var captionRequest: CaptionRequest? {
+        guard showsCaptions, isPlaybackActive, scenePhase != .background, XVideoCaptions.supports(playbackURL) else { return nil }
+        return CaptionRequest(url: playbackURL, revision: captionRevision)
+    }
 
     private var posterSource: PosterSource {
         let automaticURL = generatesThumbnailWhenMissing ? MediaURL.videoThumbnail(for: playbackURL) : nil
@@ -2931,6 +2944,7 @@ struct XVideoPlayerView: View {
 
     var body: some View {
         let source = posterSource
+        let captionRequest = captionRequest
         playbackSurface(fullscreen: false, source: source)
             .frame(maxWidth: .infinity)
             .clipped()
@@ -2940,6 +2954,11 @@ struct XVideoPlayerView: View {
             .task(id: "\(isPlaybackActive):\(playbackURL.absoluteString)") {
                 guard chromeStyle == .minimal, isPlaybackActive else { return }
                 await preparePlaybackAsset()
+            }
+            .task(id: captionRequest) {
+                if #available(iOS 26.0, *), let captionRequest {
+                    await captions.load(captionRequest.url)
+                }
             }
             .onDisappear {
                 if !isFullscreenPresented { stopPlayback() }
@@ -3052,7 +3071,9 @@ struct XVideoPlayerView: View {
     }
 
     private func playbackControls(for player: AVPlayer, fullscreen: Bool) -> some View {
-        ZStack(alignment: .bottom) {
+        let showsControls = !fullscreen || showsFullscreenControls || !isPlaying
+        let canShowCaptions = XVideoCaptions.supports(playbackURL)
+        return ZStack(alignment: .bottom) {
             if fullscreen {
                 HStack(spacing: 0) {
                     fullscreenTapArea(skip: -5)
@@ -3065,7 +3086,7 @@ struct XVideoPlayerView: View {
                     .accessibilityHidden(true)
             }
 
-            if !fullscreen || showsFullscreenControls || !isPlaying {
+            if showsControls {
                 VideoPlaybackControls(
                     player: player,
                     isPlaying: isPlaying,
@@ -3079,13 +3100,52 @@ struct XVideoPlayerView: View {
                         isMuted.toggle()
                         player.isMuted = isMuted
                     },
+                    showsCaptions: showsCaptions,
+                    onToggleCaptions: canShowCaptions ? { showsCaptions.toggle() } : nil,
                     onSeek: seek(to:),
                     onFullscreen: fullscreen ? nil : presentFullscreen
                 )
             }
+
+            if showsCaptions, canShowCaptions, fullscreen == isFullscreenPresented {
+                captionOverlay(for: player, fullscreen: fullscreen)
+                    .padding(.bottom, showsControls ? 68 : 20)
+            }
         }
         .onChange(of: isPlaying) { _, playing in
             if fullscreen, !playing { showsFullscreenControls = true }
+        }
+    }
+
+    @ViewBuilder
+    private func captionOverlay(for player: AVPlayer, fullscreen: Bool) -> some View {
+        switch captions.phase {
+        case .ready:
+            if hasReachedEnd {
+                VideoCaptionOverlay(text: "中文字幕已就绪，可重新播放", fullscreen: fullscreen)
+            } else {
+                TimelineView(.periodic(from: .now, by: 0.1)) { _ in
+                    let position = player.currentTime().seconds
+                    if position.isFinite, position >= 0,
+                       let cue = captions.cues.caption(at: Int64(position * 1_000)) {
+                        VideoCaptionOverlay(text: cue.text, fullscreen: fullscreen)
+                    }
+                }
+            }
+        case .needsLanguagePack:
+            if #available(iOS 26.0, *) {
+                VideoCaptionLanguageButton { captionRevision += 1 }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            }
+        case .unavailable:
+            VideoCaptionOverlay(text: "没有识别到可翻译的英文语音", fullscreen: fullscreen)
+        case .failed:
+            VideoCaptionOverlay(text: "字幕生成失败，关掉后可重试", fullscreen: fullscreen)
+        case .translating:
+            VideoCaptionOverlay(text: "正在翻译字幕…", fullscreen: fullscreen)
+        case .transcribing, nil:
+            VideoCaptionOverlay(text: "正在识别英文语音…", fullscreen: fullscreen)
         }
     }
 
@@ -3402,6 +3462,8 @@ private struct VideoPlaybackControls: View {
     let hasReachedEnd: Bool
     let onTogglePlayback: () -> Void
     let onToggleMute: () -> Void
+    let showsCaptions: Bool
+    let onToggleCaptions: (() -> Void)?
     let onSeek: (Double) -> Void
     let onFullscreen: (() -> Void)?
 
@@ -3417,6 +3479,13 @@ private struct VideoPlaybackControls: View {
                     action: onTogglePlayback
                 )
                 Spacer()
+                if let onToggleCaptions {
+                    VideoControlButton(
+                        symbol: showsCaptions ? "captions.bubble.fill" : "captions.bubble",
+                        label: showsCaptions ? "关闭中文字幕" : "生成英文视频的中文字幕",
+                        action: onToggleCaptions
+                    )
+                }
                 VideoControlButton(
                     symbol: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
                     label: isMuted ? "打开声音" : "静音",
