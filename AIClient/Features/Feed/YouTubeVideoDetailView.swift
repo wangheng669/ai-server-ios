@@ -1,4 +1,5 @@
 import SwiftUI
+import Translation
 
 struct YouTubeVideoDetailModel: Identifiable {
     let id: String
@@ -16,7 +17,7 @@ struct YouTubeVideoDetailModel: Identifiable {
 struct YouTubeSubtitlesResponse: Decodable {
     let success: Bool
     let status: String
-    let cues: [VideoSubtitleCue]
+    let cues: [VideoSubtitleCue]?
 }
 
 actor YouTubePlaybackSourceCache {
@@ -86,6 +87,10 @@ struct YouTubeVideoDetailView: View {
     @State private var cues: [VideoSubtitleCue] = []
     @State private var subtitleStatus = "loading"
     @State private var subtitleError: String?
+    @State private var showsCaptions = true
+    @State private var translatedCaptions: [Int64: String] = [:]
+    @State private var captionTranslationRequest = 0
+    @State private var needsCaptionLanguagePack = false
     @State private var currentMS: Int64 = 0
     @State private var playbackPositionMS: Int64 = 0
     @State private var isFullscreen = false
@@ -130,6 +135,9 @@ struct YouTubeVideoDetailView: View {
         .floatingSheetClose("关闭视频详情", action: onClose)
         .accessibilityAction(.escape, onClose)
         .task(id: video.id) { await loadSubtitles() }
+        .task(id: captionTranslationRequest) {
+            if #available(iOS 26.0, *), captionTranslationRequest > 0 { await translateCaptions() }
+        }
         .task(id: playbackRequest) {
             if startsAutomatically || playbackRequest > 0 { await loadPlaybackSource() }
         }
@@ -231,8 +239,12 @@ struct YouTubeVideoDetailView: View {
 
     @ViewBuilder private var subtitleSection: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("中文字幕")
+            Text("字幕")
                 .font(.system(size: 20, weight: .bold))
+            if #available(iOS 26.0, *), needsCaptionLanguagePack {
+                VideoCaptionLanguageButton { captionTranslationRequest += 1 }
+                    .buttonStyle(.bordered)
+            }
             if isSubtitlePending {
                 Label(subtitleStatus == "loading" ? "正在载入字幕" : "正在准备字幕", systemImage: "captions.bubble")
                     .font(.subheadline)
@@ -290,22 +302,41 @@ struct YouTubeVideoDetailView: View {
             if !isActive || !playbackReady {
                 videoPoster
             }
-            if !fullscreen {
-                Button { enterFullscreen() } label: {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .foregroundStyle(.white)
-                        .frame(width: 44, height: 44)
-                        .background(.black.opacity(0.62), in: Circle())
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("横屏全屏播放")
-                .padding(10)
+            if isActive, playbackReady, showsCaptions, let activeCue {
+                VideoCaptionOverlay(text: captionText(for: activeCue), fullscreen: fullscreen)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    .padding(.bottom, fullscreen ? 60 : 50)
+                    .allowsHitTesting(false)
             }
+            HStack(spacing: 6) {
+                if isActive, playbackReady, !cues.isEmpty {
+                    playerButton(
+                        showsCaptions ? "captions.bubble.fill" : "captions.bubble",
+                        label: showsCaptions ? "关闭字幕" : "打开字幕"
+                    ) { showsCaptions.toggle() }
+                }
+                if !fullscreen {
+                    playerButton("arrow.up.left.and.arrow.down.right", label: "横屏全屏播放", action: enterFullscreen)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: fullscreen ? .leading : .trailing)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(fullscreen ? "youtube-player-youtube-detail-full" : "youtube-player-youtube-detail-inline")
         .accessibilityValue("\(currentMS / 1_000)")
+    }
+
+    private func playerButton(_ symbol: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .background(.black.opacity(0.62), in: Circle())
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 
     private var videoPoster: some View {
@@ -364,23 +395,11 @@ struct YouTubeVideoDetailView: View {
     }
 
     private var fullscreenPlayer: some View {
-        ZStack(alignment: .bottom) {
+        ZStack {
             Color.black.ignoresSafeArea()
             player(fullscreen: true)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
-            if let cue = activeCue {
-                Text(cue.text)
-                    .font(.system(size: 22, weight: .semibold))
-                    .multilineTextAlignment(.center)
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 22)
-                    .padding(.vertical, 10)
-                    .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 8))
-                    .padding(.horizontal, 34)
-                    .padding(.bottom, 60)
-                    .allowsHitTesting(false)
-            }
         }
         .videoFullscreenClose()
         .statusBarHidden()
@@ -390,13 +409,14 @@ struct YouTubeVideoDetailView: View {
 
     @ViewBuilder private func subtitleRows(excluding cueID: VideoSubtitleCue.ID?) -> some View {
         ForEach(cues.filter { $0.id != cueID }) { cue in
+            let text = captionText(for: cue)
             Button { seek(to: cue) } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
                     Text(timeLabel(for: cue.startMS))
                         .font(.caption.monospacedDigit().weight(.semibold))
                         .foregroundStyle(.secondary)
                         .frame(width: 46, alignment: .leading)
-                    Text(cue.text)
+                    Text(text)
                         .font(.system(size: 16))
                         .foregroundStyle(.primary)
                         .multilineTextAlignment(.leading)
@@ -405,7 +425,7 @@ struct YouTubeVideoDetailView: View {
                 .padding(.vertical, 10)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("跳转到 \(timeLabel(for: cue.startMS))，\(cue.text)")
+            .accessibilityLabel("跳转到 \(timeLabel(for: cue.startMS))，\(text)")
             Divider()
         }
     }
@@ -415,7 +435,7 @@ struct YouTubeVideoDetailView: View {
             Text("正在播放 · \(timeLabel(for: cue.startMS))")
                 .font(.caption.monospacedDigit().weight(.semibold))
                 .foregroundStyle(Color.accentColor)
-            Text(cue.text)
+            Text(captionText(for: cue))
                 .font(.system(size: 16, weight: .medium))
                 .lineSpacing(3)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -424,24 +444,15 @@ struct YouTubeVideoDetailView: View {
         .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private var activeCue: VideoSubtitleCue? { cue(at: currentMS) }
+    private var activeCue: VideoSubtitleCue? { cues.caption(at: currentMS) }
     private var isSubtitlePending: Bool { ["loading", "pending", "processing", "extracting", "queued"].contains(subtitleStatus) }
     private var normalizedDescription: String? {
         guard let value = video.description?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty, value != video.title else { return nil }
         return value
     }
 
-    private func cue(at timestamp: Int64) -> VideoSubtitleCue? {
-        guard !cues.isEmpty else { return nil }
-        var lower = 0
-        var upper = cues.count
-        while lower < upper {
-            let middle = (lower + upper) / 2
-            if cues[middle].startMS <= timestamp { lower = middle + 1 } else { upper = middle }
-        }
-        guard lower > 0 else { return nil }
-        let cue = cues[lower - 1]
-        return timestamp < cue.endMS ? cue : nil
+    private func captionText(for cue: VideoSubtitleCue) -> String {
+        translatedCaptions[cue.id] ?? cue.text
     }
 
     private func updatePlaybackTime(_ seconds: Double) {
@@ -449,7 +460,7 @@ struct YouTubeVideoDetailView: View {
         let nextMS = Int64(seconds * 1_000)
         playbackPositionMS = nextMS
         guard nextMS / 1_000 != currentMS / 1_000
-            || cue(at: nextMS)?.id != activeCue?.id else { return }
+            || cues.caption(at: nextMS)?.id != activeCue?.id else { return }
         currentMS = nextMS
     }
 
@@ -535,13 +546,21 @@ struct YouTubeVideoDetailView: View {
         let client = APIClient(baseURL: ServerConfiguration.currentURL)
         subtitleStatus = "loading"
         subtitleError = nil
+        cues = []
+        translatedCaptions = [:]
+        needsCaptionLanguagePack = false
+        captionTranslationRequest += 1
         for attempt in 0..<5 {
             do {
                 let payload = try await client.fetchYouTubeSubtitles(videoID: video.videoID)
                 guard !Task.isCancelled else { return }
-                cues = payload.cues.sorted { $0.startMS < $1.startMS }
+                cues = (payload.cues ?? []).sorted { $0.startMS < $1.startMS }
                 subtitleStatus = payload.status
-                if !payload.cues.isEmpty || payload.status == "ready" || payload.status == "unavailable" { return }
+                if !cues.isEmpty {
+                    captionTranslationRequest += 1
+                    return
+                }
+                if payload.status == "ready" || payload.status == "unavailable" { return }
                 guard attempt < 4 else { return }
                 try await Task.sleep(for: .seconds(2))
             } catch is CancellationError {
@@ -551,6 +570,23 @@ struct YouTubeVideoDetailView: View {
                 subtitleError = error.localizedDescription
                 return
             }
+        }
+    }
+
+    @available(iOS 26.0, *)
+    private func translateCaptions() async {
+        let sample = cues.prefix(60).map(\.text).joined(separator: " ").prefix(1_500)
+        guard LocalTranslatedText.sourceLanguage(String(sample)) == "en" else { return }
+        let request = captionTranslationRequest
+        do {
+            let translations = try await EnglishVideoCaptionTranslation.translate(cues)
+            guard !Task.isCancelled, request == captionTranslationRequest else { return }
+            translatedCaptions = translations
+            needsCaptionLanguagePack = false
+        } catch TranslationError.notInstalled {
+            if !Task.isCancelled, request == captionTranslationRequest { needsCaptionLanguagePack = true }
+        } catch {
+            // Source captions can still be read when on-device translation is unavailable.
         }
     }
 }

@@ -36,6 +36,7 @@
 		70F66C875F174C2EBAC44EBC /* FocusUpdateTip.swift in Sources */ = {isa = PBXBuildFile; fileRef = A376DB1B1CED4F0D94079602 /* FocusUpdateTip.swift */; };
 		10D34066B133EC9CD153A5B9 /* RealtimeFeedClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 71E3DBE08DFCC43540E027C0 /* RealtimeFeedClient.swift */; };
 		18F1A1D11FD420E25AA227ED /* PostComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = BCE6B059538C8DEDE257D7C6 /* PostComponents.swift */; };
+		34DA713B6F50441E99556450 /* VideoCaptions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01E01A71F0C745BE950D6BD3 /* VideoCaptions.swift */; };
 		19D96E271C5B8E031ED23EE1 /* LearningService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D7DCAC8CCF496B338DF783E /* LearningService.swift */; };
 		212E02E9454406B9CEE36D72 /* MarketStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 82E95DF23DE2CBD0DEEC463B /* MarketStore.swift */; };
 		233ACCCB8DEA01858D633D98 /* CountryGDPDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08CC62B12BC71FE42CB5DC47 /* CountryGDPDetailView.swift */; };
@@ -189,6 +190,7 @@
 		C20000000000000000000012 /* AppIcon.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; name = AppIcon.png; path = AIClient/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png; sourceTree = SOURCE_ROOT; };
 		B11C22D33E44F55A66778890 /* GlobalAssetsRankingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlobalAssetsRankingView.swift; sourceTree = "<group>"; };
 		BCE6B059538C8DEDE257D7C6 /* PostComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostComponents.swift; sourceTree = "<group>"; };
+		01E01A71F0C745BE950D6BD3 /* VideoCaptions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoCaptions.swift; sourceTree = "<group>"; };
 		C5FF3634D4DF69CCE8DB1B32 /* InvestmentDesign.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InvestmentDesign.swift; sourceTree = "<group>"; };
 		1D2E3F405162738495A6B7C8 /* ChinaMacroView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChinaMacroView.swift; sourceTree = "<group>"; };
 		2F3A4B5C6D7E8091A2B3C4D5 /* InstitutionResearchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstitutionResearchView.swift; sourceTree = "<group>"; };
@@ -258,6 +260,7 @@
 				8B9ED3C144483DC5D1DFAA3A /* NewsFeedViewModel.swift */,
 				1A3FE9C2FF8A73D898482112 /* Post.swift */,
 				BCE6B059538C8DEDE257D7C6 /* PostComponents.swift */,
+				01E01A71F0C745BE950D6BD3 /* VideoCaptions.swift */,
 				47F7ED7E08363D8510FC627D /* PostDetailView.swift */,
 				47A27D7E08363D8510FC627D /* YouTubeVideoDetailView.swift */,
 				3686E2A6A6443140E186A435 /* WikipediaArticleSupport.swift */,
@@ -633,6 +636,7 @@
 				E10DF861B6F8E9310B4822A7 /* PersonDetailStore.swift in Sources */,
 				F04A9EB700A33E5A21544148 /* Post.swift in Sources */,
 				18F1A1D11FD420E25AA227ED /* PostComponents.swift in Sources */,
+				34DA713B6F50441E99556450 /* VideoCaptions.swift in Sources */,
 				70916F86F3EB28B10FB8EB3C /* PostDetailView.swift in Sources */,
 				70A27F86F3EB28B10FB8EB3C /* YouTubeVideoDetailView.swift in Sources */,
 				10D34066B133EC9CD153A5B9 /* RealtimeFeedClient.swift in Sources */,
