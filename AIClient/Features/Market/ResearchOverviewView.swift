@@ -539,6 +539,12 @@ private struct ResearchGlobalMarketSnapshot: View {
 
     private func metric(_ title: String, symbol: String, isYield: Bool) -> some View {
         let quote = store.quote(symbol: symbol)
+        if quote == nil,
+           let quality = store.dashboard?.unavailableMetric(symbol: symbol),
+           let close = quality.lastConfirmedClose {
+            return quoteRow(title, symbol: symbol, detail: "\(close.dateLabel) · \(quality.pendingCloseLabel)",
+                            price: close.priceText, movement: "—", tint: ResearchStyle.muted)
+        }
         let detail = [quoteStatus(quote, symbol: symbol), quote?.marketAsOfTimestamp.map(marketShortTimestamp)]
             .compactMap { $0 }.joined(separator: " · ")
         let price = quote.map { String(format: isYield ? "%.2f%%" : "%.2f", $0.marketDisplayPrice) } ?? "—"

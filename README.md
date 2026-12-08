@@ -23,19 +23,11 @@
 
 客户端仅接受 HTTPS 服务器地址，并使用系统默认的 App Transport Security 策略。
 
-## iOS 开发与自动构建
+## iOS 本机开发与合入
 
 本机就是黑苹果开发主机，主工作区为 `/Users/wang/Desktop/ai-server-ios`；其他电脑通过 `ssh hackintosh` 连接。不在 MacBook 旧副本构建 iOS。
 
-禁止运行任何测试。工程不包含 XCTest/UI 测试目标或 scheme 测试动作；验收使用静态检查与无签名编译。`ruby ci/check-no-tests.rb` 静态检查工程和构建入口，流水线在构建、归档前执行这项检查。普通 shell 文件存在性检查保留。
-
-GitHub `main` 是稳定代码源。开始前运行 `./ci/safe-sync.sh main`。安全同步检测到未提交改动会停止；此时使用独立任务工作区，不覆盖开发中的代码。
-
-- GitHub 自托管运行器 `hackintosh-ai-server-ios` 使用 `ios-hackintosh` 标签，负责自动合并和构建。
-- `main` 更新后自动同步主工作区，并每 5 分钟检查一次；GitHub Actions 故障接管每分钟检查一次。
-- 编译验证无需手机或签名证书。仓库变量 `IOS_DEVICE_INSTALL_ENABLED=false` 暂停自动真机安装，代码仍可验证和发布到 `main`。
-- 手动运行 `Build on Hackintosh` 可指定分支或提交，默认仅构建。手机配对、签名配置完成后，才选择 `install_on_device`，并按需开启自动安装变量。
-- TestFlight 仍是需要签名凭据的独立发布任务，迁移不会自动上传。
+从本机 `local-main` 切出独立任务工作区。提交审查完成后，在 `~/.codex/worktrees/ios-local-main/ai-server-ios` 运行 `bash ci/local-integrate.sh <完整提交 SHA>`。入口先验证准确的合并树，完成静态检查与无签名 iOS 构建后推进 `local-main`，构建日志保存在 `.artifacts/local-integration`。禁止运行测试以及调用 GitHub Actions。
 
 详细约定见 `AGENTS.md`。
 
@@ -43,21 +35,7 @@ GitHub `main` 是稳定代码源。开始前运行 `./ci/safe-sync.sh main`。�
 
 焦点会在打开 App 或回到前台时自动检查更新，停留在前台时每分钟再检查一次。发现新版本时，底部导航上方会出现更新提示。点「更新」后由 iOS 确认并安装。日常交付使用 Ad Hoc 直装，无需提交 TestFlight。
 
-日常改动验证通过、合入 `main` 且获得发布授权后，在黑苹果把这次已合入的完整提交 SHA 交给统一队列：
-
-```sh
-~/.local/bin/focus-direct-install --queue --source-commit <完整提交SHA>
-```
-
-尚未归档的相邻请求按 `main` 的提交祖先关系合成一包。队列空闲时等最后一次新增请求后 5 秒，已有批次进行时给后续请求留 30 秒，单批合并窗口最长 60 秒。签名期间可继续收请求，下一轮只处理包含这些请求的最新提交。用户明确要求紧急发布时用 `--queue-now` 跳过合并窗口，已开始的发布继续执行。队列统一分配版本与构建号，收到 `Published … includes …` 或 `Already published in …` 才算已经交付。
-
-队列状态保存在发布主机上。若发布中断或失败，重新提交同一个已合入的 SHA 即可尝试恢复；已开始的批次保留原版本号和源码，复用原交接。没有调用者时不会自行启动发布。仅在恢复手工发布或专门维护时，才使用 `--release --source-commit <完整提交SHA> --version <原版本号> --build <原构建号>`。
-
-工具每次从 GitHub `main` 读取发布程序，并且只从指定提交导出 Xcode 工程、App、配置和两个通知扩展。发布主机上的入口文件使用 `main` 的 `ci/focus-direct-install.sh`，以 `0700` 权限安装到 `~/.local/bin/focus-direct-install`。Xcode 配置覆盖文件及设备 SDK 在归档前核对。
-
-直装归档在独立目录中复用 Release 编译缓存，使用 Swift 增量编译并保留 `-O` 优化。每次以该提交的源文件为准更新缓存目录，保留内容相同文件的时间戳。Xcode、SDK 或覆盖配置变化时重建中间产物。
-
-`--release` 按顺序准备归档、等待 `main` 的 `Sign Focus Ad Hoc` 工作流导出签名包，再验签和发布。签名任务从其工作流提交读取三个签名脚本，发布器收到完整签名包后就开始验签。发布记录保存源码提交、版本、构建号、归档 SHA-256 和签名任务 ID。签名状态查询遇到临时网络错误会重试。触发响应丢失时，用归档 SHA-256 查找原任务。同一构建中断后重跑原命令，工具会复用已核验的归档、签名任务或 IPA。只准备归档用 `--prepare`，用现有签名包重试发布可用 `--publish`。不同源码使用新的版本或构建号。
+本机合入与个人直装是独立步骤。直装使用黑苹果上的归档、签名和发布流程。旧队列会调用 GitHub Actions 签名，禁止调用。
 
 发布前核验主 App 和两个通知扩展的 Ad Hoc 签名、登记设备、推送权限和二进制 UUID，并从公网回读安装包。更新频道切换后继续从公网回读版本号和构建号。手机安装是独立的验收步骤。
 
