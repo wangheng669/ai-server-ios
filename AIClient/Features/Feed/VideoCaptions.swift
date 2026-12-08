@@ -42,6 +42,7 @@ enum EnglishVideoCaptionTranslation {
     static let source = Locale.Language(identifier: "en")
     static let target = Locale.Language(identifier: "zh-Hans")
 
+    @MainActor
     static func translate(_ cues: [VideoSubtitleCue]) async throws -> [Int64: String] {
         let session = TranslationSession(installedSource: source, target: target)
         let requests = cues.map { TranslationSession.Request(sourceText: $0.text, clientIdentifier: String($0.id)) }
