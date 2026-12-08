@@ -1231,6 +1231,7 @@ private struct MarketInstrumentDetailView: View {
     }
 
     private var quoteStatus: String {
+        if unavailableQuote?.quality.lastConfirmedClose != nil { return "收盘价待更新" }
         if unavailableQuote != nil { return "报价暂缺" }
         if store.isShowingCachedSnapshot || quote?.stale == true { return "行情待更新" }
         return quote?.freshnessLabel ?? "更新中"
@@ -1248,11 +1249,20 @@ private struct MarketInstrumentDetailView: View {
     private var detailHeader: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let missing = unavailableQuote {
-                Text("当前报价暂缺")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                if let trade = store.lastSessionTrade(symbol: symbol, asOf: missing.quality.asOfTimestamp) {
-                    MarketLastSessionTradeNote(trade: trade, symbol: symbol)
+                if let close = missing.quality.lastConfirmedClose {
+                    Text(close.priceText)
+                        .font(.title2.weight(.semibold).monospacedDigit())
+                        .accessibilityIdentifier("market-detail-price")
+                    Text("\(close.dateLabel) · \(missing.quality.pendingCloseLabel)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("当前报价暂缺")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    if let trade = store.lastSessionTrade(symbol: symbol, asOf: missing.quality.asOfTimestamp) {
+                        MarketLastSessionTradeNote(trade: trade, symbol: symbol)
+                    }
                 }
             } else {
                 ViewThatFits(in: .horizontal) {
