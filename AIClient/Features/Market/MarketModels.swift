@@ -352,11 +352,25 @@ struct MarketDashboardFreshness: Codable {
 }
 
 struct MarketQuoteQuality: Codable, Hashable {
+    struct ConfirmedClose: Codable, Hashable {
+        let price: Double
+        let tradingDate: String
+
+        var priceText: String { price.formatted(.number.precision(.fractionLength(2))) }
+        var dateLabel: String { "\(tradingDate.suffix(5)) 收盘" }
+    }
+
     let status: String?
     let reason: String?
     let asOfTimestamp: Int64?
     let tradingDate: String?
     let fallbackUsed: Bool?
+    let lastConfirmedClose: ConfirmedClose?
+
+    var pendingCloseLabel: String {
+        guard let tradingDate else { return "收盘价待更新" }
+        return "\(tradingDate.suffix(5)) 收盘价待更新"
+    }
 
     var unavailableLabel: String {
         let label = reason == "official_close_unavailable" ? "正式收盘价暂缺" : "报价暂缺"
